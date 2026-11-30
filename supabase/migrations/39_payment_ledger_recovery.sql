@@ -159,6 +159,70 @@ REVOKE ALL ON FUNCTION kunity._org_cash_account(uuid) FROM PUBLIC, anon, authent
 GRANT EXECUTE ON FUNCTION kunity._org_cash_account(uuid) TO service_role;
 
 -- ---------------------------------------------------------------------------
+-- 1b. Organizational income account: find, or self-provision one per org.
+--     The same flaw as the cash account, one level down: migration 27 created
+--     ACT_FEE for the organizations that existed at the time and nothing since.
+--     A SACCO onboarded after that could collect an activation fee and then be
+--     unable to post it, leaving the member paid-but-not-activated.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION kunity._org_income_account(
+  p_organization_id uuid,
+  p_code text,
+  p_name text
+)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'kunity', 'pg_temp'
+AS $function$
+DECLARE
+  v_id uuid;
+BEGIN
+  SELECT a.id INTO v_id
+  FROM kunity.accounts a
+  WHERE a.organization_id = p_organization_id
+    AND a.member_id IS NULL
+    AND a.code = p_code
+    AND a.account_category = 'income'
+    AND a.deleted_at IS NULL
+  ORDER BY a.is_active DESC, a.is_system DESC
+  LIMIT 1;
+
+  IF v_id IS NOT NULL THEN
+    -- Repair a dormant/soft-disabled income account rather than failing a
+    -- payment that has already been collected.
+    UPDATE kunity.accounts
+    SET is_active = true, is_system = true, deleted_at = NULL
+    WHERE id = v_id AND (is_active IS NOT TRUE OR is_system IS NOT TRUE OR deleted_at IS NOT NULL);
+    RETURN v_id;
+  END IF;
+
+  BEGIN
+    INSERT INTO kunity.accounts (
+      organization_id, member_id, name, code, account_category,
+      currency, cached_balance, is_active, is_system
+    ) VALUES (
+      p_organization_id, NULL, p_name, p_code, 'income', 'UGX', 0, true, true
+    )
+    RETURNING id INTO v_id;
+    RETURN v_id;
+  EXCEPTION WHEN others THEN
+    SELECT a.id INTO v_id
+    FROM kunity.accounts a
+    WHERE a.organization_id = p_organization_id
+      AND a.member_id IS NULL
+      AND a.code = p_code
+      AND a.deleted_at IS NULL
+    LIMIT 1;
+    RETURN v_id;
+  END;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION kunity._org_income_account(uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION kunity._org_income_account(uuid, text, text) TO service_role;
+
+-- ---------------------------------------------------------------------------
 -- 2 + 3. The money engine.
 --    Reproduces the live process_najiki_webhook_pre_currency_hardening() exactly,
 --    with two changes:
@@ -272,6 +336,21 @@ BEGIN
     );
   END IF;
 
+  -- Every SACCO account is UGX (kunity.accounts.currency DEFAULT 'UGX'), so a
+  -- callback for a non-UGX intent must never be posted into it. The HTTP route
+  -- already refuses these (test/money-engine-webhook-adversarial-tests.mjs), but
+  -- that guard is in TypeScript: anything calling this RPC directly with the
+  -- service role would bypass it. Refuse here too, so the rule survives both
+  -- entry points. This ONLY rejects a genuinely mismatched intent — a normal
+  -- UGX callback is unaffected.
+  IF v_currency <> 'UGX' THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'error', 'Currency mismatch: this ledger only posts UGX payments',
+      'stored_currency', v_currency
+    );
+  END IF;
+
   v_type := COALESCE(NULLIF(LOWER(BTRIM(v_pr.payment_type)), ''), 'deposit');
   IF NULLIF(BTRIM(COALESCE(p_payment_type, '')), '') IS NOT NULL
      AND LOWER(BTRIM(p_payment_type)) <> v_type
@@ -333,12 +412,11 @@ BEGIN
   END IF;
 
   IF v_is_activation THEN
-    SELECT id INTO v_activation_income_id
-    FROM kunity.accounts
-    WHERE organization_id = v_pr.organization_id
-      AND code = 'ACT_FEE' AND account_category = 'income'
-      AND is_active AND is_system AND deleted_at IS NULL
-    LIMIT 1;
+    -- FIX (item 2b): ACT_FEE used to be created for the organizations that
+    -- existed when a migration ran, and never again. Any SACCO onboarded after
+    -- that could take activation money and then fail to post it. Find-or-create.
+    v_activation_income_id := kunity._org_income_account(
+      v_pr.organization_id, 'ACT_FEE', 'Activation Fee Income');
     IF v_activation_income_id IS NULL THEN
       RAISE EXCEPTION 'Missing activation fee income account (code ACT_FEE) for organization %', v_pr.organization_id;
     END IF;
@@ -543,8 +621,23 @@ GRANT EXECUTE ON FUNCTION kunity.process_najiki_webhook(text, text, numeric, tex
   TO service_role;
 
 -- ---------------------------------------------------------------------------
--- 4a. Backfill: one cash account per organization.
+-- 4a. Backfill: one cash account and one activation-fee income account per org.
+--     Both are idempotent: the WHERE NOT EXISTS clauses make a re-run a no-op.
 -- ---------------------------------------------------------------------------
+INSERT INTO kunity.accounts (
+  organization_id, member_id, name, code, account_category,
+  currency, cached_balance, is_active, is_system
+)
+SELECT o.id, NULL, 'Activation Fee Income', 'ACT_FEE',
+       'income', 'UGX', 0, true, true
+FROM kunity.organizations o
+WHERE NOT EXISTS (
+  SELECT 1 FROM kunity.accounts a
+  WHERE a.organization_id = o.id
+    AND a.code = 'ACT_FEE'
+    AND a.deleted_at IS NULL
+);
+
 INSERT INTO kunity.accounts (
   organization_id, member_id, name, code, account_category,
   currency, cached_balance, is_active, is_system
@@ -740,5 +833,30 @@ CREATE INDEX IF NOT EXISTS idx_payment_requests_member_status
 CREATE INDEX IF NOT EXISTS idx_accounts_org_system
   ON kunity.accounts (organization_id, account_category, is_system)
   WHERE member_id IS NULL AND deleted_at IS NULL;
+
+-- One system account per (organization, code). Without this, two concurrent
+-- webhooks can both fail to find a cash account and both insert one, and the
+-- organization silently accumulates parallel cash pools that the ledger will
+-- only ever post to one of. Partial so soft-deleted rows do not block a repair.
+-- Only created when the existing data already satisfies it, so the migration
+-- can never fail on a dirty database; _org_cash_account()/_org_income_account()
+-- fall back to a re-select on conflict either way.
+DO $guard$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname = 'kunity' AND indexname = 'accounts_one_system_per_code'
+  ) AND NOT EXISTS (
+    SELECT 1 FROM kunity.accounts
+    WHERE is_system AND member_id IS NULL AND deleted_at IS NULL
+    GROUP BY organization_id, code
+    HAVING count(*) > 1
+  ) THEN
+    CREATE UNIQUE INDEX accounts_one_system_per_code
+      ON kunity.accounts (organization_id, code)
+      WHERE is_system AND member_id IS NULL AND deleted_at IS NULL;
+  END IF;
+END
+$guard$;
 
 COMMIT;
