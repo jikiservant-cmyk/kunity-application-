@@ -64,7 +64,8 @@ async function setup({ m39, m40 } = {}) {
   await db.exec(read('supabase/migrations/25_activation_fee_is_membership.sql'));
   await db.exec(`
     INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','K','K');
-    INSERT INTO kunity.members (id,organization_id,status) VALUES ('${MEMBER}','${ORG}','active');
+    INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${MEMBER}','${ORG}','active','MN-1','Test','Member');
     INSERT INTO kunity.accounts (id,organization_id,member_id,name,code,account_category,is_active,is_system)
       VALUES ('${ACC}','${ORG}','${MEMBER}','S','SAV-M','liability',true,false);
     INSERT INTO kunity.accounts (organization_id,member_id,name,code,account_category,is_active,is_system)

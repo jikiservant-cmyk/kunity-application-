@@ -65,7 +65,8 @@ async function setup({ apply40 = true } = {}) {
   await db.exec(read('supabase/migrations/25_activation_fee_is_membership.sql'));
   await db.exec(`
     INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','K','K');
-    INSERT INTO kunity.members (id,organization_id,status) VALUES ('${MEMBER}','${ORG}','active');
+    INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${MEMBER}','${ORG}','active','MN-1','Test','Member');
     INSERT INTO kunity.accounts (id,organization_id,member_id,name,code,account_category,is_active,is_system)
       VALUES ('${MEMBER_ACC}','${ORG}','${MEMBER}','Savings','SAV-TEST','liability',true,false);
     INSERT INTO kunity.accounts (organization_id,member_id,name,code,account_category,is_active,is_system)
@@ -155,7 +156,8 @@ console.log('\n== A1. A fee-bearing deposit on an org with no fee income account
   const MEMBER2 = '22222222-0000-0000-0000-0000000000b2';
   await db.exec(`
     INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG2}','K2','K2');
-    INSERT INTO kunity.members (id,organization_id,status) VALUES ('${MEMBER2}','${ORG2}','active');
+    INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${MEMBER2}','${ORG2}','active','MN-1','Test','Member');
     INSERT INTO kunity.accounts (organization_id,member_id,name,code,account_category,is_active,is_system)
       VALUES ('${ORG2}','${MEMBER2}','Savings','SAV-T2','liability',true,false);
     CREATE OR REPLACE FUNCTION kunity._block_fee_inc() RETURNS trigger

@@ -43,7 +43,11 @@ await check('a purchase with no BUY_SMS payment type is refused, and the wallet 
   const rows = await ledger();
   assert.equal(rows.length, 1, 'the pending row is written before the provider call');
   assert.equal(rows[0].note, 'pending');
-  assert.equal(rows[0].status, null, 'the pending row carries note=pending; status stays NULL until terminal');
+  // Production gives wallet_transactions.status DEFAULT 'pending' (the old
+  // hand-written fixture had no default, so this assertion used to see NULL).
+  // The pending/intent marker is note='pending'; status only leaves 'pending'
+  // when the row reaches a terminal state.
+  assert.equal(rows[0].status, 'pending', "the pending row is status='pending', note='pending' until terminal");
   assert.equal(rows[0].direction, 'credit');
   assert.equal(rows[0].type, 'sms_topup');
   assert.equal(Number(rows[0].amount), 10000);
@@ -147,7 +151,7 @@ await check('the pending ledger row is relinked to NaJiki\'s reference and stays
   assert.equal(rows[0].reference, intent.reference);
   assert.notEqual(rows[0].reference, intent.idempotencyKey);
   assert.equal(rows[0].note, 'pending');
-  assert.equal(rows[0].status, null);
+  assert.equal(rows[0].status, 'pending'); // production default; see the note above
 });
 await check('the purchase is recorded in payment_requests as BUY_SMS', async () => {
   const rows = await paymentRequests();

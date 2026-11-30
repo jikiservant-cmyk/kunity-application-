@@ -60,7 +60,8 @@ async function setup() {
     INSERT INTO kunity.organizations (id, name, code) VALUES
       ('${ORG}','K-Unity SACCO','KUN'),
       ('${ORG2}','Lumn SACCO','LUN');
-    INSERT INTO kunity.members (id, organization_id, status) VALUES ('${M}','${ORG}','pending');
+    INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${M}','${ORG}','pending','MN-1','Test','Member');
     -- The pre-fix shape of the world: NO org cash account, and the member's
     -- savings account is a member-owned 'asset' account, frozen.
     INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, is_active, is_system)
@@ -85,8 +86,8 @@ const call = async (db, { ref, status = 'success', amount, type, fee = 0 }) => {
   }
 };
 const intent = (db, ref, type, amount) => db.exec(
-  `INSERT INTO kunity.payment_requests (organization_id,member_id,amount,currency,status,payment_type,internal_reference,direction,provider)
-   VALUES ('${ORG}','${M}',${amount},'UGX','pending','${type}','${ref}','inbound','najiki')`
+  `INSERT INTO kunity.payment_requests (organization_id, member_id, amount, currency, status, payment_type, internal_reference, direction, provider, idempotency_key) VALUES
+    ('${ORG}','${M}',${amount},'UGX','pending','${type}','${ref}','inbound','najiki',md5(random()::text || clock_timestamp()::text))`
 );
 
 // ---------------------------------------------------------------------------
@@ -106,7 +107,8 @@ record('BEFORE: nothing is posted for it',
 
 // The misspelled signup function silently creates no member.
 const UID = '33333333-0000-0000-0000-0000000000f1';
-await db.exec(`INSERT INTO kunity.members (id, organization_id, status) VALUES ('${UID}','${ORG}','active')`);
+await db.exec(`INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${UID}','${ORG}','active','MN-1','Test','Member')`);
 record('BEFORE: signup rows can be created \'active\' (gate skipped)',
   (await one(db, `SELECT status FROM kunity.members WHERE id='${UID}'`)).status === 'active');
 
@@ -125,7 +127,7 @@ record('the cash account is scoped per organization, not global',
 record('member savings accounts were reclassified to liability',
   (await one(db, `SELECT count(*)::int c FROM kunity.accounts WHERE code='SAV-922026' AND account_category='liability'`)).c === 1);
 record('reclassification preserved the row and its balance',
-  (await one(db, `SELECT cached_balance::text b FROM kunity.accounts WHERE code='SAV-922026'`)).b === '0.00');
+  Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE code='SAV-922026'`)).b) === 0);
 record('reclassification left the account\'s frozen state alone (no free activation)',
   (await one(db, `SELECT is_active FROM kunity.accounts WHERE code='SAV-922026'`)).is_active === false);
 record('reclassification did not activate the member row either',
@@ -136,8 +138,8 @@ await intent(db, 'DEP-AFTER', 'deposit', 5000);
 r = await call(db, { ref: 'DEP-AFTER', amount: 5000, type: 'deposit' });
 record('AFTER: a paid deposit posts to the ledger', r.message === 'Success recorded. Journal entries created.', r.raised || r.message);
 record('AFTER: the deposit is balanced (Dr cash = Cr member + fee)',
-  (await one(db, `SELECT (sum(debit)-sum(credit))::text d FROM kunity.journal_lines jl
-     JOIN kunity.journal_entries je ON je.id=jl.journal_entry_id WHERE je.reference='DEP-AFTER'`)).d === '0.00');
+  Number((await one(db, `SELECT (sum(debit)-sum(credit)) d FROM kunity.journal_lines jl
+     JOIN kunity.journal_entries je ON je.id=jl.journal_entry_id WHERE je.reference='DEP-AFTER'`)).d) === 0);
 record('AFTER: the member balance increased by the net amount',
   (await one(db, `SELECT cached_balance::text b FROM kunity.accounts WHERE code='SAV-922026'`)).b === '5000.00');
 record('AFTER: the payment request is marked success',
@@ -148,15 +150,15 @@ record('AFTER: member balance unchanged by the replay',
   (await one(db, `SELECT cached_balance::text b FROM kunity.accounts WHERE code='SAV-922026'`)).b === '5000.00');
 
 // Activation must actually unlock the account.
-await db.exec(`INSERT INTO kunity.members (id, organization_id, status) VALUES
-  ('44444444-0000-0000-0000-0000000000a1','${ORG}','pending')`);
+await db.exec(`INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('44444444-0000-0000-0000-0000000000a1','${ORG}','pending','MN-1','Test','Member')`);
 await db.exec(`
   INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, is_active, is_system)
   VALUES ('${ORG}','44444444-0000-0000-0000-0000000000a1','Card','CARD-A1','liability',false,false);
   INSERT INTO kunity.member_savings (organization_id, member_id, account_id, status)
     SELECT '${ORG}','44444444-0000-0000-0000-0000000000a1', id, 'frozen' FROM kunity.accounts WHERE code='CARD-A1';
-  INSERT INTO kunity.payment_requests (organization_id,member_id,amount,currency,status,payment_type,internal_reference,direction,provider)
-  VALUES ('${ORG}','44444444-0000-0000-0000-0000000000a1',5000,'UGX','pending','account_activation','ACT-A1','inbound','najiki');
+  INSERT INTO kunity.payment_requests (organization_id, member_id, amount, currency, status, payment_type, internal_reference, direction, provider, idempotency_key) VALUES
+    ('${ORG}','44444444-0000-0000-0000-0000000000a1',5000,'UGX','pending','account_activation','ACT-A1','inbound','najiki',md5(random()::text || clock_timestamp()::text));
 `);
 const act = await db.query(
   `SELECT kunity.process_najiki_webhook('ACT-A1','success',5000,'44444444-0000-0000-0000-0000000000a1','account_activation','{}'::jsonb,0) AS r`
@@ -178,8 +180,8 @@ record('AFTER: the activation fee is recognised as income, not member balance',
 // only one 'active' row per (org, member, savings_product), so a naive
 // "activate every row" would raise a unique violation and roll the payment back.
 await db.exec(`
-  INSERT INTO kunity.members (id, organization_id, status) VALUES
-    ('55555555-0000-0000-0000-0000000000b2','${ORG}','pending');
+  INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('55555555-0000-0000-0000-0000000000b2','${ORG}','pending','MN-1','Test','Member');
   INSERT INTO kunity.savings_products (id, organization_id, name)
     VALUES ('66666666-0000-0000-0000-0000000000c3','${ORG}','Dup Plan');
   INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, is_active, is_system)
@@ -191,8 +193,8 @@ await db.exec(`
   INSERT INTO kunity.member_savings (organization_id, member_id, savings_product_id, account_id, status)
     SELECT '${ORG}','55555555-0000-0000-0000-0000000000b2','66666666-0000-0000-0000-0000000000c3', id, 'frozen'
       FROM kunity.accounts WHERE code='DUP-B';
-  INSERT INTO kunity.payment_requests (organization_id,member_id,amount,currency,status,payment_type,internal_reference,direction,provider)
-  VALUES ('${ORG}','55555555-0000-0000-0000-0000000000b2',5000,'UGX','pending','account_activation','ACT-B2','inbound','najiki');
+  INSERT INTO kunity.payment_requests (organization_id, member_id, amount, currency, status, payment_type, internal_reference, direction, provider, idempotency_key) VALUES
+    ('${ORG}','55555555-0000-0000-0000-0000000000b2',5000,'UGX','pending','account_activation','ACT-B2','inbound','najiki',md5(random()::text || clock_timestamp()::text));
 `);
 const dup = await db.query(
   `SELECT kunity.process_najiki_webhook('ACT-B2','success',5000,'55555555-0000-0000-0000-0000000000b2','account_activation','{}'::jsonb,0) AS r`

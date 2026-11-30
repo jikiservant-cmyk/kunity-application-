@@ -62,6 +62,9 @@ async function main() {
   // Deterministic repro of both sides of the mismatch:
   //  - 'AB01CD23EF' is exactly what migration 24's SQL generator can mint
   //  - 'ABCDEF2345' is a "lucky" hex code with no 0/1 that DID work
+  // A pre-migration-38 database had no format CHECK (it is added at the end of
+  // 38); drop it here so the legacy rows this test reasons about can be stored.
+  await db.exec(`ALTER TABLE kunity.organizations DROP CONSTRAINT IF EXISTS organizations_join_code_format_chk`);
   await db.exec(`
     INSERT INTO kunity.organizations (id, name, code, is_active, api_key, join_code) VALUES
       ('22222222-0000-0000-0000-00000000000a', 'Legacy Sacco', 'LS', true, 'K-LEGACY', 'AB01CD23EF'),

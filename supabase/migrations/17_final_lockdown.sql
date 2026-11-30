@@ -3,7 +3,7 @@ BEGIN;
 -- Pin search_path on SECURITY DEFINER helper to prevent function hijack
 CREATE OR REPLACE FUNCTION kunity.get_user_organization_id()
 RETURNS UUID AS $$
-  SELECT organization_id FROM kunity.profiles WHERE id = auth.uid() LIMIT 1;
+  SELECT organization_id FROM kunity.members WHERE id = auth.uid() LIMIT 1;
 $$ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, kunity, pg_temp;
 
 -- Revoke all conflicting grants to anon, authenticated in public schema from 06/09

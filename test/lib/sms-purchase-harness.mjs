@@ -316,6 +316,21 @@ END $$;`);
       [t.id, t.name, t.code.toUpperCase()],
     );
   }
+  // public.wallets.tenant_id references public.tenants in the real schema; the
+  // old hand-written fixture had no foreign key, so this seeding used to work
+  // without the parent rows.
+  for (const t of tenants) {
+    await db.query(
+      `INSERT INTO public.applications (id, code, name, base_url, internal_secret_ref, updated_at)
+       VALUES ($1,$1,$2,'http://localhost','ref',now()) ON CONFLICT DO NOTHING`,
+      [t.application_id, `Harness ${t.code}`],
+    );
+    await db.query(
+      `INSERT INTO public.tenants (id, application_id, code, name)
+       VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+      [t.id, t.application_id, t.code, t.name],
+    );
+  }
   for (const w of wallets) {
     await db.query(
       'INSERT INTO public.wallets (id,tenant_id,balance,sms_rate,currency) VALUES ($1,$2,$3,$4,$5)',

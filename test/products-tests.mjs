@@ -32,11 +32,18 @@ await db.exec(read('test/financial-base-schema.sql'));
 await db.exec(read('supabase/migrations/28_admin_products.sql'));
 await db.exec(read('supabase/migrations/29_product_access_and_loan_terms.sql'));
 // Mirror the live check constraint on savings_products.deposit_frequency (weekly only).
-await db.exec(`ALTER TABLE kunity.savings_products ADD CONSTRAINT savings_products_deposit_frequency_check CHECK (deposit_frequency = 'weekly')`);
+// The check now exists in the baseline schema itself (it is live in production),
+// so only add it if this fixture predates that.
+await db.exec(`DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'savings_products_deposit_frequency_check') THEN
+    ALTER TABLE kunity.savings_products ADD CONSTRAINT savings_products_deposit_frequency_check CHECK (deposit_frequency = 'weekly');
+  END IF;
+END $$;`);
 await db.exec(`
   INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','Sacco A','A'), ('${ORG_B}','Sacco B','B');
-  INSERT INTO kunity.members (id,organization_id,status) VALUES
-    ('${M}','${ORG}','active'), ('${M_PENDING}','${ORG}','pending');
+  INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${M}','${ORG}','active','MN-1','Test','Member'),
+    ('${M_PENDING}','${ORG}','pending','MN-2','Test','Member');
   INSERT INTO kunity.loan_products (id,organization_id,name,interest_rate,min_principal,max_principal,is_active) VALUES
     ('${P_OK}','${ORG}','Development Loan',12.5,100000,2000000,true),
     ('${P_INACTIVE}','${ORG}','Retired Loan',8,0,500000,false),

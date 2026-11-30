@@ -25,8 +25,8 @@ USING (
         SELECT 1 FROM public.admin_profiles ap
         WHERE ap.id = auth.uid()
         AND (
-            ap.role IN ('system_admin', 'super_admin') 
-            OR (ap.role = 'sacco_admin' AND ap.tenant_id = audit_log.tenant_id)
+            ap.role::text IN ('system_admin', 'super_admin') 
+            OR (ap.role::text = 'sacco_admin' AND ap.tenant_id::text = audit_log.tenant_id::text)
         )
     )
 );

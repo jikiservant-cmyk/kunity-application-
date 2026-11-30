@@ -29,6 +29,7 @@ import { readFileSync } from 'fs';
 const read = (p) => readFileSync(p, 'utf8');
 const ORG = '11111111-0000-0000-0000-00000000000a';
 const ORG2 = '11111111-0000-0000-0000-00000000000b';
+const C_OTHER_ORG = '22222222-0000-0000-0000-0000000000c9';
 const A = '22222222-0000-0000-0000-0000000000a1';
 const B = '22222222-0000-0000-0000-0000000000b1';
 const ACC_A = '33333333-0000-0000-0000-0000000000a1';
@@ -73,7 +74,10 @@ async function setup() {
   await db.exec(read('supabase/migrations/25_activation_fee_is_membership.sql'));
   await db.exec(`
     INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','K','K'),('${ORG2}','K2','K2');
-    INSERT INTO kunity.members (id,organization_id,status) VALUES ('${A}','${ORG}','active'),('${B}','${ORG}','active');
+    INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${A}','${ORG}','active','MN-1','Test','Member'),
+    ('${B}','${ORG}','active','MN-2','Test','Member'),
+    ('${C_OTHER_ORG}','${ORG2}','active','MN-3','Test','Member');
     INSERT INTO kunity.accounts (id,organization_id,member_id,name,code,account_category,is_active,is_system)
       VALUES ('${ACC_A}','${ORG}','${A}','A','SAVA','liability',true,false),
              ('${ACC_B}','${ORG}','${B}','B','SAVB','liability',true,false);
@@ -101,12 +105,12 @@ console.log('\n== A1. The duplicate-reference failure, without the constraint (p
     r?.success === false && /Amount mismatch/.test(String(r.error)), JSON.stringify(r).slice(0, 120));
   record('nothing was posted and nobody was credited',
     (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference='REF-SAME'`)).c === 0
-    && (await one(db, `SELECT (SELECT cached_balance FROM kunity.accounts WHERE id='${ACC_B}')::text b`)).b === '0.00');
+    && Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE id='${ACC_B}'`)).b) === 0);
   record('the retry fails identically (the payment can never be recovered)',
     (await call(db, { ref: 'REF-SAME', amount: 2000 }))?.success === false);
 
   // Cross-tenant: the engine has NO organization filter on the lookup.
-  await intent(db, { org: ORG2, ref: 'REF-X-TENANT', member: A, amount: 3000, idem: 'i-x1' });
+  await intent(db, { org: ORG2, ref: 'REF-X-TENANT', member: C_OTHER_ORG, amount: 3000, idem: 'i-x1' });
   await intent(db, { ref: 'REF-X-TENANT', member: B, amount: 3000, idem: 'i-x2' });
   record('a reference can also collide ACROSS two SACCOs (the worse case)', (await one(db, `SELECT count(*)::int c FROM kunity.payment_requests WHERE internal_reference='REF-X-TENANT'`)).c === 2);
 
@@ -137,7 +141,7 @@ console.log('\n== A1. The duplicate-reference failure, without the constraint (p
 
   let crossErr = null;
   try { await intent(db, { ref: 'REF-CROSS', member: A, amount: 500, idem: 'i-e' });
-        await intent(db, { org: ORG2, ref: 'REF-CROSS', member: A, amount: 500, idem: 'i-f' }); }
+        await intent(db, { org: ORG2, ref: 'REF-CROSS', member: C_OTHER_ORG, amount: 500, idem: 'i-f' }); }
   catch (e) { crossErr = e.message; }
   record('a cross-tenant duplicate is ALSO refused (uniqueness is global)',
     !!crossErr && /payment_requests_internal_reference_key/.test(String(crossErr)), String(crossErr).slice(0, 110));

@@ -309,6 +309,9 @@ async function buildWorld(applyFixMigration) {
   // was live. LEGACY_CODE is what migration 24's generator produces; it went
   // out to members as a shared link.
   await pglite.exec(`
+    -- A pre-38 database had no format CHECK (migration 38 adds it); the legacy
+    -- no-look-alike codes this suite resolves could exist there.
+    ALTER TABLE kunity.organizations DROP CONSTRAINT IF EXISTS organizations_join_code_format_chk;
     INSERT INTO kunity.organizations (id, name, code, is_active, join_code) VALUES
       ('aaaaaaa1-0000-4000-8000-000000000001', 'Legacy Sacco', 'LS', true,  '${LEGACY_CODE}'),
       ('aaaaaaa1-0000-4000-8000-000000000002', 'Lucky Sacco',  'LU', true,  '${LUCKY_CODE}'),
@@ -535,6 +538,21 @@ async function main() {
   // install from its own (old) package.json.
   execFileSync('npm', ['install', '--no-audit', '--no-fund'], { cwd: OLD_TREE, stdio: 'pipe' });
 
+  // Does that checkout actually still produce the pre-fix behaviour? If the
+  // tree resolves legacy codes (because the pinned commit is unavailable and the
+  // fallback returned the fix), every BEFORE assertion compares the app to
+  // itself and reports a false failure. Say so instead of pretending.
+  const oldRoute = readFileSync(join(OLD_TREE, 'app/api/organizations/resolve/route.ts'), 'utf8');
+  // The fixed route resolves through lib/join-code-lookup (aliases + normaliser).
+  // If that helper is present, or the strict-alphabet 400 branch is gone, the
+  // tree under test is not pre-fix.
+  const OLD_IS_PRE_FIX = !oldRoute.includes('join-code-lookup') &&
+    oldRoute.includes("error: 'This join link is not valid.'");
+  if (!OLD_IS_PRE_FIX) {
+    console.log(`\nSKIP PHASE 1 — the checkout at ${oldSha.slice(0, 8)} is not a pre-fix tree ` +
+      `(it already normalises join codes). Set FUTURE: pin a true pre-fix commit to run BEFORE.`);
+  }
+
   let oldNext = null;
   let newNext = null;
   try {
@@ -554,7 +572,9 @@ async function main() {
     record('world: migration-24 generator produced the legacy hex code', !!legacyOrgBefore);
 
     // THE bug, end to end: the real (old) server refuses the SACCO's real code.
-    let r = await resolveLink(OLD_APP, LEGACY_CODE, '8.8.0.1');
+    let r;
+    if (OLD_IS_PRE_FIX) {
+    r = await resolveLink(OLD_APP, LEGACY_CODE, '8.8.0.1');
     record('BEFORE: shared legacy link is rejected ("This join link is not valid")',
       r.status === 400 && /not valid/i.test(r.json.error || ''), `status ${r.status} ${JSON.stringify(r.json)}`);
 
@@ -587,6 +607,7 @@ async function main() {
       memberBefore.member_number === luckyReg.userId.slice(0, 8).toUpperCase() && memberBefore.national_id === 'CM2202222222BB',
       memberBefore ? JSON.stringify({ status: memberBefore.status, member_number: memberBefore.member_number }) : 'no row');
 
+    }
     oldNext.stop();
     oldNext = null;
 

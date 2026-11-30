@@ -30,8 +30,8 @@ AS $$
     FROM public.admin_profiles ap
     WHERE ap.id = auth.uid()
       AND (
-        ap.role IN ('super_admin', 'system_admin')
-        OR (ap.role = 'sacco_admin' AND ap.tenant_id::text = p_organization_id::text)
+        ap.role::text IN ('super_admin', 'system_admin')
+        OR (ap.role::text = 'sacco_admin' AND ap.tenant_id::text = p_organization_id::text)
       )
   );
 $$;
@@ -65,12 +65,23 @@ CREATE POLICY loans_select_own_or_admin ON kunity.loans
   USING (member_id = auth.uid() OR kunity.is_org_admin(organization_id));
 
 -- ---------------------------------------------------------------------------
--- profiles: own profile, or org admins
+-- profiles: own profile, or org admins of the org the profile belongs to
+--
+-- NOTE (2026-11-30): profiles has no organization_id. The org binding is
+-- members.profile_id -> profiles.id, so the admin branch resolves the caller's
+-- organisations through that link.
 -- ---------------------------------------------------------------------------
 DROP POLICY IF EXISTS profiles_select_own_or_admin ON kunity.profiles;
 CREATE POLICY profiles_select_own_or_admin ON kunity.profiles
   FOR SELECT TO authenticated
-  USING (id = auth.uid() OR kunity.is_org_admin(organization_id));
+  USING (
+    id = auth.uid()
+    OR EXISTS (
+      SELECT 1 FROM kunity.members m
+      WHERE m.profile_id = profiles.id
+        AND kunity.is_org_admin(m.organization_id)
+    )
+  );
 
 -- ---------------------------------------------------------------------------
 -- journal_entries: visible when the entry touches one of the caller's own

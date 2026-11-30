@@ -7,7 +7,16 @@
 -- ==============================================================================
 
 -- Profiles indexes
-CREATE INDEX IF NOT EXISTS idx_profiles_organization_id ON kunity.profiles (organization_id);
+-- NOTE (2026-11-30): kunity.profiles has no organization_id column - a profile is
+-- a login, a member is the tenant-bound record. The index is created only when
+-- the column exists so this file applies to a database built from 00_baseline.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='kunity' AND table_name='profiles' AND column_name='organization_id') THEN
+    CREATE INDEX IF NOT EXISTS idx_profiles_organization_id ON kunity.profiles (organization_id);
+  END IF;
+END $$;
 
 -- Accounts indexes
 CREATE INDEX IF NOT EXISTS idx_accounts_member_id ON kunity.accounts (member_id);
@@ -46,16 +55,23 @@ ALTER TABLE kunity.loans ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kunity.loan_installments ENABLE ROW LEVEL SECURITY;
 
 -- Helper function to get current user's organization_id securely
+-- Rewritten 2026-11-30: the original read kunity.profiles.organization_id, a
+-- column that does not exist, so on a correctly built database the function
+-- (and every policy using it) could not be created. The tenant binding lives on
+-- kunity.members: auth.uid() = members.id, as migrations 19 and 23 assume.
 CREATE OR REPLACE FUNCTION kunity.get_user_organization_id()
 RETURNS UUID AS $$
-  SELECT organization_id FROM kunity.profiles WHERE id = auth.uid() LIMIT 1;
-$$ LANGUAGE sql SECURITY DEFINER;
+  SELECT organization_id FROM kunity.members WHERE id = auth.uid() LIMIT 1;
+$$ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, kunity, pg_temp;
 
 -- --- Policies for Profiles ---
--- Users can see profiles in their own organization.
-CREATE POLICY "Users can view members of their own organization" 
-ON kunity.profiles FOR SELECT 
-USING (organization_id = kunity.get_user_organization_id() OR id = auth.uid());
+-- Rewritten 2026-11-30: kunity.profiles has no organization_id, so this policy
+-- could never be created against a correctly built database. A profile is a
+-- login; the row is readable only by its owner here, and migration 23 replaces
+-- it with profiles_select_own_or_admin (owner, or an admin of the org).
+CREATE POLICY "Users can view members of their own organization"
+ON kunity.profiles FOR SELECT
+USING (id = auth.uid());
 
 CREATE POLICY "Users can update their own profile" 
 ON kunity.profiles FOR UPDATE 
