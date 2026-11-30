@@ -42,8 +42,20 @@ const record = (name, pass, detail = '') => {
 const one = async (db, sql) => (await db.query(sql)).rows[0];
 
 /** Base schema + the live-only columns, then migration 39 applied once. */
+// Every setup() opens a real Postgres (WASM) engine. PGlite's close() does not
+// hand the WASM heap back to the OS, so ~17 simultaneous instances exhaust memory
+// and the process is killed. This suite uses exactly 17 - do not add an 18th
+// independent setup() without merging it into an existing block.
+const MAX_ENGINES = 17;
+const OPEN_DBS = [];
+
 async function setup({ applyMigration = true } = {}) {
+  if (OPEN_DBS.length >= MAX_ENGINES) {
+    throw new Error(`adversarial suite opened ${OPEN_DBS.length + 1} PGlite engines; `
+      + `the WASM heap supports ~${MAX_ENGINES}. Merge this block into an existing one.`);
+  }
   const db = new PGlite();
+  OPEN_DBS.push(db);
   await db.exec(`CREATE SCHEMA IF NOT EXISTS auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT NULL::uuid $$;`);
   await db.exec(read('test/financial-base-schema.sql'));
@@ -382,6 +394,65 @@ console.log('\n== A15. The legacy LivePay engine must not be left armed by the b
 }
 
 // ===========================================================================
+console.log('\n== A17. Re-deploy safety: migration 27 running AFTER migration 39 ==');
+// NOTE: PGlite engines are WASM and db.close() does not return the heap to the
+// OS; ~17 simultaneous instances exhaust memory and the process is killed. This
+// suite therefore shares one engine across A17 and A18 rather than opening two.
+{
+  const db = await setup();
+
+  // 27's own "one ACT_FEE per org" INSERT runs again on a database where 39 is
+  // already applied. The new unique index must not turn that legitimate,
+  // pre-existing statement into a deploy failure.
+  let deployError = null;
+  try {
+    await db.exec(`
+      INSERT INTO kunity.accounts (organization_id, name, code, account_category, currency, cached_balance, is_active, is_system)
+      SELECT o.id, 'Activation Fee Income', 'ACT_FEE', 'income', 'UGX', 0, true, true
+      FROM kunity.organizations o
+      WHERE NOT EXISTS (SELECT 1 FROM kunity.accounts a WHERE a.organization_id = o.id AND a.code = 'ACT_FEE');
+    `);
+  } catch (e) { deployError = e.message; }
+  record('A17 re-running migration 27\'s ACT_FEE insert after 39 does not fail', !deployError, deployError || '');
+  record('A17 and it does not duplicate the ACT_FEE account',
+    (await one(db, `SELECT count(*)::int c FROM kunity.accounts WHERE code='ACT_FEE' AND organization_id='${ORG}'`)).c === 1);
+
+  console.log('\n== A18. A dormant system account must not break the next provision ==');
+  // setup() backfilled ONE active SYS-WALLET-01. Deactivate it: the real-world
+  // state after an operator disables the cash account.
+  await db.exec(`UPDATE kunity.accounts SET is_active = false
+    WHERE organization_id='${ORG}' AND code='SYS-WALLET-01'`);
+  record('A18 baseline: exactly one (dormant) cash account',
+    (await one(db, `SELECT count(*)::int c FROM kunity.accounts WHERE organization_id='${ORG}' AND code='SYS-WALLET-01'`)).c === 1);
+
+  let provisionError = null, id = null;
+  try { id = (await one(db, `SELECT kunity._org_cash_account('${ORG}') AS id`)).id; }
+  catch (e) { provisionError = e.message; }
+  record('A18 the helper provisions a working account when only a dormant one exists',
+    !provisionError && !!id, provisionError || String(id));
+
+  const activeCount = (await one(db, `SELECT count(*)::int c FROM kunity.accounts
+    WHERE organization_id='${ORG}' AND code='SYS-WALLET-01' AND is_active`)).c;
+  record('A18 exactly one ACTIVE cash account exists afterwards', activeCount === 1, `active=${activeCount}`);
+
+  let dormantAgain = null;
+  try {
+    await db.exec(`INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, is_active, is_system)
+      VALUES ('${ORG}', NULL, 'Spare wallet', 'SYS-WALLET-01', 'asset', false, true)`);
+  } catch (e) { dormantAgain = e.message; }
+  record('A18 additional DORMANT rows are allowed (index only guards ACTIVE ones)',
+    !dormantAgain, String(dormantAgain).slice(0, 90));
+
+  let secondActive = null;
+  try {
+    await db.exec(`INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, is_active, is_system)
+      VALUES ('${ORG}', NULL, 'Second active', 'SYS-WALLET-01', 'asset', true, true)`);
+  } catch (e) { secondActive = e.message; }
+  record('A18 a second ACTIVE cash account is still refused',
+    !!secondActive && /accounts_one_system_per_code/.test(String(secondActive)), String(secondActive).slice(0, 90));
+}
+
+// ===========================================================================
 console.log('\n== A7. Payment on an org with no system accounts and no ACT_FEE ==');
 {
   const db = await setup({ applyMigration: false });
@@ -550,6 +621,9 @@ console.log('\n== A12. Hostile amounts and currency ==');
 }
 
 // ===========================================================================
+// Release every engine before reporting, so the process exits immediately.
+for (const db of OPEN_DBS) { try { await db.close(); } catch { /* already closed */ } }
+
 console.log(`\nRESULTS: ${results.filter(Boolean).length}/${results.length} passed`);
 if (results.some((x) => !x)) {
   console.log('SOME CHECKS FAILED');

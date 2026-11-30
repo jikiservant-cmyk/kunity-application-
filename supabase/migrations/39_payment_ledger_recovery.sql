@@ -191,9 +191,30 @@ BEGIN
   IF v_id IS NOT NULL THEN
     -- Repair a dormant/soft-disabled income account rather than failing a
     -- payment that has already been collected.
-    UPDATE kunity.accounts
-    SET is_active = true, is_system = true, deleted_at = NULL
-    WHERE id = v_id AND (is_active IS NOT TRUE OR is_system IS NOT TRUE OR deleted_at IS NOT NULL);
+    --
+    -- This UPDATE re-enters the accounts_one_system_per_code predicate
+    -- (is_active becomes true). If a second ACTIVE row for the same code somehow
+    -- exists, the UPDATE would raise and take the member's payment down with it.
+    -- Settle that case instead: leave the row dormant when another active one is
+    -- already there, so the payment still posts to a consistent account.
+    IF EXISTS (
+      SELECT 1 FROM kunity.accounts o
+      WHERE o.organization_id = p_organization_id
+        AND o.member_id IS NULL
+        AND o.code = p_code
+        AND o.id <> v_id
+        AND o.is_active AND o.deleted_at IS NULL
+    ) THEN
+      RETURN v_id;
+    END IF;
+
+    BEGIN
+      UPDATE kunity.accounts
+      SET is_active = true, is_system = true, deleted_at = NULL
+      WHERE id = v_id AND (is_active IS NOT TRUE OR is_system IS NOT TRUE OR deleted_at IS NOT NULL);
+    EXCEPTION WHEN unique_violation THEN
+      NULL;  -- a concurrent activation won; the existing active row is fine
+    END;
     RETURN v_id;
   END IF;
 
@@ -818,6 +839,31 @@ BEGIN
     last_name       = excluded.last_name,
     updated_at      = now();
 
+  -- Create the admin_profiles routing row. The live version of this function had
+  -- this statement too, but it was UNREACHABLE: the insert above hit the
+  -- "kuntiy.members" typo, raised, and the blanket `exception when others` at the
+  -- bottom swallowed it - so the function always returned before reaching here.
+  -- With the typo fixed this statement really runs, which is what makes the
+  -- join-link signup work end to end.
+  --
+  -- admin_profiles.role is admin_role_enum (the live column), NOT
+  -- admin_profile_role; casting to the wrong enum fails with
+  -- "column role is of type admin_role_enum but expression is of type ...".
+  -- 'member' exists in both, so nothing is lost by using the column's type.
+  -- full_name is the only non-NOT NULL target left, so COALESCE it.
+  INSERT INTO public.admin_profiles (
+    id, tenant_id, role, email, app_type, full_name, created_at, updated_at
+  ) VALUES (
+    NEW.id, v_tenant_id, 'member'::public.admin_role_enum, NEW.email,
+    'sacco', v_full_name, now(), now()
+  )
+  ON CONFLICT (id) DO UPDATE SET
+    tenant_id  = excluded.tenant_id,
+    email      = excluded.email,
+    app_type   = excluded.app_type,
+    full_name  = COALESCE(excluded.full_name, public.admin_profiles.full_name),
+    updated_at = now();
+
   RETURN NEW;
 END;
 $function$;
@@ -898,13 +944,23 @@ CREATE INDEX IF NOT EXISTS idx_accounts_org_system
   ON kunity.accounts (organization_id, account_category, is_system)
   WHERE member_id IS NULL AND deleted_at IS NULL;
 
--- One system account per (organization, code). Without this, two concurrent
--- webhooks can both fail to find a cash account and both insert one, and the
--- organization silently accumulates parallel cash pools that the ledger will
--- only ever post to one of. Partial so soft-deleted rows do not block a repair.
--- Only created when the existing data already satisfies it, so the migration
--- can never fail on a dirty database; _org_cash_account()/_org_income_account()
--- fall back to a re-select on conflict either way.
+-- One ACTIVE system account per (organization, code). Without this, two
+-- concurrent webhooks can both fail to find a cash account and both insert one,
+-- and the organization silently accumulates parallel cash pools that the ledger
+-- will only ever post to one of.
+--
+-- The predicate includes `is_active`, deliberately. If it only excluded
+-- soft-deleted rows, a dormant (is_active = false) system account plus an active
+-- one would violate the index, and every subsequent INSERT of a system account
+-- for that org would start failing on deploy - a new failure mode created by a
+-- migration meant to remove one. With `is_active` in the predicate, two dormant
+-- rows can coexist (harmless: nothing posts to them) while two live cash pools
+-- cannot. _org_income_account() explicitly re-activates a dormant account inside
+-- this index's predicate, so it always takes the UPDATE path and never races.
+--
+-- Still gated: only created when the existing data already satisfies it, so the
+-- migration can never fail on a dirty database. Both helpers fall back to a
+-- re-select on conflict either way.
 DO $guard$
 BEGIN
   IF NOT EXISTS (
@@ -912,13 +968,20 @@ BEGIN
     WHERE schemaname = 'kunity' AND indexname = 'accounts_one_system_per_code'
   ) AND NOT EXISTS (
     SELECT 1 FROM kunity.accounts
-    WHERE is_system AND member_id IS NULL AND deleted_at IS NULL
+    WHERE is_system AND member_id IS NULL AND deleted_at IS NULL AND is_active
+      AND code IS NOT NULL
     GROUP BY organization_id, code
     HAVING count(*) > 1
+  ) AND NOT EXISTS (
+    -- code is nullable; a NULL code would make the unique index allow unlimited
+    -- duplicates. Refuse to build it on such data rather than pretend.
+    SELECT 1 FROM kunity.accounts
+    WHERE is_system AND member_id IS NULL AND deleted_at IS NULL AND is_active
+      AND code IS NULL
   ) THEN
     CREATE UNIQUE INDEX accounts_one_system_per_code
       ON kunity.accounts (organization_id, code)
-      WHERE is_system AND member_id IS NULL AND deleted_at IS NULL;
+      WHERE is_system AND member_id IS NULL AND deleted_at IS NULL AND is_active;
   END IF;
 END
 $guard$;
