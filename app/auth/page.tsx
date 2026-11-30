@@ -279,7 +279,16 @@ function AuthContent() {
         }
       }
     } catch (err: any) {
-      setError(err.message || 'An error occurred during authentication.');
+      const raw = err?.message || '';
+      // Supabase Auth wraps any sign-up trigger exception in this generic
+      // string and only logs the real reason server-side. The database now
+      // rejects a missing/deleted SACCO join link on purpose, so translate the
+      // wrapper into something the member can actually act on.
+      if (/database error saving new user/i.test(raw)) {
+        setError('We could not create your account. Your SACCO join link may have expired - ask your SACCO admin for a new one and try again.');
+      } else {
+        setError(raw || 'An error occurred during authentication.');
+      }
     } finally {
       setLoading(false);
     }
