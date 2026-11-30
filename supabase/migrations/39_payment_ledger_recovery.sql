@@ -462,6 +462,17 @@ BEGIN
     -- row would raise a unique violation and roll the whole payment back.
     -- Activate at most one row per product, and never a product that is already
     -- active.
+    -- A suspended or closed membership must NOT be unlocked by paying a fee.
+    -- activation_member_on_activation_payment() only promotes 'pending' -> 'active',
+    -- so for a suspended member the fee posts but the membership stays suspended;
+    -- unlocking the accounts here would hand them a working dashboard anyway.
+    IF NOT EXISTS (
+      SELECT 1 FROM kunity.members m
+      WHERE m.id = v_pr.member_id
+        AND m.organization_id = v_pr.organization_id
+        AND m.deleted_at IS NULL
+        AND m.status IN ('suspended', 'closed', 'rejected')
+    ) THEN
     UPDATE kunity.member_savings ms
     SET status = 'active'
     WHERE ms.id IN (
@@ -499,6 +510,7 @@ BEGIN
           AND ms.status = 'active'
           AND ms.account_id IS NOT NULL
       );
+    END IF;
 
     RETURN jsonb_build_object(
       'message', 'Account activation successful',
@@ -676,6 +688,26 @@ WHERE ms.account_id = a.id
   AND a.account_category = 'asset';
 
 -- ---------------------------------------------------------------------------
+-- 5. Member status vocabulary: 'rejected' was unreachable.
+--
+--    The live CHECK is (status = ANY ('pending','active','suspended','closed')).
+--    But TWO things in the app depend on 'rejected':
+--      * POST /api/admin/members { action: 'reject' } writes status='rejected'
+--        -> every "Decline" in the admin console is a 500 (live-verified);
+--      * /api/auth/profile blocks re-registration by matching status='rejected'
+--        -> the guard could never match, so the decline never stuck.
+--    Widen the constraint. The old (string) form is dropped by name and the new
+--    one added with the same name, so re-running is a no-op.
+-- ---------------------------------------------------------------------------
+ALTER TABLE kunity.members DROP CONSTRAINT IF EXISTS members_status_check;
+ALTER TABLE kunity.members
+  ADD CONSTRAINT members_status_check
+  CHECK (status IS NULL OR status = ANY (ARRAY[
+    'pending'::text, 'active'::text, 'suspended'::text, 'closed'::text,
+    'rejected'::text, 'pending_approval'::text
+  ]));
+
+-- ---------------------------------------------------------------------------
 -- 5. Signup must not skip the activation gate.
 -- ---------------------------------------------------------------------------
 
@@ -818,6 +850,38 @@ BEGIN
   RETURN NEW;
 END;
 $function$;
+
+-- ---------------------------------------------------------------------------
+-- 5d. Disarm the legacy LivePay engine.
+--
+--    kunity.process_livepay_webhook() is the ORIGINAL money engine, still
+--    SECURITY DEFINER and still granted to service_role. It is weaker than the
+--    engine in every way that matters:
+--      * it posts whatever p_amount it is handed (no amount-vs-intent check);
+--      * it never compares currency;
+--      * it does not check that the request is inbound or a known type.
+--    Nothing in the application calls it, and every payment_requests row in the
+--    live database belongs to 'najiki' (verified: 82/82), so there is no traffic
+--    that can legitimately need it.
+--
+--    It used to fail closed only by accident: it RAISEs when no org cash account
+--    exists, and none existed. The backfill in this migration CREATES those
+--    accounts, so leaving it executable would trade a dead function for a live,
+--    unvalidated back door into the ledger. Revoke it.
+--
+--    Non-destructive: the function body is untouched and can be re-granted with
+--    GRANT EXECUTE ... TO service_role if a LivePay integration is ever restored.
+-- ---------------------------------------------------------------------------
+DO $guard$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'kunity' AND p.proname = 'process_livepay_webhook'
+  ) THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION kunity.process_livepay_webhook(text, text, numeric, numeric, text, jsonb) FROM PUBLIC, anon, authenticated, service_role';
+  END IF;
+END
+$guard$;
 
 -- ---------------------------------------------------------------------------
 -- 6. Indexes the money paths actually need.

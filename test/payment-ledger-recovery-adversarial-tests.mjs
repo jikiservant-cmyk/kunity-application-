@@ -295,6 +295,93 @@ console.log('\n== A6b. A NOT-YET-ACTIVATED member deposits ==');
 }
 
 // ===========================================================================
+console.log('\n== A13. Paying the activation fee while SUSPENDED must not unlock anything ==');
+{
+  const db = await setup();
+  const SUS = '22222222-0000-0000-0000-000000000013';
+  await db.exec(`
+    INSERT INTO kunity.members (id, organization_id, status) VALUES ('${SUS}','${ORG}','suspended');
+    INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, is_active, is_system)
+      VALUES ('${ORG}','${SUS}','W','SUS13','liability',false,false);
+    INSERT INTO kunity.member_savings (organization_id, member_id, account_id, status)
+      SELECT '${ORG}','${SUS}', id, 'frozen' FROM kunity.accounts WHERE code='SUS13';
+    INSERT INTO kunity.payment_requests (organization_id,member_id,amount,currency,status,payment_type,internal_reference,direction,provider)
+      VALUES ('${ORG}','${SUS}',5000,'UGX','pending','account_activation','SUS13-ACT','inbound','najiki');
+  `);
+  const r = await call(db, { ref: 'SUS13-ACT', amount: 5000, type: 'account_activation', member: SUS });
+  record('A13 the payment itself is still recorded (the money was taken)',
+    r.message === 'Account activation successful', JSON.stringify(r).slice(0, 150));
+  record('A13 the membership stays suspended',
+    (await one(db, `SELECT status FROM kunity.members WHERE id='${SUS}'`)).status === 'suspended');
+  record('A13 the savings plan is NOT unlocked',
+    (await one(db, `SELECT status FROM kunity.member_savings WHERE account_id=(SELECT id FROM kunity.accounts WHERE code='SUS13')`)).status === 'frozen');
+  record('A13 the account is NOT unlocked',
+    (await one(db, `SELECT is_active FROM kunity.accounts WHERE code='SUS13'`)).is_active === false);
+  record('A13 the fee is still booked to income (no money vanishes)',
+    (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference='SUS13-ACT'`)).c === 1);
+}
+
+// ===========================================================================
+console.log('\n== A14. The admin "Decline" path and the re-registration guard ==');
+{
+  const db = await setup();
+  const DEC = '22222222-0000-0000-0000-000000000014';
+  await db.exec(`INSERT INTO kunity.members (id, organization_id, status) VALUES ('${DEC}','${ORG}','pending')`);
+  // This is exactly what POST /api/admin/members { action: 'reject' } does.
+  let declineError = null;
+  try {
+    await db.exec(`UPDATE kunity.members SET status='rejected' WHERE id='${DEC}'`);
+  } catch (e) { declineError = e.message; }
+  record('A14 an admin can decline a member (the live CHECK used to reject it)',
+    !declineError && (await one(db, `SELECT status FROM kunity.members WHERE id='${DEC}'`)).status === 'rejected',
+    declineError || '');
+  // The re-registration guard looks for exactly this, so it can now match.
+  record('A14 the declined member is visible to the re-registration guard',
+    (await one(db, `SELECT count(*)::int c FROM kunity.members WHERE organization_id='${ORG}' AND status='rejected'`)).c === 1);
+  // A junk status must still be refused: widening must not mean "anything goes".
+  let junkError = null;
+  try {
+    await db.exec(`UPDATE kunity.members SET status='bogus' WHERE id='${DEC}'`);
+  } catch (e) { junkError = e.message; }
+  record('A14 a bogus status is still refused by the CHECK', !!junkError, String(junkError).slice(0, 80));
+}
+
+// ===========================================================================
+console.log('\n== A15. The legacy LivePay engine must not be left armed by the backfill ==');
+{
+  // The harness does not ship migration 02, so create the real legacy function
+  // first: that is the state the live database is in.
+  const db = await setup({ applyMigration: false });
+  await db.exec(`
+    CREATE OR REPLACE FUNCTION kunity.process_livepay_webhook(
+      p_internal_reference TEXT, p_status TEXT, p_amount NUMERIC,
+      p_fee NUMERIC, p_currency TEXT, p_payload JSONB
+    ) RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER AS $l$
+    DECLARE v_pr kunity.payment_requests%ROWTYPE; v_cash uuid;
+    BEGIN
+      SELECT * INTO v_pr FROM kunity.payment_requests WHERE internal_reference = p_internal_reference FOR UPDATE;
+      IF NOT FOUND THEN RETURN jsonb_build_object('success', false, 'error', 'Unknown payment reference'); END IF;
+      SELECT id INTO v_cash FROM kunity.accounts WHERE organization_id = v_pr.organization_id
+        AND account_category = 'asset' AND is_active AND (code ILIKE '%WALLET%' OR code ILIKE '%CASH%') LIMIT 1;
+      IF v_cash IS NULL THEN RAISE EXCEPTION 'Missing primary cash/wallet asset account'; END IF;
+      RETURN jsonb_build_object('message', 'legacy engine posted', 'trusted_amount', p_amount);
+    END; $l$;
+    GRANT EXECUTE ON FUNCTION kunity.process_livepay_webhook(text,text,numeric,numeric,text,jsonb) TO service_role;
+  `);
+  const before = await one(db, `SELECT has_function_privilege('service_role',
+    'kunity.process_livepay_webhook(text,text,numeric,numeric,text,jsonb)', 'EXECUTE') AS ok`);
+  record('A15 before the migration, service_role can call the unguarded legacy engine', before.ok === true);
+
+  await db.exec(read(MIGRATION));
+  const after = await one(db, `SELECT has_function_privilege('service_role',
+    'kunity.process_livepay_webhook(text,text,numeric,numeric,text,jsonb)', 'EXECUTE') AS ok`);
+  record('A15 after the migration, service_role can no longer call it', after.ok === false);
+  record('A15 the function still exists (revoked, not dropped — re-grantable)',
+    !!(await one(db, `SELECT 1 AS ok FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='kunity' AND p.proname='process_livepay_webhook'`))?.ok);
+}
+
+// ===========================================================================
 console.log('\n== A7. Payment on an org with no system accounts and no ACT_FEE ==');
 {
   const db = await setup({ applyMigration: false });
