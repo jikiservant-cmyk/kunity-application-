@@ -1,0 +1,295 @@
+/**
+ * /api/cron/tick — the one URL a scheduler must call.
+ *
+ * This imports the REAL route handler and stubs only the Supabase client, in the
+ * same way test/najiki-webhook-e2e-tests.mjs does. What is under test is the
+ * route's decision-making: auth, stage isolation, and that one failing stage
+ * cannot stop the others (a NaJiki outage must not also stop loan reminders).
+ *
+ * Run: node --import ./test/lib/ts-resolve.mjs test/cron-tick-tests.mjs
+ */
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+import { register } from 'node:module';
+
+const SECRET = 'cron_test_secret_0123456789';
+process.env.CRON_SECRET = SECRET;
+// The route refuses to construct a client without these; the client itself is
+// stubbed, so the values only have to be present.
+process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://stub.supabase.co';
+process.env.SUPABASE_SERVICE_ROLE_KEY = 'stub-service-role-key';
+
+let passed = 0;
+const check = async (name, fn) => {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ok - ${name}`);
+  } catch (e) {
+    console.log(`  FAIL - ${name}: ${e.message}`);
+    throw e;
+  }
+};
+
+// ------------------------------------------------------------- stub client --
+const state = {
+  rpcCalls: [],
+  rpcHandlers: {},
+  payoutsQueue: [],
+  updates: [],
+};
+
+const fake = {
+  schema() {
+    return fake;
+  },
+  from(table) {
+    const q = { table, filters: {}, payload: null };
+    const b = {
+      select() {
+        return b;
+      },
+      update(p) {
+        q.payload = p;
+        return b;
+      },
+      eq(k, v) {
+        q.filters[k] = v;
+        return b;
+      },
+      in(k, v) {
+        q.filters[k] = v;
+        return b;
+      },
+      is(k, v) {
+        q.filters[k] = v;
+        return b;
+      },
+      order() {
+        return b;
+      },
+      limit() {
+        return b;
+      },
+      maybeSingle() {
+        return Promise.resolve({ data: null, error: null });
+      },
+      single() {
+        return Promise.resolve({ data: null, error: null });
+      },
+      then(res) {
+        if (q.payload) {
+          state.updates.push({ table, payload: q.payload, filters: q.filters });
+          return Promise.resolve({ data: null, error: null }).then(res);
+        }
+        if (table === 'withdrawal_payouts') {
+          return Promise.resolve({ data: state.payoutsQueue, error: null }).then(res);
+        }
+        return Promise.resolve({ data: [], error: null }).then(res);
+      },
+    };
+    return b;
+  },
+  rpc(name, args) {
+    state.rpcCalls.push({ name, args });
+    const h = state.rpcHandlers[name];
+    if (!h) return Promise.resolve({ data: null, error: null });
+    if (h instanceof Error) throw h;
+    return Promise.resolve(h(args));
+  },
+};
+
+globalThis.__FAKE_SUPABASE_CLIENT__ = fake;
+
+const stubUrl = pathToFileURL('/home/user/kunity-application-/test/lib/__stub-supabase.mjs').href;
+register(
+  'data:text/javascript,' +
+    encodeURIComponent(`
+import { existsSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL as pfu } from 'node:url';
+const ROOT = '/home/user/kunity-application-/';
+
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === '@supabase/supabase-js') {
+    return { url: ${JSON.stringify(stubUrl)}, shortCircuit: true };
+  }
+  if (specifier === 'next/server') {
+    return { url: ${JSON.stringify(pathToFileURL('/home/user/kunity-application-/node_modules/next/server.js').href)}, shortCircuit: true };
+  }
+
+  // The app uses the tsconfig path alias '@/...'. Node knows nothing about it.
+  const base = specifier.startsWith('@/')
+    ? ROOT + specifier.slice(2)
+    : (context.parentURL && context.parentURL.startsWith('file:') &&
+       (specifier.startsWith('./') || specifier.startsWith('../')))
+      ? fileURLToPath(new URL(specifier, context.parentURL))
+      : null;
+
+  if (base && !/\\.[cm]?[jt]sx?$/.test(base)) {
+    for (const ext of ['.ts', '.tsx', '/index.ts']) {
+      if (existsSync(base + ext)) {
+        return { url: pfu(base + ext).href, shortCircuit: true };
+      }
+    }
+  }
+  if (base && existsSync(base)) {
+    return { url: pfu(base).href, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}`),
+  import.meta.url
+);
+
+const { GET, POST } = await import('../app/api/cron/tick/route.ts');
+
+const req = (auth = `Bearer ${SECRET}`) => ({
+  headers: {
+    get: (k) => (k.toLowerCase() === 'authorization' ? auth : null),
+  },
+  nextUrl: { searchParams: new URLSearchParams() },
+});
+
+const reset = () => {
+  state.rpcCalls = [];
+  state.rpcHandlers = {};
+  state.payoutsQueue = [];
+  state.updates = [];
+};
+
+const silence = () => {
+  const o = { e: console.error, w: console.warn };
+  console.error = () => {};
+  console.warn = () => {};
+  return () => {
+    console.error = o.e;
+    console.warn = o.w;
+  };
+};
+
+console.log('cron tick');
+
+// --------------------------------------------------------------------- auth --
+await check('no Authorization header is rejected with 401', async () => {
+  reset();
+  const res = await GET(req(null));
+  assert.equal(res.status, 401);
+  assert.equal(state.rpcCalls.length, 0, 'nothing may run unauthenticated');
+});
+
+await check('a wrong secret is rejected with 401 and runs nothing', async () => {
+  reset();
+  const res = await GET(req('Bearer wrong-secret-value'));
+  assert.equal(res.status, 401);
+  assert.equal(state.rpcCalls.length, 0);
+});
+
+await check('POST is accepted with the same secret as GET', async () => {
+  reset();
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: null });
+  const res = await POST(req());
+  assert.ok([200, 207].includes(res.status), `got ${res.status}`);
+});
+
+// ------------------------------------------------------------------- stages --
+await check('an empty queue is a clean 200 and does no work', async () => {
+  reset();
+  state.rpcHandlers.payout_queue_health = () => ({
+    data: { needs_review: 0, oldest_pending_age_seconds: null, pending: 0 },
+    error: null,
+  });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: null });
+  const res = await GET(req());
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.stages.payouts.processed, 0);
+  assert.equal(body.stages.health.ok, true);
+});
+
+await check('all three stages run, in order payouts -> health -> reminders', async () => {
+  reset();
+  state.rpcHandlers.payout_queue_health = () => ({
+    data: { needs_review: 0, oldest_pending_age_seconds: null },
+    error: null,
+  });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: { swept: 1 }, error: null });
+  const res = await GET(req());
+  const body = await res.json();
+  assert.ok('payouts' in body.stages && 'health' in body.stages && 'loan_reminders' in body.stages);
+  assert.equal(body.stages.loan_reminders.ok, true);
+});
+
+await check('a failing reminder stage does NOT stop payouts (stage isolation)', async () => {
+  reset();
+  state.rpcHandlers.payout_queue_health = () => ({
+    data: { needs_review: 0, oldest_pending_age_seconds: null },
+    error: null,
+  });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: { message: 'sweep exploded' } });
+  const res = await GET(req());
+  const body = await res.json();
+  assert.equal(res.status, 207, 'partial failure must be visible as 207');
+  assert.equal(body.success, false);
+  assert.equal(body.stages.payouts.ok, true, 'payouts still ran');
+  assert.equal(body.stages.health.ok, true, 'health still ran');
+  assert.equal(body.stages.loan_reminders.ok, false);
+  assert.match(body.stages.loan_reminders.error, /sweep exploded/);
+});
+
+await check('a failing health stage does NOT stop reminders', async () => {
+  reset();
+  state.rpcHandlers.payout_queue_health = () => ({ data: null, error: { message: 'health down' } });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: { swept: 1 }, error: null });
+  const res = await GET(req());
+  const body = await res.json();
+  assert.equal(body.stages.loan_reminders.ok, true, 'reminders still ran');
+});
+
+await check('an RPC that THROWS is caught, not propagated as a 500', async () => {
+  reset();
+  state.rpcHandlers.run_loan_overdue_sweep = new Error('kaboom');
+  state.rpcHandlers.payout_queue_health = () => ({ data: { needs_review: 0, oldest_pending_age_seconds: null }, error: null });
+  const res = await GET(req());
+  assert.equal(res.status, 207);
+  const body = await res.json();
+  assert.equal(body.stages.loan_reminders.ok, false);
+  assert.match(body.stages.loan_reminders.error, /kaboom/);
+});
+
+await check('a needs_review payout is surfaced, not swallowed', async () => {
+  reset();
+  const restore = silence();
+  try {
+    state.rpcHandlers.payout_queue_health = () => ({
+      data: { needs_review: 2, oldest_pending_age_seconds: 5 },
+      error: null,
+    });
+    state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: null });
+    const res = await GET(req());
+    const body = await res.json();
+    assert.equal(body.stages.health.needs_review, 2);
+    assert.ok(body.stages.health.alerts.includes('payouts_need_review'));
+  } finally {
+    restore();
+  }
+});
+
+await check('an old pending payout is reported', async () => {
+  reset();
+  const restore = silence();
+  try {
+    state.rpcHandlers.payout_queue_health = () => ({
+      data: { needs_review: 0, oldest_pending_age_seconds: 3600 },
+      error: null,
+    });
+    state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: null });
+    const res = await GET(req());
+    const body = await res.json();
+    assert.equal(body.stages.health.oldest_pending_age_seconds, 3600);
+    assert.ok(body.stages.health.alerts.includes('payouts_pending_too_long'));
+  } finally {
+    restore();
+  }
+});
+
+console.log(`\n${passed} checks passed`);

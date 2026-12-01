@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
+import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 
 /**
  * Loan due and overdue reminders. Round 10, Task 2.
@@ -56,26 +56,9 @@ import { createClient } from '@supabase/supabase-js';
 
 export const dynamic = 'force-dynamic';
 
-function authorized(req: NextRequest): boolean {
-  const secret = process.env.CRON_SECRET;
-  if (!secret) return false;
-
-  const header = req.headers.get('authorization') || '';
-  const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
-
-  // Constant-time comparison: length is fixed by hashing both sides first, so
-  // the comparison cannot leak the secret one character at a time.
-  // Constant-time comparison over fixed-length digests. Comparing the raw
-  // buffers would leak the secret's length, and would also require equal-length
-  // buffers; hashing both first makes every comparison the same length.
-  const a = crypto.createHash('sha256').update(provided).digest();
-  const b = crypto.createHash('sha256').update(secret).digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
 async function run(req: NextRequest) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (!cronAuthorized(req)) {
+    return NextResponse.json(CRON_UNAUTHORIZED, { status: 401 });
   }
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';

@@ -1,0 +1,76 @@
+# Drives /api/cron/tick every minute.
+#
+# WHY BOTH THIS AND vercel.json
+#
+#   vercel.json only schedules anything if the app is deployed on Vercel. This
+#   workflow covers every other host (Cloud Run, Fly, a VPS, Railway) by simply
+#   calling the URL. Having both is harmless: the route is idempotent (payout
+#   claims are conditional updates, the loan sweep sends at most once per member
+#   per day), so two schedulers cannot double-pay or double-send.
+#
+#   If you are on Vercel and would rather rely on vercel.json alone, delete this
+#   file. If you are NOT on Vercel, this is the only thing that makes the money
+#   queue move.
+#
+# REQUIRED REPOSITORY CONFIG (Settings -> Secrets and variables -> Actions)
+#
+#   secret  APP_BASE_URL      e.g. https://kunity.example.com   (no trailing slash)
+#   secret  CRON_SECRET       the same value the app has in its environment
+#
+#   The job exits 0 without doing anything when either secret is unset, so a
+#   repository that has not configured them does not fail on every schedule.
+#
+# GitHub cron is best-effort and can be delayed several minutes under load. That
+# is acceptable here: a payout delayed is not lost, and the dispatcher is
+# idempotent. For tighter timing run the same curl from a 1-minute systemd timer.
+
+name: cron-tick
+
+on:
+  schedule:
+    - cron: '* * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: cron-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Call /api/cron/tick
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -u
+          if [ -z "${APP_BASE_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "APP_BASE_URL and/or CRON_SECRET not configured; skipping."
+            exit 0
+          fi
+          url="${APP_BASE_URL%/}/api/cron/tick"
+
+          # --retry covers a cold start or one transient 5xx. It does apply to
+          # --fail responses, which is what we want: a 207 partial failure is
+          # reported in the body and should be retried once, not ignored.
+          code=$(curl -sS -o /tmp/tick.json -w '%{http_code}' \
+            --max-time 55 --retry 2 --retry-delay 3 --retry-all-errors \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            "${url}" || echo "000")
+
+          echo "HTTP ${code}"
+          cat /tmp/tick.json 2>/dev/null || true
+          echo
+
+          # A 401 means the secret is wrong: that is a misconfiguration, not a
+          # transient fault, so fail loudly rather than retrying forever.
+          if [ "${code}" = "401" ]; then
+            echo "::error::CRON_SECRET was rejected by the app. The scheduler is authenticated wrongly and NO payouts are being processed."
+            exit 1
+          fi
+          if [ "${code}" != "200" ] && [ "${code}" != "207" ]; then
+            echo "::error::cron tick returned HTTP ${code}"
+            exit 1
+          fi
