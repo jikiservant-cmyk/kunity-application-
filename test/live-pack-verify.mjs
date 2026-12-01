@@ -91,6 +91,7 @@ const files = [
   '08_balance_reconciliation.sql',
   '09_payout_reversal_and_loan_repayment.sql',
   '10_payout_settlement_notification.sql',
+  '11_payout_function_privileges.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1427,6 +1428,45 @@ console.log('\n== 21. a payout notification settles the queue (file 10) ==');
   // provider_ref is absent it violates withdrawal_payouts_sent_chk.
   record('a replayed success is treated as settled and does nothing',
     /v_payout.status = 'sent'/.test(src) && /already_settled', true/.test(src));
+}
+
+console.log('\n== 22. no money function is left executable by anon (file 11) ==');
+{
+  // The live exploit this section exists for: settle_payout_from_notification
+  // shipped with proacl = NULL, i.e. the default PUBLIC EXECUTE grant. anon could
+  // call it through PostgREST and mark a member's withdrawal paid with a forged
+  // provider reference, while the dispatcher never sent the money.
+  const moneyFns = [
+    'member_withdraw_atomic',
+    'settle_payout_from_notification',
+    'reverse_failed_payout',
+    'disburse_loan_atomic',
+    'process_najiki_webhook',
+    'sync_member_id_to_admin_profile',
+  ];
+  for (const name of moneyFns) {
+    const rows = await q(`SELECT has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_can,
+        has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_can
+      FROM pg_proc p WHERE p.pronamespace='kunity'::regnamespace AND p.proname='${name}'`);
+    if (!rows.length) {
+      // Not created by this pack (it lives in the app's main migration set).
+      // Absent is not exposed, so it cannot fail this invariant.
+      record(`${name} is not present here; nothing to expose`, true);
+      continue;
+    }
+    const r = rows[0];
+    record(`${name} is not executable by anon`, r.anon_can === false);
+    record(`${name} is not executable by authenticated`, r.auth_can === false);
+  }
+
+  // Belt and braces: the migration itself has to carry the REVOKE, because a
+  // file that only *looks* correct is how the hole reached production.
+  const src = read(`${PACK}/11_payout_function_privileges.sql`);
+  const owned = ['settle_payout_from_notification', 'reverse_failed_payout', 'member_withdraw_atomic'];
+  for (const name of owned) {
+    record(`file 11 revokes ${name}`, new RegExp(`REVOKE[^;]*${name}`).test(src));
+    record(`file 11 re-grants ${name} to service_role`, new RegExp(`GRANT[^;]*${name}[^;]*service_role`).test(src));
+  }
 }
 
 console.log('\n-- nothing outside kunity was touched --');

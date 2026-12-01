@@ -138,6 +138,22 @@ BEGIN
       v_payout.id USING ERRCODE = '22023';
   END IF;
 
+  -- IN FLIGHT. 'sending' means a dispatcher claimed this payout and its send
+  -- outcome is not known: the money MAY already have left. Reversing now credits
+  -- the member's wallet while the mobile-money transfer is still pending, and if
+  -- it then lands the member is paid twice with no way to claw it back.
+  --
+  -- This was reachable: the guard above only covered 'sent'. The dispatcher and
+  -- the notification route both avoid it by construction, but reverse_failed_payout
+  -- is a SECURITY DEFINER money function and must enforce its own invariant
+  -- rather than trusting every caller to be careful.
+  --
+  -- 'cancelled' is deliberately still allowed below: nothing was ever sent.
+  IF v_payout.status = 'sending' THEN
+    RAISE EXCEPTION 'Payout % is still in flight (sending); it cannot be reversed until its outcome is known. Reconcile it against the provider first.',
+      v_payout.id USING ERRCODE = '22023';
+  END IF;
+
   IF v_payout.status = 'cancelled' THEN
     -- Cancelled means nothing was ever sent, but the ledger debit still has to
     -- come back. Fall through and reverse it.
