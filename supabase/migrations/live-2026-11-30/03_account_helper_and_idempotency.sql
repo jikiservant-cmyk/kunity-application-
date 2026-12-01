@@ -161,7 +161,15 @@ AS $fn$
 DECLARE
   v_row kunity.money_idempotency_keys%ROWTYPE;
 BEGIN
+  -- Bounds must match money_idempotency_keys_key_chk exactly. Without the
+  -- upper bound a 250-character key escaped this check and surfaced as a raw
+  -- CHECK CONSTRAINT violation (23514), which the API maps to a 500.
   IF p_key IS NULL OR length(trim(p_key)) < 8 THEN
+    RAISE EXCEPTION 'A valid idempotency key is required for this operation'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF length(p_key) > 200 THEN
     RAISE EXCEPTION 'A valid idempotency key is required for this operation'
       USING ERRCODE = '22023';
   END IF;

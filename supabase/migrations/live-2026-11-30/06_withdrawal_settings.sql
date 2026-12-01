@@ -183,6 +183,92 @@ BEGIN
 END;
 $fn$;
 
+-- ---------------------------------------------------------------------------
+-- Strict limit readers.
+--
+-- _setting_num/_setting_int fall back to the default on a malformed value.
+-- That is right for a timezone or a toggle, and WRONG for a money limit: a
+-- typo like '5OO000' (letter O) silently restored the permissive 500,000
+-- default, and a negative value did the same. For limits, a bad value must
+-- stop the withdrawal and tell an operator to fix the setting, not quietly
+-- hand out the default.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION kunity._setting_limit_num(
+  p_organization_id UUID,
+  p_key             TEXT,
+  p_default         NUMERIC
+)
+RETURNS NUMERIC
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, kunity, pg_temp
+AS $fn$
+DECLARE
+  v_raw TEXT;
+  v_out NUMERIC;
+BEGIN
+  SELECT s.value INTO v_raw
+  FROM kunity.org_settings s
+  WHERE s.organization_id = p_organization_id AND s.key = p_key;
+
+  IF v_raw IS NULL OR btrim(v_raw) = '' THEN
+    RETURN p_default;                       -- never configured: documented default
+  END IF;
+
+  BEGIN
+    v_out := btrim(v_raw)::NUMERIC;
+  EXCEPTION WHEN others THEN
+    RAISE EXCEPTION 'The withdrawal limit % is not a number; fix it in Admin > Settings', p_key
+      USING ERRCODE = '22023';
+  END;
+
+  IF v_out = 'NaN'::numeric OR v_out IN ('Infinity'::numeric, '-Infinity'::numeric) THEN
+    RAISE EXCEPTION 'The withdrawal limit % is not a finite number; fix it in Admin > Settings', p_key
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF v_out < 0 THEN
+    RAISE EXCEPTION 'The withdrawal limit % is negative; fix it in Admin > Settings', p_key
+      USING ERRCODE = '22023';
+  END IF;
+
+  RETURN v_out;                             -- 0 is a real value: "disabled"
+END;
+$fn$;
+
+CREATE OR REPLACE FUNCTION kunity._setting_limit_int(
+  p_organization_id UUID,
+  p_key             TEXT,
+  p_default         INTEGER
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, kunity, pg_temp
+AS $fn$
+DECLARE
+  v_num NUMERIC;
+BEGIN
+  v_num := kunity._setting_limit_num(p_organization_id, p_key, p_default::NUMERIC);
+  IF v_num > 2147483647 THEN
+    RAISE EXCEPTION 'The withdrawal limit % is out of range; fix it in Admin > Settings', p_key
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN trunc(v_num)::INTEGER;
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION kunity._setting_limit_num(UUID, TEXT, NUMERIC) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION kunity._setting_limit_int(UUID, TEXT, INTEGER) FROM PUBLIC, anon, authenticated;
+-- Called from inside member_withdraw_atomic, which is SECURITY DEFINER and runs
+-- as the owner, so this grant is belt-and-braces for a direct service_role call
+-- made while debugging settings. It does not widen anything: both anon and
+-- authenticated stay revoked.
+GRANT EXECUTE ON FUNCTION kunity._setting_limit_num(UUID, TEXT, NUMERIC) TO service_role;
+GRANT EXECUTE ON FUNCTION kunity._setting_limit_int(UUID, TEXT, INTEGER) TO service_role;
+
 REVOKE ALL ON FUNCTION kunity._setting_num(UUID, TEXT, NUMERIC)  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION kunity._setting_int(UUID, TEXT, INTEGER)  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION kunity._setting_bool(UUID, TEXT, BOOLEAN) FROM PUBLIC, anon, authenticated;
@@ -256,7 +342,10 @@ DECLARE
   v_currency    TEXT;
   v_savings_rows INTEGER;
   v_blocking     INTEGER;
+  v_no_withdraw   INTEGER;
   v_min_balance NUMERIC;
+  v_phone       TEXT;
+  v_payout_id   UUID;
   v_result      JSONB;
 BEGIN
   -- A retry that is queued behind the first attempt on the same member row
@@ -268,7 +357,15 @@ BEGIN
       USING ERRCODE = '22023';
   END IF;
 
-  IF p_amount IS NULL OR p_amount <> p_amount THEN
+  -- Postgres treats NaN = NaN as TRUE, so `p_amount <> p_amount` is FALSE for
+  -- NaN and never fires. The old check was dead code; the value was only
+  -- stopped later by NaN evaluating above 1e15. Both are now explicit.
+  IF p_amount IS NULL OR p_amount = 'NaN'::numeric THEN
+    RAISE EXCEPTION 'Withdrawal amount must be a finite number greater than zero'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_amount IN ('Infinity'::numeric, '-Infinity'::numeric) THEN
     RAISE EXCEPTION 'Withdrawal amount must be a finite number greater than zero'
       USING ERRCODE = '22023';
   END IF;
@@ -295,13 +392,22 @@ BEGIN
   -- whether withdrawals are enabled for that SACCO.
   -- LOCK ORDER (documented, every money RPC must follow it):
   --   members -> accounts -> sacco_wallets
-  SELECT m.id, m.status, m.profile_id
+  --
+  -- FOR NO KEY UPDATE, not FOR UPDATE. Ten tables carry a foreign key to
+  -- kunity.members (accounts, journal_lines, loans, loan_installments via
+  -- loans, loan_repayments, member_savings, money_idempotency_keys,
+  -- payment_requests, loan_applications, loan_penalties). Every INSERT into
+  -- any of them takes a KEY SHARE lock on the member row, and FOR UPDATE
+  -- conflicts with KEY SHARE, so FOR UPDATE here would block the deposit
+  -- webhook and deadlock against it. NO KEY UPDATE still serialises writers
+  -- on this row without blocking FK checks.
+  SELECT m.id, m.status, m.profile_id, m.phone
   INTO v_member
   FROM kunity.members m
   WHERE m.id = p_member_id
     AND m.organization_id = p_organization_id
     AND m.deleted_at IS NULL
-  FOR UPDATE;
+  FOR NO KEY UPDATE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
@@ -340,7 +446,7 @@ BEGIN
     AND a.member_id = p_member_id
     AND a.organization_id = p_organization_id
     AND a.deleted_at IS NULL
-  FOR UPDATE;
+  FOR NO KEY UPDATE;
 
   IF NOT FOUND THEN
     -- Same message whether it does not exist or belongs to someone else.
@@ -353,58 +459,46 @@ BEGIN
 
   v_currency := COALESCE(v_account.currency, 'UGX');
 
+  -- Destination for the payout leg, recorded now so a dispute has evidence even
+  -- if the member changes their number before the worker runs.
+  v_phone := NULLIF(btrim(COALESCE(v_member.phone, '')), '');
+
   -- ---- savings link ------------------------------------------------------
-  -- This used to loop over every savings link the MEMBER held and ignore the
-  -- account being debited. Two consequences, both real:
-  --   * a member with a fixed-deposit product (allows_withdrawals = false) was
-  --     blocked from withdrawing their ordinary savings;
-  --   * the reverse — an account with a permissive product let the member's
-  --     whole balance out of an account whose own product forbids it.
-  -- The check is now tied to the account being debited.
-  SELECT count(*), count(*) FILTER (WHERE ms.status <> 'active')
-  INTO v_savings_rows, v_blocking
+  -- ONE query, LEFT JOINed, that fails CLOSED. Three separate checks let four
+  -- different holes through:
+  --   * `sp.allows_withdrawals IS FALSE` passed NULL straight through;
+  --   * a soft-deleted product, or one from another org, made the inner JOIN
+  --     return nothing -> no block at all, and MAX() of nothing = 0 -> no
+  --     minimum-balance check either;
+  --   * `ms.status <> 'active'` passed a NULL status through.
+  -- The join is now on the account being debited, the product conditions live
+  -- in the JOIN (so a missing product is counted, not skipped), and every test
+  -- is IS DISTINCT FROM / IS NOT TRUE.
+  SELECT count(*),
+         count(*) FILTER (WHERE ms.status IS DISTINCT FROM 'active'),
+         count(*) FILTER (WHERE sp.id IS NULL OR sp.allows_withdrawals IS NOT TRUE),
+         MAX(COALESCE(sp.min_balance, 0))
+  INTO v_savings_rows, v_blocking, v_no_withdraw, v_min_balance
   FROM kunity.member_savings ms
+  LEFT JOIN kunity.savings_products sp
+    ON sp.id = ms.savings_product_id
+   AND sp.organization_id = p_organization_id
+   AND sp.deleted_at IS NULL
   WHERE ms.account_id = p_account_id
     AND ms.member_id = p_member_id
     AND ms.organization_id = p_organization_id
     AND ms.deleted_at IS NULL;
 
   IF v_savings_rows > 0 THEN
-    -- Live carries a CHECK allowing only ('active','closed','frozen'), so this
-    -- allowlist and the frozen check below agree.
     IF v_blocking > 0 THEN
       RAISE EXCEPTION 'This savings account is frozen or closed; withdrawals are not allowed'
         USING ERRCODE = '22023';
     END IF;
 
-    IF EXISTS (
-      SELECT 1
-      FROM kunity.member_savings ms
-      JOIN kunity.savings_products sp ON sp.id = ms.savings_product_id
-      WHERE ms.account_id = p_account_id
-        AND ms.member_id = p_member_id
-        AND ms.organization_id = p_organization_id
-        AND ms.deleted_at IS NULL
-        AND sp.organization_id = p_organization_id
-        AND sp.deleted_at IS NULL
-        AND sp.allows_withdrawals IS FALSE
-    ) THEN
+    IF v_no_withdraw > 0 THEN
       RAISE EXCEPTION 'Withdrawals are not allowed on this savings product'
         USING ERRCODE = '22023';
     END IF;
-
-    -- savings_products.min_balance existed live and was never enforced: a
-    -- product with a 20,000 floor could be drained to zero by withdrawals.
-    SELECT MAX(COALESCE(sp.min_balance, 0))
-    INTO v_min_balance
-    FROM kunity.member_savings ms
-    JOIN kunity.savings_products sp ON sp.id = ms.savings_product_id
-    WHERE ms.account_id = p_account_id
-      AND ms.member_id = p_member_id
-      AND ms.organization_id = p_organization_id
-      AND ms.deleted_at IS NULL
-      AND sp.organization_id = p_organization_id
-      AND sp.deleted_at IS NULL;
 
     IF COALESCE(v_min_balance, 0) > 0
        AND COALESCE(v_account.cached_balance, 0) - p_amount < v_min_balance THEN
@@ -412,13 +506,10 @@ BEGIN
         USING ERRCODE = '22023';
     END IF;
   ELSE
-    -- No savings link on this account. Live has no share/loan accounts yet, but
-    -- when they arrive they must not be withdrawable through this RPC. Opt in
-    -- per account category in org_settings instead of assuming.
+    -- No savings link. Live has no share/loan accounts yet, but when they
+    -- arrive they must not be withdrawable through this RPC. Opt in explicitly.
     IF NOT kunity._setting_bool(
-      p_organization_id,
-      'withdraw.allow_unspecified_accounts',
-      false
+      p_organization_id, 'withdraw.allow_unspecified_accounts', false
     ) THEN
       RAISE EXCEPTION 'This account is not a savings account, so it cannot be withdrawn from'
         USING ERRCODE = '22023';
@@ -426,13 +517,16 @@ BEGIN
   END IF;
 
   -- ---- limits ------------------------------------------------------------
-  v_max_txn   := kunity._setting_num(p_organization_id, 'withdraw.max_per_txn',       500000);
-  v_max_day   := kunity._setting_num(p_organization_id, 'withdraw.max_per_day',       2000000);
-  v_max_count := kunity._setting_int(p_organization_id, 'withdraw.max_per_day_count', 5);
+  v_max_txn   := kunity._setting_limit_num(p_organization_id, 'withdraw.max_per_txn',       500000);
+  v_max_day   := kunity._setting_limit_num(p_organization_id, 'withdraw.max_per_day',       2000000);
+  v_max_count := kunity._setting_limit_int(p_organization_id, 'withdraw.max_per_day_count', 5);
   v_day_start := kunity._day_start_local(p_organization_id, NULL);
 
-  IF v_max_txn <= 0 THEN
-    RAISE EXCEPTION 'Withdrawals are disabled for this SACCO (per-transaction limit is zero)'
+  -- Zero on ANY limit means "no withdrawals", consistently. Previously a zero
+  -- per-day amount or count removed that cap instead of stopping withdrawals,
+  -- so an admin trying to shut withdrawals off made the SACCO less safe.
+  IF v_max_txn <= 0 OR v_max_day <= 0 OR v_max_count <= 0 THEN
+    RAISE EXCEPTION 'Withdrawals are disabled for this SACCO (a limit is set to zero)'
       USING ERRCODE = '22023';
   END IF;
 
@@ -454,12 +548,12 @@ BEGIN
     AND jl.line_type = 'withdrawal'
     AND jl.created_at >= v_day_start;
 
-  IF v_max_day > 0 AND v_today_total + p_amount > v_max_day THEN
+  IF v_today_total + p_amount > v_max_day THEN
     RAISE EXCEPTION 'Withdrawal would exceed the daily limit of %', v_max_day
       USING ERRCODE = '22023';
   END IF;
 
-  IF v_max_count > 0 AND v_today_count + 1 > v_max_count THEN
+  IF v_today_count + 1 > v_max_count THEN
     RAISE EXCEPTION 'Withdrawal count would exceed the daily limit of %', v_max_count
       USING ERRCODE = '22023';
   END IF;
@@ -514,6 +608,8 @@ BEGIN
   WHERE a.organization_id = p_organization_id
     AND a.member_id IS NULL
     AND a.code = 'SYS-WALLET-01'
+    AND a.deleted_at IS NULL          -- a retired cash account must not be posted to
+    AND a.is_active IS TRUE
   ORDER BY a.is_system DESC, a.created_at ASC
   LIMIT 1;
 
@@ -527,14 +623,17 @@ BEGIN
   SET cached_balance = v_new_balance, updated_at = NOW()
   WHERE id = p_account_id;
 
-  -- reference is NOT unique live and nothing parses it, but 8 hex characters
-  -- collide (birthday bound: ~10% by 80k entries) and ambiguous references are
-  -- a support nightmare, so use the full 32 hex characters and the key.
+  -- 8 hex characters collide (birthday bound: ~10% by 80k entries), so the
+  -- reference is 32. It deliberately does NOT contain the idempotency key:
+  -- that key is client-supplied and the reference is shown in UIs and CSV
+  -- exports, so putting it here is an injection vector. The key's permanent
+  -- replay backstop is the payout row written below (UNIQUE on the key), not
+  -- this string.
   INSERT INTO kunity.journal_entries (
     organization_id, reference, description, source_module, created_by, created_at, updated_at
   ) VALUES (
     p_organization_id,
-    'WD-' || upper(replace(gen_random_uuid()::text, '-', '')) || '-' || left(p_idempotency_key, 24),
+    'WD-' || upper(replace(gen_random_uuid()::text, '-', '')),
     'Member withdrawal (account ' || left(p_account_id::text, 8) || ')',
     'member_withdrawal', v_actor, NOW(), NOW()
   )
@@ -554,31 +653,69 @@ BEGIN
     'Cash paid out for member withdrawal', NOW(), NOW()
   );
 
+  -- Self-protecting write. `balance = v_wallet.balance - p_amount` trusts the
+  -- value read earlier, so it relies on every other writer blocking on this
+  -- lock. process_livepay_webhook does a read-modify-write with
+  -- `balance = balance + n` and does NOT take a lock, and a stale absolute
+  -- write here would silently overwrite it. Subtracting in the statement, with
+  -- the guard in the WHERE, makes a lost update impossible and turns any float
+  -- movement between the read and the write into a refusal instead of an
+  -- overdraft.
   UPDATE kunity.sacco_wallets
-  SET balance = COALESCE(v_wallet.balance, 0) - p_amount, last_updated = NOW()
-  WHERE id = v_wallet.id;
+  SET balance = balance - p_amount, last_updated = NOW()
+  WHERE id = v_wallet.id AND balance >= p_amount;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'SACCO float is insufficient for this withdrawal'
+      USING ERRCODE = '22023';
+  END IF;
+
+  -- ---- payout row --------------------------------------------------------
+  -- The ledger has moved; the cash has NOT been sent. Before this, "pending"
+  -- existed only inside a JSON blob, so there was nothing for a worker to pick
+  -- up, retry or reverse. This row is that queue, written in the same
+  -- transaction as the debit so the two can never disagree.
+  -- UNIQUE (organization_id, idempotency_key) is the permanent replay backstop,
+  -- and destination_phone is the first evidence in a dispute.
+  INSERT INTO kunity.withdrawal_payouts (
+    organization_id, member_id, account_id, journal_entry_id,
+    idempotency_key, amount, currency, destination_phone, status
+  ) VALUES (
+    p_organization_id, p_member_id, p_account_id, v_entry_id,
+    p_idempotency_key, p_amount, v_currency, v_phone, 'pending'
+  )
+  RETURNING id INTO v_payout_id;
 
   v_result := jsonb_build_object(
     'success', true, 'action', 'withdraw', 'journal_entry_id', v_entry_id,
+    'payout_id', v_payout_id,
     'account_id', p_account_id, 'amount', p_amount, 'new_balance', v_new_balance,
     'currency', v_currency, 'idempotency_key', p_idempotency_key, 'member_id', p_member_id,
     'day_start', v_day_start, 'daily_total_after', v_today_total + p_amount,
     'daily_count_after', v_today_count + 1,
-    'float_after', COALESCE(v_wallet.balance, 0) - p_amount,
     'min_balance', COALESCE(v_min_balance, 0),
-    -- The ledger records the payout now; the provider leg is NOT done here.
-    -- The API must set this to 'recorded' only after it confirms the mobile-money
-    -- payout, and reverse the entry (line_type 'reversal') if that fails.
+    -- The ledger records the payout; the provider leg is NOT done here. The
+    -- worker moves the payout row to 'sent' or 'failed'; a failure writes a
+    -- reversal entry.
     'payout_status', 'pending',
     'limits', jsonb_build_object(
       'max_per_txn', v_max_txn, 'max_per_day', v_max_day, 'max_per_day_count', v_max_count
     )
   );
 
+  -- The audit gets the FULL picture including the SACCO float. The member does
+  -- NOT: handing every member the SACCO's cash position tells an attacker
+  -- exactly when to strike, and the replay result would hand it back again.
   PERFORM kunity._money_audit(
     p_organization_id, v_actor, 'money.withdrawal', 'account', p_account_id,
     'Member withdrawal of ' || p_amount::text || ' ' || v_currency,
-    v_result, p_ip_address, p_user_agent
+    v_result || jsonb_build_object(
+      'float_after', (SELECT w.balance FROM kunity.sacco_wallets w WHERE w.id = v_wallet.id),
+      -- kunity.profiles is empty live, so actor_id is NULL and attribution is
+      -- lost. Keep the raw candidate id so the trail can be repaired later.
+      'actor_raw', COALESCE(p_actor_id, v_member.profile_id)
+    ),
+    p_ip_address, p_user_agent
   );
 
   PERFORM kunity._money_complete_idempotency(

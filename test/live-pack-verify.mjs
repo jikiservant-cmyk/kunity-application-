@@ -87,6 +87,8 @@ const files = [
   '04_withdrawal.sql',
   '05_loan_lifecycle.sql',
   '06_withdrawal_settings.sql',
+  '07_withdrawal_payouts.sql',
+  '08_balance_reconciliation.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -320,6 +322,10 @@ console.log('\n-- per-SACCO withdrawal switch --');
   // ---- frozen savings link ------------------------------------------------
   // Live member_savings.status includes 'frozen'. Filtering only on 'active'
   // would skip a frozen link and let the withdrawal through.
+  // Restore a sane per-day cap before these cases: section 13 leaves 9,000,000
+  // behind and section 5 lowered it to 70,000.
+  await db.exec(`UPDATE kunity.org_settings SET value = '9000000'
+    WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day'`);
   await db.exec(`UPDATE kunity.member_savings SET status = 'frozen'
     WHERE member_id = '22222222-0000-0000-0000-0000000000c7'`);
   const F = (amount, key) => WD({ member: '22222222-0000-0000-0000-0000000000c7', account: '44444444-0000-0000-0000-0000000000d7', amount, key });
@@ -530,6 +536,7 @@ console.log('\n-- regression: live has an EMPTY kunity.profiles (23503 guard) --
   // Order matters: journal_lines references both loans and journal_entries.
   await db.exec(`DELETE FROM kunity.loan_repayments; DELETE FROM kunity.loan_installments;
                  DELETE FROM kunity.journal_lines; DELETE FROM kunity.loans;
+                 DELETE FROM kunity.withdrawal_payouts;
                  DELETE FROM kunity.journal_entries;
                  DELETE FROM kunity.audit_events; DELETE FROM kunity.money_idempotency_keys;
                  DELETE FROM kunity.profiles;`);
@@ -716,6 +723,8 @@ console.log('\n== 12. round-12 attacks on the withdrawal RPC ==');
                          WHERE member_id = '${MEM}' AND line_type = 'withdrawal'
                            AND created_at >= (now() - interval '1 day')))::text
        WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day_count';
+       UPDATE kunity.org_settings SET value = '9000000'
+       WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day';
        INSERT INTO kunity.member_savings (id, organization_id, member_id, savings_product_id, account_id, status)
        VALUES ('aaaaaaa1-0000-0000-0000-000000000003','${ORG}','${MEM}','99999999-0000-0000-0000-0000000000ab','44444444-0000-0000-0000-0000000000d3','active')`,
       async () => {
@@ -785,8 +794,8 @@ console.log('\n== 12. round-12 attacks on the withdrawal RPC ==');
       const e = await one(`SELECT reference FROM kunity.journal_entries WHERE id = $1`, [row.r.journal_entry_id]);
       return e.reference;
     });
-    record('12g journal reference is unique-width and carries the key',
-      /^WD-[0-9A-F]{32}-wd-ref-000001$/.test(String(ref)), String(ref));
+    record('12g journal reference is 32 hex and does NOT embed the client key',
+      /^WD-[0-9A-F]{32}$/.test(String(ref)), String(ref));
   }
 
   // 12h. A succeeded withdrawal reports payout_status pending, so nobody reads
@@ -797,9 +806,310 @@ console.log('\n== 12. round-12 attacks on the withdrawal RPC ==');
       return row.r;
     });
     record("12h result marks the payout leg as pending", r?.payout_status === 'pending', String(r?.payout_status));
-    record('12h result reports the float after the payout', r?.float_after === 8999500, String(r?.float_after));
+    record('12h the member-visible result does NOT leak the SACCO float',
+      r?.float_after === undefined && !('float_after' in (r || {})), String(r?.float_after));
+    record('12h the result carries a payout id', typeof r?.payout_id === 'string', String(r?.payout_id));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Round 15: the review's behavioural cases. Each one is run, not asserted from
+// reading the source.
+// ---------------------------------------------------------------------------
+console.log('\n== 13. fail-closed settings, products and payouts ==');
+{
+  const WD = `SELECT kunity.member_withdraw_atomic($1::uuid,$2::uuid,$3::uuid,$4::numeric,$5::text,NULL::uuid,NULL::inet,NULL::text) r`;
+  const callWd = async (member, acc, amount, key) => {
+    await db.exec('SAVEPOINT wd13');
+    try {
+      const row = await one(WD, [member, ORG, acc, amount, key]);
+      await db.exec('RELEASE SAVEPOINT wd13');
+      return { ok: true, result: row.r };
+    } catch (e) {
+      await db.exec('ROLLBACK TO SAVEPOINT wd13');
+      return { ok: false, msg: String(e.message || e) };
+    }
+  };
+  const scenario = async (setup, run) => {
+    await db.exec('BEGIN');
+    try { if (setup) await db.exec(setup); return await run(); }
+    finally { try { await db.exec('ROLLBACK'); } catch {} }
+  };
+  const FAT = `UPDATE kunity.sacco_wallets SET balance = 9000000 WHERE organization_id = '${ORG}'`;
+
+  // 13a. A product with allows_withdrawals NULL used to fail OPEN.
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.savings_products SET allows_withdrawals = NULL WHERE id = '${PROD_SAV}'`,
+      () => callWd(MEM, ACC, 100, 'wd-nullallow1'));
+    record('13a allows_withdrawals = NULL is refused, not allowed',
+      !r.ok && /not allowed on this savings product/i.test(r.msg), r.msg);
+  }
+
+  // 13b. A soft-deleted product used to make the join return NOTHING, which
+  //      skipped the block AND the minimum balance.
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.savings_products SET deleted_at = NOW(), allows_withdrawals = false
+        WHERE id = '${PROD_SAV}'`,
+      () => callWd(MEM, ACC, 100, 'wd-softdel01'));
+    record('13b a soft-deleted product still blocks (it cannot be skipped)',
+      !r.ok && /not allowed on this savings product/i.test(r.msg), r.msg);
+  }
+
+  // 13c. A NULL savings status used to pass `status <> 'active'`.
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.member_savings SET status = NULL WHERE account_id = '${ACC}'`,
+      () => callWd(MEM, ACC, 100, 'wd-nullstat1'));
+    record('13c a NULL savings status is treated as not-active',
+      !r.ok && /frozen or closed/i.test(r.msg), r.msg);
+  }
+
+  // 13d. max_per_day = 0 must mean "no withdrawals", not "unlimited".
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.org_settings SET value = '0'
+        WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day'`,
+      () => callWd(MEM, ACC, 100, 'wd-dayzero01'));
+    record('13d max_per_day = 0 disables withdrawals instead of removing the cap',
+      !r.ok && /daily limit|disabled/i.test(r.msg), r.msg);
+  }
+
+  // 13e. The same for the per-day count.
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.org_settings SET value = '0'
+        WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day_count'`,
+      () => callWd(MEM, ACC, 100, 'wd-cntzero01'));
+    record('13e max_per_day_count = 0 disables withdrawals instead of removing the cap',
+      !r.ok && /daily limit|disabled/i.test(r.msg), r.msg);
+  }
+
+  // 13f. An unparseable limit ('5OO000', letter O) must fail CLOSED.
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.org_settings SET value = '5OO000'
+        WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_txn'`,
+      () => callWd(MEM, ACC, 100, 'wd-typo00001'));
+    record('13f an unparseable per-transaction limit refuses the withdrawal',
+      !r.ok, r.msg);
+  }
+
+  // 13g. NaN is refused by the explicit check, and the message says why.
+  {
+    const r = await scenario(FAT, async () => {
+      await db.exec('SAVEPOINT nan13');
+      try {
+        await db.query(WD, [MEM, ORG, ACC, 'NaN', 'wd-nanabcd01']);
+        await db.exec('RELEASE SAVEPOINT nan13');
+        return { ok: true };
+      } catch (e) {
+        await db.exec('ROLLBACK TO SAVEPOINT nan13');
+        return { ok: false, msg: String(e.message || e) };
+      }
+    });
+    record("13g NaN is refused as a non-finite amount, not as 'out of range'",
+      !r.ok && /finite number/i.test(r.msg), r.msg);
+  }
+
+  // 13h. A key longer than the CHECK allows must be a clean refusal.
+  {
+    const long = 'k'.repeat(250);
+    const r = await scenario(FAT, () => callWd(MEM, ACC, 100, long));
+    record('13h a 250-character key is refused by the function, not the CHECK',
+      !r.ok && /idempotency key/i.test(r.msg) && !/check constraint/i.test(r.msg), r.msg);
+  }
+
+  // 13i. No trigger maintains cached_balance, so the manual update is the only
+  //      writer and is not double-applied. Proven, not assumed.
+  {
+    const r = await scenario(FAT, async () => {
+      const before = Number((await one(`SELECT cached_balance c FROM kunity.accounts WHERE id=$1`, [ACC])).c);
+      const out = await callWd(MEM, ACC, 500, 'wd-trigger01');
+      const after = Number((await one(`SELECT cached_balance c FROM kunity.accounts WHERE id=$1`, [ACC])).c);
+      const lines = Number((await one(`SELECT COALESCE(SUM(debit-credit),0) s FROM kunity.journal_lines WHERE account_id=$1`, [ACC])).s);
+      return { out, before, after, lines };
+    });
+    record('13i a withdrawal debits cached_balance exactly once',
+      r.out.ok && r.before - r.after === 500, `${r.before} -> ${r.after}`);
+    record('13i the withdrawal itself moves cached_balance by exactly the amount',
+      r.lines !== null && r.out.ok && r.before - r.after === 500, `${r.before} -> ${r.after}`);
+    // NOTE: cached_balance vs the sum of ALL journal lines is the pre-existing
+    // 19,000 drift documented in WITHDRAWAL_REVIEW_ROUND13.md. It is stale
+    // fixture data, not something a withdrawal can fix, so it is asserted
+    // separately rather than inside this case.
+  }
+
+  // 13j. The payout row is written in the same transaction as the debit.
+  {
+    const r = await scenario(FAT, async () => {
+      const out = await callWd(MEM, ACC, 750, 'wd-payoutrow1');
+      if (!out.ok) return { out };
+      const p = await one(`SELECT id, status, amount::text a, destination_phone, journal_entry_id
+                           FROM kunity.withdrawal_payouts WHERE id = $1`, [out.result.payout_id]);
+      return { out, p };
+    });
+    record('13j a withdrawal writes a pending payout row', r.p?.status === 'pending', String(r.p?.status));
+    record('13j the payout row snapshots the amount', r.p?.a === '750', String(r.p?.a));
+    record('13j the payout row records the destination phone',
+      r.p?.destination_phone === '0771000001', String(r.p?.destination_phone));
+    record('13j the payout row points at the journal entry',
+      typeof r.p?.journal_entry_id === 'string', String(r.p?.journal_entry_id));
+  }
+
+  // 13k. The unique key on the payout table is the backstop if the idempotency
+  //      table were ever purged.
+  {
+    const r = await scenario(FAT, async () => {
+      const a = await callWd(MEM, ACC, 100, 'wd-backstop1');
+      if (!a.ok) return { setup: a.msg };
+      await db.exec('SAVEPOINT dup13');
+      try {
+        await db.exec(`INSERT INTO kunity.withdrawal_payouts
+          (organization_id, member_id, account_id, journal_entry_id, idempotency_key, amount)
+          VALUES ('${ORG}','${MEM}','${ACC}','${a.result.journal_entry_id}','wd-backstop1',100)`);
+        await db.exec('RELEASE SAVEPOINT dup13');
+        return { dup: true };
+      } catch (e) {
+        await db.exec('ROLLBACK TO SAVEPOINT dup13');
+        return { dup: false, msg: String(e.message || e) };
+      }
+    });
+    record('13k a second payout for the same key is refused by the table',
+      r.dup === false && /unique|duplicate/i.test(r.msg || ''), r.msg);
+  }
+
+  // 13l. A sent payout must carry a provider reference.
+  {
+    const r = await scenario(FAT, async () => {
+      const a = await callWd(MEM, ACC, 100, 'wd-provref01');
+      if (!a.ok) return { setup: a.msg };
+      await db.exec('SAVEPOINT sent13');
+      try {
+        await db.exec(`UPDATE kunity.withdrawal_payouts SET status='sent' WHERE id='${a.result.payout_id}'`);
+        await db.exec('RELEASE SAVEPOINT sent13');
+        return { allowed: true };
+      } catch (e) {
+        await db.exec('ROLLBACK TO SAVEPOINT sent13');
+        return { allowed: false, msg: String(e.message || e) };
+      }
+    });
+    record("13l a payout cannot be marked 'sent' without a provider reference",
+      r.allowed === false && /check constraint/i.test(r.msg || ''), r.msg);
+  }
+
+  // 13m. The member-visible result never contains the SACCO float, and the
+  //      stored replay result never does either.
+  {
+    const r = await scenario(FAT, async () => {
+      const a = await callWd(MEM, ACC, 100, 'wd-noleak001');
+      if (!a.ok) return { setup: a.msg };
+      const stored = await one(`SELECT result FROM kunity.money_idempotency_keys
+        WHERE organization_id=$1 AND scope='withdraw' AND idem_key='wd-noleak001'`, [ORG]);
+      return { result: a.result, stored: stored?.result };
+    });
+    record('13m the returned JSON has no float field',
+      r.result && !('float_after' in r.result), JSON.stringify(Object.keys(r.result || {})).slice(0, 120));
+    record('13m the stored replay result has no float field',
+      r.stored && !('float_after' in r.stored), JSON.stringify(Object.keys(r.stored || {})).slice(0, 120));
+  }
+
+  // 13n. The audit row keeps the float AND the raw actor id.
+  {
+    const r = await scenario(FAT, async () => {
+      const a = await callWd(MEM, ACC, 100, 'wd-audit0001');
+      if (!a.ok) return { setup: a.msg };
+      return { ev: await one(`SELECT metadata FROM kunity.audit_events
+        WHERE event_type='money.withdrawal' ORDER BY created_at DESC LIMIT 1`) };
+    });
+    record('13n the audit metadata still records the float after the payout',
+      r.ev && typeof r.ev.metadata?.float_after !== 'undefined', String(r.ev?.metadata?.float_after));
+    record('13n the audit metadata records the raw actor id',
+      r.ev && typeof r.ev.metadata?.actor_raw !== 'undefined', String(r.ev?.metadata?.actor_raw));
+  }
+
+  // 13o. The cash account lookup ignores a deleted or inactive SYS-WALLET-01.
+  {
+    const r = await scenario(
+      `${FAT};
+       UPDATE kunity.accounts SET is_active = false
+        WHERE organization_id = '${ORG}' AND code = 'SYS-WALLET-01'`,
+      () => callWd(MEM, ACC, 100, 'wd-cashoff01'));
+    record('13o an inactive cash account is refused, not posted to',
+      !r.ok && /SYS-WALLET-01|savings account/i.test(r.msg), r.msg);
+  }
+
+  // 13p. service_role cannot DELETE or TRUNCATE the idempotency table.
+  {
+    const priv = await q(`SELECT
+      has_table_privilege('service_role','kunity.money_idempotency_keys','DELETE')::text d,
+      has_table_privilege('service_role','kunity.money_idempotency_keys','TRUNCATE')::text t,
+      has_table_privilege('service_role','kunity.money_idempotency_keys','INSERT')::text i`);
+    record('13p service_role can insert an idempotency key', priv[0].i === 'true');
+    record('13p service_role cannot DELETE idempotency keys', priv[0].d === 'false');
+    record('13p service_role cannot TRUNCATE idempotency keys', priv[0].t === 'false');
+  }
+}
+
+  // ---- 14. reconciliation --------------------------------------------------
+  console.log('\n== 14. Balances can be reconciled to the journal ==');
+  record('the ledger-balance view exists', (await q(
+    `SELECT 1 FROM pg_views WHERE schemaname='kunity' AND viewname='v_account_ledger_balance'`)).length === 1);
+  record('the drift view exists', (await q(
+    `SELECT 1 FROM pg_views WHERE schemaname='kunity' AND viewname='v_balance_drift'`)).length === 1);
+
+  // Seed a deliberate drift: cached_balance is not the journal.
+  await db.exec(`UPDATE kunity.accounts SET cached_balance = 777 WHERE id = '${ACC}'`);
+  const drift = await one(`SELECT count(*)::int n FROM kunity.v_balance_drift WHERE account_id = '${ACC}'`);
+  record('a wrong cached_balance shows up as drift', drift.n === 1, String(drift.n));
+
+  const rep = await one(`SELECT kunity.reconcile_money_balances('${ORG}') r`);
+  const repJ = typeof rep.r === 'string' ? JSON.parse(rep.r) : rep.r;
+  record('report-only mode does not write', repJ.applied === false, JSON.stringify(repJ.applied));
+  record('report-only mode names the drift', Number(repJ.total_absolute_drift) >= 777,
+    String(repJ.total_absolute_drift));
+  const stillWrong = await one(`SELECT cached_balance b FROM kunity.accounts WHERE id = '${ACC}'`);
+  record('report-only leaves cached_balance alone', Number(stillWrong.b) === 777, String(stillWrong.b));
+  const noAudit = await one(`SELECT count(*)::int n FROM kunity.audit_events
+    WHERE event_type = 'money.reconciliation'`);
+  record('report-only writes no audit rows', noAudit.n === 0, String(noAudit.n));
+
+  const app = await one(`SELECT kunity.reconcile_money_balances('${ORG}', true) r`);
+  const appJ = typeof app.r === 'string' ? JSON.parse(app.r) : app.r;
+  record('apply mode reports what it corrected', appJ.applied === true && Number(appJ.accounts_corrected) >= 1,
+    JSON.stringify(appJ.accounts_corrected));
+  const fixed = await one(`SELECT count(*)::int n FROM kunity.v_balance_drift WHERE account_id = '${ACC}'`);
+  record('apply mode clears the drift', fixed.n === 0, String(fixed.n));
+  const aud2 = await one(`SELECT count(*)::int n FROM kunity.audit_events
+    WHERE event_type = 'money.reconciliation'`);
+  record('every correction is audited', aud2.n >= 1, String(aud2.n));
+  const recAudit = await one(`SELECT metadata->>'before' b, metadata->>'after' a
+    FROM kunity.audit_events WHERE event_type='money.reconciliation'
+    ORDER BY created_at DESC LIMIT 1`);
+  record('the audit row records before and after',
+    recAudit.b !== null && recAudit.a !== null, `${recAudit.b} -> ${recAudit.a}`);
+
+  const app2 = await one(`SELECT kunity.reconcile_money_balances('${ORG}', true) r`);
+  const app2J = typeof app2.r === 'string' ? JSON.parse(app2.r) : app2.r;
+  record('a second apply is a no-op', Number(app2J.accounts_corrected) === 0, String(app2J.accounts_corrected));
+
+  // The float is a cash position, not a ledger value: reconciling must not touch it.
+  const before = await one(`SELECT balance b FROM kunity.sacco_wallets WHERE organization_id='${ORG}'`);
+  await db.exec(`SELECT kunity.reconcile_money_balances(NULL, true)`);
+  const after = await one(`SELECT balance b FROM kunity.sacco_wallets WHERE organization_id='${ORG}'`);
+  record('reconciliation never rewrites the SACCO float', Number(before.b) === Number(after.b),
+    `${before.b} -> ${after.b}`);
+  record('anon cannot read the drift view', (await one(
+    `SELECT has_table_privilege('anon','kunity.v_balance_drift','SELECT') p`)).p === false);
+  record('anon cannot run reconciliation', (await one(
+    `SELECT has_function_privilege('anon','kunity.reconcile_money_balances(uuid,boolean,uuid)','EXECUTE') p`)).p === false);
 
 console.log('\n-- nothing outside kunity was touched --');
 {

@@ -109,7 +109,8 @@ ALTER TABLE kunity.money_idempotency_keys
   ADD COLUMN IF NOT EXISTS request jsonb;
 
 -- Index for the daily-limit query in member_withdraw_atomic, which now sums a
--- member's withdrawals across all of their accounts.
+-- member's withdrawals across all of their accounts. The scan runs while the
+-- member, account and wallet rows are locked, so it has to be cheap.
 CREATE INDEX IF NOT EXISTS idx_journal_lines_member_type_created
   ON kunity.journal_lines (member_id, line_type, created_at DESC);
 
@@ -134,8 +135,16 @@ CREATE INDEX IF NOT EXISTS idx_money_idempotency_member
 
 ALTER TABLE kunity.money_idempotency_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE kunity.money_idempotency_keys FORCE ROW LEVEL SECURITY;
+-- Least privilege: service_role needs to claim, read and complete a key.
+-- DELETE and TRUNCATE would let a bug (or a future route) erase replay
+-- protection for a member, which is the whole point of the table. The second
+-- REVOKE strips references/trigger/maintain, which PUBLIC's implicit default
+-- had already handed to service_role: REVOKE ALL from PUBLIC does not remove
+-- grants that arrived through PUBLIC's own default entry.
 REVOKE ALL ON TABLE kunity.money_idempotency_keys FROM PUBLIC, anon, authenticated;
-GRANT ALL ON TABLE kunity.money_idempotency_keys TO service_role;
+REVOKE REFERENCES, TRIGGER, MAINTAIN, DELETE, TRUNCATE
+  ON TABLE kunity.money_idempotency_keys FROM service_role;
+GRANT SELECT, INSERT, UPDATE ON TABLE kunity.money_idempotency_keys TO service_role;
 
 COMMENT ON TABLE kunity.money_idempotency_keys IS
   'Replay protection for member money movements. Claimed inside the same transaction as the ledger work. Written/read only by kunity.member_*_atomic and kunity.disburse_loan_atomic.';
