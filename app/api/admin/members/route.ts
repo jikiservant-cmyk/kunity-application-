@@ -77,6 +77,22 @@ export async function POST(req: NextRequest) {
         .eq('organization_id', effectiveOrgId);
 
       if (updateErr) {
+        // 23514 = check_violation, 22P02 = invalid text representation. Both mean
+        // kunity.members_status_check does not accept 'rejected' — i.e. migration
+        // 39 has not been applied. Tell the admin exactly that instead of leaking
+        // a Postgres constraint name; a silent "suspended" fallback would let a
+        // declined applicant back in.
+        if (updateErr.code === '23514' || updateErr.code === '22P02') {
+          console.error('[admin/members] members_status_check rejects \'rejected\'; apply migration 39:', updateErr.message);
+          return NextResponse.json(
+            {
+              error:
+                'This SACCO database does not support the "declined" status yet (members_status_check rejects '
+                + "'rejected'). Apply migration 39_payment_ledger_recovery.sql, then try again.",
+            },
+            { status: 503 }
+          );
+        }
         return NextResponse.json({ error: updateErr.message }, { status: 500 });
       }
 

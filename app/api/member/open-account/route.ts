@@ -89,7 +89,12 @@ export async function POST(req: NextRequest) {
         organization_id: member.organization_id,
         member_id: member.id,
         name: productName || product.name || 'Savings Account',
-        account_category: 'asset',
+        // A member's savings balance is money the SACCO owes the member, so it
+        // belongs on the liability side of the double-entry ledger. This was
+        // 'asset', which is why the payment webhook (which credits a
+        // 'liability' account) could not find an account to post deposits into.
+        // The webhook accepts either category so existing rows keep working.
+        account_category: 'liability',
         code: `SAV-${Math.floor(100000 + Math.random() * 900000)}`,
         is_active: false,
         cached_balance: 0.0,

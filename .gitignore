@@ -6,3 +6,4 @@ coverage/
 .env*
 !.env.example
 tsconfig.tsbuildinfo
+.test-logs/

@@ -272,7 +272,7 @@ const staleUrl = `http://127.0.0.1:${stale.address().port}`;
 await withEnv({ NAJIKI_API_URL: staleUrl }, async () => {
   await checkAsync('an HTML error page is reported as a broken/stale deployment, not leaked', async () => {
     await assert.rejects(
-      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1' }),
+      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1', tenantCode: 'kun-sac', reference: 'ref-12345678' }),
       (error) => {
         assert.match(error.message, /HTML page \(HTTP 500\)/);
         assert.match(error.message, /broken or stale/i);
@@ -299,7 +299,7 @@ const redirectUrl = `http://127.0.0.1:${redirecting.address().port}`;
 await withEnv({ NAJIKI_API_URL: redirectUrl }, async () => {
   await checkAsync('a login redirect is reported as an HTML page, never as a payment result', async () => {
     await assert.rejects(
-      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1' }),
+      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1', tenantCode: 'kun-sac', reference: 'ref-12345678' }),
       (error) => {
         assert.match(error.message, /HTML page \(HTTP 200\)/);
         assert.ok(!error.message.includes('Sign in'), 'the login page leaked into the error');
@@ -312,7 +312,7 @@ await withEnv({ NAJIKI_API_URL: redirectUrl }, async () => {
 await withEnv({ NAJIKI_API_URL: 'http://127.0.0.1:1' }, async () => {
   await checkAsync('an unreachable provider says where it tried to connect', async () => {
     await assert.rejects(
-      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1' }),
+      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1', tenantCode: 'kun-sac', reference: 'ref-12345678' }),
       (error) => {
         assert.match(error.message, /could not be reached at 127\.0\.0\.1:1/);
         assert.match(error.message, /NAJIKI_API_URL/);
@@ -325,7 +325,7 @@ await withEnv({ NAJIKI_API_URL: 'http://127.0.0.1:1' }, async () => {
 await withEnv({}, async () => {
   await checkAsync('with no NAJIKI_API_URL the provider refuses before any network call', async () => {
     await assert.rejects(
-      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456' }),
+      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', tenantCode: 'kun-sac', reference: 'ref-12345678' }),
       (error) => error instanceof NajikiConfigError && /NAJIKI_API_URL is not set/.test(error.message)
     );
   });
@@ -342,7 +342,7 @@ const rejectingUrl = `http://127.0.0.1:${rejecting.address().port}`;
 await withEnv({ NAJIKI_API_URL: rejectingUrl }, async () => {
   await checkAsync('a JSON error from NaJiki is surfaced as-is', async () => {
     await assert.rejects(
-      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1' }),
+      () => provider.createPaymentIntent(2000, 'UGX', { phoneNumber: '0772123456', memberId: 'm1', tenantCode: 'kun-sac', reference: 'ref-12345678' }),
       /Invalid or inactive tenant/
     );
   });

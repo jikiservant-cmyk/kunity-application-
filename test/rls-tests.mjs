@@ -71,8 +71,11 @@ async function setupDb() {
   `);
   await db.exec(read('test/financial-base-schema.sql'));
   await db.exec(`
-    CREATE TABLE IF NOT EXISTS kunity.profiles (
-      id UUID PRIMARY KEY, organization_id UUID, full_name TEXT, phone TEXT);
+    -- SIMULATION ONLY. The pre-fix design kept the tenant on kunity.profiles.
+    -- Production never had that column (which is precisely why the original
+    -- policies could not be rebuilt from the repo); the column is added here so
+    -- this test can recreate the pre-fix world before proving migration 23 fixes it.
+    ALTER TABLE kunity.profiles ADD COLUMN IF NOT EXISTS organization_id UUID;
     CREATE TABLE IF NOT EXISTS public.admin_profiles (
       id UUID PRIMARY KEY, role TEXT NOT NULL, tenant_id UUID);
     CREATE OR REPLACE FUNCTION kunity.get_user_organization_id() RETURNS UUID
@@ -89,19 +92,24 @@ async function setupDb() {
   await db.exec(`
     INSERT INTO kunity.organizations (id, name, code, is_active) VALUES
       ('${ORG_A}', 'Sacco A', 'SA', true), ('${ORG_B}', 'Sacco B', 'SB', true);
-    INSERT INTO kunity.members (id, organization_id, status, first_name) VALUES
-      ('${M_A1}', '${ORG_A}', 'active', 'A1'), ('${M_A2}', '${ORG_A}', 'active', 'A2'),
-      ('${M_B1}', '${ORG_B}', 'active', 'B1');
+    INSERT INTO kunity.members (id, organization_id, status, first_name, member_number, last_name) VALUES
+    ('${M_A1}', '${ORG_A}', 'active', 'A1','MN-1','Member'),
+    ('${M_A2}', '${ORG_A}', 'active', 'A2','MN-2','Member'),
+    ('${M_B1}', '${ORG_B}', 'active', 'B1','MN-3','Member');
+    INSERT INTO auth.users (id, email) VALUES
+      ('${M_A1}','a1@example.test'), ('${M_A2}','a2@example.test'), ('${M_B1}','b1@example.test'),
+      ('${ADM_A}','adma@example.test'), ('${ADM_B}','admb@example.test'), ('${SUPER}','super@example.test')
+      ON CONFLICT (id) DO NOTHING;
     INSERT INTO kunity.profiles (id, organization_id, full_name, phone) VALUES
       ('${M_A1}', '${ORG_A}', 'Alice Victim', '+256700111111'),
       ('${M_A2}', '${ORG_A}', 'Mallory Attacker', '+256700222222'),
       ('${M_B1}', '${ORG_B}', 'Bob Other', '+256700333333'),
       ('${ADM_A}', '${ORG_A}', 'Admin A', NULL), ('${ADM_B}', '${ORG_B}', 'Admin B', NULL),
       ('${SUPER}', '${ORG_A}', 'Super', NULL);
-    INSERT INTO public.admin_profiles (id, role, tenant_id) VALUES
-      ('${ADM_A}', 'sacco_admin', '${ORG_A}'),
-      ('${ADM_B}', 'sacco_admin', '${ORG_B}'),
-      ('${SUPER}', 'super_admin', NULL);
+    INSERT INTO public.admin_profiles (id, role, tenant_id, email) VALUES
+      ('${ADM_A}', 'sacco_admin', '${ORG_A}', 'adma@example.test'),
+      ('${ADM_B}', 'sacco_admin', '${ORG_B}', 'admb@example.test'),
+      ('${SUPER}', 'super_admin', NULL, 'super@example.test');
     INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active) VALUES
       ('${ACC_A1}', '${ORG_A}', '${M_A1}', 'A1 savings', 'S-A1', 'asset', 750000, true),
       ('${ACC_A2}', '${ORG_A}', '${M_A2}', 'A2 savings', 'S-A2', 'asset', 120000, true),

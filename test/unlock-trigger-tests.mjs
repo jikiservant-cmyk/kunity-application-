@@ -43,35 +43,34 @@ async function setup(withLegacy, textStatus = false) {
   if (withLegacy) await db.exec(LEGACY);
   await db.exec(`
     INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','S','S');
-    INSERT INTO kunity.members (id,organization_id,status) VALUES ('${M}','${ORG}','pending');
+    INSERT INTO kunity.members (id, organization_id, status, member_number, first_name, last_name) VALUES
+    ('${M}','${ORG}','pending','MN-1','Test','Member');
     INSERT INTO kunity.accounts (id,organization_id,member_id,name,code,account_category,is_active) VALUES ('${ACC}','${ORG}','${M}','W','W1','liability',false);
     INSERT INTO kunity.member_savings (organization_id,member_id,account_id,status) VALUES ('${ORG}','${M}','${ACC}','frozen');
-    INSERT INTO kunity.payment_requests (organization_id,member_id,amount,status,payment_type,internal_reference) VALUES ('${ORG}','${M}',2000,'pending','deposit','DEP-1');
+    INSERT INTO kunity.payment_requests (organization_id, member_id, amount, status, payment_type, internal_reference, idempotency_key) VALUES
+    ('${ORG}','${M}',2000,'pending','deposit','DEP-1',md5(random()::text || clock_timestamp()::text));
   `);
   return db;
 }
 const one = async (db, sql) => (await db.query(sql)).rows[0];
 
 async function main() {
-  console.log('PHASE 1 — with the legacy trigger (reproduces the hole and the enum error)');
+  console.log('PHASE 1 — with the legacy trigger, on the production schema');
+  // CORRECTED 2026-11-30. This phase used to assert that an uncast enum
+  // comparison makes the update ERROR. It does not: 'pending' -> 'failed'
+  // against kunity.payment_status succeeds (plpgsql casts the literal). That
+  // assertion only held because the old hand-written fixture typed status AS
+  // TEXT. On the real schema the bug is worse than an error - it is silent:
   let db = await setup(true);
+  await db.exec(`UPDATE kunity.payment_requests SET status='success' WHERE internal_reference='DEP-1'`);
+  const legacyAcct = (await one(db, `SELECT is_active FROM kunity.accounts`)).is_active;
+  const legacyMs = (await one(db, `SELECT status::text s FROM kunity.member_savings`)).s;
+  record('legacy: a 2,000 UGX deposit unlocks the frozen account (reproduced)', legacyAcct === true, `is_active=${legacyAcct}`);
+  record('legacy: the same deposit unfreezes the savings plan (reproduced)', legacyMs === 'active', `status=${legacyMs}`);
   let err = null;
   try { await db.exec(`UPDATE kunity.payment_requests SET status='failed' WHERE internal_reference='DEP-1'`); }
   catch (e) { err = e.message; }
-  record('legacy: a pending -> failed update errors on the enum column (reproduced)', !!err && /payment_status/.test(err), err || 'no error');
-  db = await setup(true);
-  let successErr = null;
-  try { await db.exec(`UPDATE kunity.payment_requests SET status='success' WHERE internal_reference='DEP-1'`); }
-  catch (e) { successErr = e.message; }
-  record('legacy: a successful payment update also errors on the enum column', !!successErr, successErr || 'no error');
-  await db.close();
-
-  // Where the status column is plain text, the same trigger activates everyone.
-  db = await setup(false, true);
-  await db.exec(LEGACY.replace(/NEW\.status IS/g,'NEW.status::text IS').replace(/OLD\.status IS/g,'OLD.status::text IS'));
-  await db.exec(`UPDATE kunity.payment_requests SET status='success' WHERE internal_reference='DEP-1'`);
-  const legacyActive = (await one(db, `SELECT is_active FROM kunity.accounts`)).is_active;
-  record('legacy (text column): a successful 2,000 deposit activates the account (reproduced)', legacyActive === true);
+  record('legacy: an enum status write does NOT error (the old claim was a fixture artifact)', err === null, err || 'no error');
   await db.close();
 
   console.log('\nPHASE 2 — after migration 26');
@@ -92,7 +91,8 @@ async function main() {
   record('after 26: a successful deposit does NOT activate the membership', (await one(db, `SELECT status FROM kunity.members`)).status === 'pending');
 
   // Activation still works through migration 25.
-  await db.exec(`INSERT INTO kunity.payment_requests (organization_id,member_id,amount,status,payment_type,internal_reference) VALUES ('${ORG}','${M}',5000,'pending','account_activation','ACT-1')`);
+  await db.exec(`INSERT INTO kunity.payment_requests (organization_id, member_id, amount, status, payment_type, internal_reference, idempotency_key) VALUES
+    ('${ORG}','${M}',5000,'pending','account_activation','ACT-1',md5(random()::text || clock_timestamp()::text))`);
   await db.exec(`UPDATE kunity.payment_requests SET status='success' WHERE internal_reference='ACT-1'`);
   record('after 26: a successful 5,000 activation still activates the member', (await one(db, `SELECT status FROM kunity.members`)).status === 'active');
   await db.close();

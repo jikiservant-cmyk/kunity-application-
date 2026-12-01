@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { syncBlockReason, plansToActivate, accountsToUnlock } from '@/lib/activation-sync-rules';
 
 // FIN-34: server-side reconciliation of activation. The browser used to flip
 // member_savings / accounts to active itself, but the lockdown revokes client
@@ -32,7 +33,7 @@ export async function POST(req: NextRequest) {
     const { data: member } = await supabaseAdmin
       .schema('kunity')
       .from('members')
-      .select('id, organization_id')
+      .select('id, organization_id, status')
       .eq('id', user.id)
       .maybeSingle();
     if (!member) {
@@ -55,20 +56,58 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, activated: false });
     }
 
-    const { error: msErr } = await supabaseAdmin
+    // A membership that was suspended, closed or declined AFTER paying must not
+    // be handed a working wallet by this route. The money engine already refuses
+    // to unlock such a member (migration 39); this route is a second, independent
+    // write path, and it used to ignore the status entirely.
+    const blockReason = syncBlockReason(member.status);
+    if (blockReason) {
+      return NextResponse.json({ success: false, activated: false, error: blockReason }, { status: 403 });
+    }
+
+    // Activate at most ONE plan per savings product, and never a product that is
+    // already active. A blanket update violates
+    // member_savings_one_active_per_product (active row + frozen duplicate for
+    // the same product is a normal state) and surfaced as a 500 that left the
+    // member locked.
+    const { data: plans, error: plansErr } = await supabaseAdmin
       .schema('kunity')
       .from('member_savings')
-      .update({ status: 'active' })
+      .select('id, savings_product_id, status, created_at, account_id')
       .eq('member_id', member.id)
       .eq('organization_id', member.organization_id)
       .is('deleted_at', null);
 
-    const { error: accErr } = await supabaseAdmin
-      .schema('kunity')
-      .from('accounts')
-      .update({ is_active: true })
-      .eq('member_id', member.id)
-      .eq('organization_id', member.organization_id);
+    if (plansErr) {
+      console.error('[activation-sync] could not read plans:', plansErr);
+      return NextResponse.json({ error: 'Could not sync activation. Please try again.' }, { status: 500 });
+    }
+
+    const idsToActivate = plansToActivate(plans ?? []);
+
+    let msErr = null;
+    if (idsToActivate.length) {
+      const res = await supabaseAdmin
+        .schema('kunity')
+        .from('member_savings')
+        .update({ status: 'active' })
+        .in('id', idsToActivate);
+      msErr = res.error;
+    }
+
+    // Unlock only the accounts behind a plan, exactly as the money engine does.
+    // The blanket version unlocked every account the member owned, so an account
+    // with no plan was usable through this route but locked through the engine.
+    const accountIds = accountsToUnlock(plans ?? [], idsToActivate);
+    let accErr = null;
+    if (accountIds.length) {
+      const res = await supabaseAdmin
+        .schema('kunity')
+        .from('accounts')
+        .update({ is_active: true })
+        .in('id', accountIds);
+      accErr = res.error;
+    }
 
     if (msErr || accErr) {
       console.error('[activation-sync] update failed:', msErr || accErr);

@@ -16,11 +16,11 @@
     "@supabase/ssr": "^0.12.0",
     "@supabase/supabase-js": "^2.110.0",
     "@types/pg": "^8.20.0",
+    "@upstash/qstash": "^2.13.0",
     "@upstash/redis": "^1.38.4",
     "autoprefixer": "^10.4.21",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-
     "lru-cache": "^11.5.1",
     "lucide-react": "1.55.0",
     "motion": "^11.1.0",

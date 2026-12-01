@@ -15,6 +15,20 @@ import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
 import { NextRequest } from 'next/server';
 
+/* The generated fixture uses the production schema, where public.wallets.tenant_id
+   and .id are TEXT referencing public.tenants - a wallet for a tenant therefore
+   needs the tenant row. The old hand-written fixture typed these as UUID with no
+   foreign key, which is why these inserts used to work. */
+async function seedTenant(db, tenantId) {
+  await db.exec(`INSERT INTO public.applications (id, code, name, base_url, internal_secret_ref, updated_at)
+                 VALUES ('app-fix-${tenantId}', 'FIX-${tenantId}', 'Fixture', 'http://localhost', 'ref', now())
+                 ON CONFLICT (id) DO NOTHING;
+                 INSERT INTO public.tenants (id, application_id, code, name)
+                 VALUES ('${tenantId}', 'app-fix-${tenantId}', 'T-${tenantId}', 'Fixture tenant')
+                 ON CONFLICT (id) DO NOTHING;`);
+}
+
+
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const SECRET = 'local-test-webhook-secret';
@@ -35,15 +49,17 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
 END $$;`);
 await db.exec(read('test/financial-base-schema.sql'));
+await seedTenant(db, TENANT_A);
 await db.exec(`
   INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','Probe SACCO','PROBE');
-  INSERT INTO kunity.members (id,organization_id,status) VALUES ('${M}','${ORG}','active');
+  INSERT INTO kunity.members (id,organization_id,member_number,first_name,last_name,status) VALUES ('${M}','${ORG}','M-1','Test','Member','active');
   INSERT INTO kunity.accounts (id,organization_id,member_id,name,code,account_category,is_active,is_system) VALUES
     ('${ACC}','${ORG}','${M}','Member Savings','SAV-P1','liability',true,false),
     ('${CASH}','${ORG}',NULL,'Main Cash','CASH-MAIN','asset',true,true),
     ('${FEE}','${ORG}',NULL,'Gateway Fee Income','FEE-GW','income',true,true);
-  INSERT INTO kunity.member_savings (organization_id,member_id,account_id,status)
-    VALUES ('${ORG}','${M}','${ACC}','active');
+  INSERT INTO kunity.savings_products (id,organization_id,name) VALUES ('77777777-0000-0000-0000-00000000000a','${ORG}','Weekly');
+  INSERT INTO kunity.member_savings (organization_id,member_id,savings_product_id,account_id,status)
+    VALUES ('${ORG}','${M}','77777777-0000-0000-0000-00000000000a','${ACC}','active');
   INSERT INTO public.wallets (id,tenant_id,balance) VALUES ('${WALLET_A}','${TENANT_A}',1000);
 `);
 await db.exec(`ALTER TABLE public.wallet_transactions DROP CONSTRAINT IF EXISTS wallet_transactions_wallet_id_fkey;
@@ -204,9 +220,9 @@ function providerPaymentEvent(reference, amount, {
 async function insertPayment(reference, amount, type = 'deposit') {
   await db.query(
     `INSERT INTO kunity.payment_requests
-      (organization_id,member_id,amount,currency,status,payment_type,internal_reference)
-     VALUES ($1,$2,$3,'UGX','pending',$4,$5)`,
-    [ORG, M, amount, type, reference],
+      (organization_id,member_id,amount,currency,status,payment_type,internal_reference,idempotency_key)
+     VALUES ($1,$2,$3,'UGX','pending',$4,$5,$6)`,
+    [ORG, M, amount, type, reference, `idem-${reference}`],
   );
 }
 async function insertWalletTransaction({ id, reference, direction, type, amount }) {

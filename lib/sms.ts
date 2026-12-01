@@ -4,6 +4,7 @@ import { interpolateTemplate } from './sms-templates';
 import { normalizeUgandanPhone } from './validators';
 import { smsSegments } from './sms-segments';
 import { normalizeNajikiBaseUrl } from './najiki-url';
+import { resolveNajikiTenantCode } from './payments/tenant-code';
 
 export interface SmsResult {
   success: boolean;
@@ -192,16 +193,53 @@ export async function sendSms({
       return { success: false, error: errorMsg };
     }
 
-    // 3. Deduct balance directly from public.wallets with deterministic idempotency key
     // FIN-32: never derive the debit key from message CONTENT. A content hash
     // makes an identical message to the same phone look like a replay, so the
     // second send went out without being charged. Callers that need retry
     // safety pass a stable idempotencyKey (per member, per broadcast
-    // request, or per payment reference).
+    // request, or per payment reference). Derived before the dispatch guard
+    // below, which also hands it to NaJiki as the deduplication key.
     const resolvedIdempotencyKey = idempotencyKey
       ? `debit_${idempotencyKey}`
       : `debit_${crypto.randomUUID()}`;
 
+    // 6. Resolve the NaJiki gateway configuration BEFORE taking any money.
+    //    Previously the wallet was debited first and the configuration was only
+    //    checked afterwards, so a missing NaJiki URL/key — or a SACCO whose NaJiki
+    //    tenant code does not resolve — returned an error with the charge already
+    //    committed and no message sent and no refund. Fail closed before the debit.
+    const najikiUrl = process.env.NAJIKI_API_URL;
+    const apiKey = process.env.NAJIKI_API_KEY;
+    const applicationCode = process.env.NAJIKI_APPLICATION_CODE || 'sacco';
+    // The caller's own key goes to NaJiki as well, so a retry of the same
+    // logical send is recognised there as well as by the wallet debit.
+    const najikiIdempotencyKey = idempotencyKey || resolvedIdempotencyKey;
+    
+    // One resolver for every NaJiki tenant lookup (lib/payments/tenant-code.ts).
+    // This used to read public.tenants.code directly with a global env fallback,
+    // which cannot express two SACCOs having two different tenants and silently
+    // used the same wallet for both.
+    let tenantCode: string | undefined;
+    try {
+      const resolution = await resolveNajikiTenantCode(supabaseAdmin, tenantId);
+      if (resolution.ok && resolution.tenantCode) {
+        tenantCode = resolution.tenantCode;
+      } else {
+        console.error('[SMS Service] Could not resolve a NaJiki tenant code:', resolution.error);
+      }
+    } catch (e) {
+      console.error('[SMS Service] Failed to fetch tenant code:', e);
+    }
+
+    // Nothing has been charged yet, so refusing here costs the member nothing.
+    if (!najikiUrl || !apiKey || !tenantCode) {
+        console.error('[SMS Service] Dispatch aborted before billing. NaJiki Gateway configuration missing.');
+        return { success: false, error: 'SMS Gateway configuration missing' };
+    }
+    const najikiBase = normalizeNajikiBaseUrl(najikiUrl);
+
+    // 3. Deduct balance from public.wallets. Reaching this point means the
+    //    gateway configuration resolved, so the charge can be followed by a send.
     const { data: debitResult, error: debitErr } = await supabaseAdmin
       .rpc('debit_sms_wallet', {
           p_wallet_id: wallet.id,
@@ -220,31 +258,6 @@ export async function sendSms({
     // 4. Wallet transaction ledger is handled above
 
     // 5. Logging to sms_messages is now handled by the NaJiki Gateway Aggregator
-
-    // 6. Dispatch to NaJiki Gateway
-    const najikiUrl = process.env.NAJIKI_API_URL;
-    const apiKey = process.env.NAJIKI_API_KEY;
-    const applicationCode = process.env.NAJIKI_APPLICATION_CODE || 'sacco';
-    // The caller's own key goes to NaJiki as well, so a retry of the same
-    // logical send is recognised there as well as by the wallet debit.
-    const najikiIdempotencyKey = idempotencyKey || resolvedIdempotencyKey;
-    
-    let tenantCode = process.env.NAJIKI_TENANT_CODE;
-    try {
-      const { data: tenantData } = await supabaseAdmin.schema('public').from('tenants').select('code').eq('id', tenantId).maybeSingle();
-      if (tenantData && tenantData.code) {
-        tenantCode = tenantData.code;
-      }
-    } catch (e) {
-      console.error('[SMS Service] Failed to fetch tenant code:', e);
-    }
-
-
-    if (!najikiUrl || !apiKey || !tenantCode) {
-        console.error('[SMS Service] Dispatch aborted. NaJiki Gateway configuration missing.');
-        return { success: false, error: 'SMS Gateway configuration missing' };
-    }
-    const najikiBase = normalizeNajikiBaseUrl(najikiUrl);
 
     const maskedPhone = `${cleanPhone.slice(0, 4)}***${cleanPhone.slice(-2)}`;
     console.log(`[SMS Service] Dispatching payload to NaJiki at ${najikiBase}/api/messaging/send for phone ${maskedPhone}`);
@@ -278,7 +291,7 @@ export async function sendSms({
         const errorText = await response.text();
         throw new Error(`HTTP_${response.status}: ${errorText}`);
       }
-      console.log(`[SMS Service] Successfully dispatched to NaJiki for ${recipientPhone}`);
+      console.log(`[SMS Service] Successfully dispatched to NaJiki for ${maskedPhone}`);
 
       // SMS WORKFLOW FIX (2026-10-13): record the successful send in the SACCO's SMS log,
       // not only the failures, so admins can see what members were sent.

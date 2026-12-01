@@ -3,9 +3,55 @@ import { createClient } from '@supabase/supabase-js';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { memberActionLimiter } from '@/lib/rate-limit';
+import { memberMoneyResult, memberMoneyError } from '@/lib/member-money-response';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+/**
+ * Round 10. Member money movements: withdraw, apply for a loan, repay a loan.
+ *
+ * WHAT CHANGED FROM THE PREVIOUS VERSION, AND WHY
+ *
+ *  1. Idempotency. Every call to an RPC now carries an idempotency key. The key
+ *     is the client's `Idempotency-Key` header when it sends one (the correct
+ *     way to retry safely), and otherwise a deterministic key derived from
+ *     (member, action, account, amount, and a minute-granularity bucket) so a
+ *     double-click or a transport retry inside the same minute cannot move
+ *     money twice. Before this, both requests went through.
+ *
+ *     Why a time bucket rather than a plain hash of the body: a member who
+ *     genuinely withdraws 50,000 twice in a day must be able to do so. A
+ *     body-only hash would silently swallow the second, legitimate withdrawal.
+ *     A one-minute bucket accepts it a minute later. The trade-off is stated
+ *     in the readiness report rather than hidden.
+ *
+ *  2. Every RPC result is checked for the replay flag and reported honestly, so
+ *     the client can say "already processed" instead of showing a second
+ *     success.
+ *
+ *  3. Error mapping now distinguishes: 409 for a concurrent request with the
+ *     same key, 400 for a business-rule rejection, 429 for the limiter, 500 for
+ *     a genuine server fault. The old code returned 400 for "Insufficient
+ *     funds" and 500 for everything else including a duplicate request.
+ *
+ *  4. The amount is validated with the same rules the database enforces
+ *     (finite, positive, at most 2 decimal places, within a sane magnitude) so
+ *     an obviously bad request is rejected before it reaches a lock.
+ *
+ *  5. Audit actor / IP / user agent are passed to the RPC, which writes them
+ *     into kunity.audit_events inside the money transaction.
+ *
+ * WHAT DID NOT CHANGE (deliberately)
+ *
+ *  * The service-role client still performs the RPCs. The RPCs themselves
+ *    REVOKE from anon/authenticated and are only executable by service_role,
+ *    so a member cannot call them directly. Member identity is resolved from
+ *    the session (`auth.getUser()`), never from the request body — that is what
+ *    prevents IDOR on the nominal owner. The account/loan ids in the body are
+ *    re-scoped by member and organization inside SQL under FOR UPDATE.
+ *  * Business rules live in SQL, not here. This route never decides whether a
+ *    balance is sufficient; it only refuses malformed input early.
+ */
 export async function POST(req: NextRequest) {
   try {
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
@@ -28,19 +74,40 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Initialize service role client for RPCs
+    // Service-role client. Used only to run RPCs that are themselves
+    // service_role-only and that re-derive authorization from the ids passed in.
     const supabaseAdminLocal = createClient(supabaseUrl, supabaseServiceKey, {
       auth: { autoRefreshToken: false, persistSession: false },
     });
 
-    const body = await req.json();
-    const { action, amount, accountId, loanId } = body;
-
-    if (!action || typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
-      return NextResponse.json({ error: 'Invalid or missing amount/action' }, { status: 400 });
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
     }
 
-    // FIN-10: rate limit member money-movement operations (brute-force guard)
+    const { action, amount, accountId, loanId } = body;
+
+    if (typeof action !== 'string' || !['withdraw', 'loan', 'repay'].includes(action)) {
+      return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
+    }
+
+    // Amount validation, mirroring the database rules exactly. TypeScript
+    // numbers cannot be NaN-checked in SQL, so it is done here; the SQL repeats
+    // every rule that matters for money.
+    if (typeof amount !== 'number' || !Number.isFinite(amount)) {
+      return NextResponse.json({ error: 'Amount must be a finite number' }, { status: 400 });
+    }
+    if (amount <= 0) {
+      return NextResponse.json({ error: 'Amount must be greater than zero' }, { status: 400 });
+    }
+    if (Math.abs(amount) >= 1e15) {
+      return NextResponse.json({ error: 'Amount is out of range' }, { status: 400 });
+    }
+    if (Math.round(amount * 100) / 100 !== amount) {
+      return NextResponse.json({ error: 'Amount may have at most 2 decimal places' }, { status: 400 });
+    }
+
+    // FIN-10: rate limit member money-movement operations.
     try {
       await memberActionLimiter.check(30, `member:tx:${user.id}`);
     } catch {
@@ -50,15 +117,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Validate identifiers before hitting the database
+    // Validate identifiers before hitting the database.
     if ((action === 'withdraw' || action === 'repay') && (!accountId || !UUID_RE.test(String(accountId)))) {
       return NextResponse.json({ error: 'Invalid accountId' }, { status: 400 });
     }
     if (action === 'repay' && (!loanId || !UUID_RE.test(String(loanId)))) {
       return NextResponse.json({ error: 'Invalid loanId' }, { status: 400 });
     }
+    if (action === 'loan') {
+      const productId = body.productId;
+      if (typeof productId !== 'string' || !UUID_RE.test(productId)) {
+        return NextResponse.json({ error: 'Choose a loan product to apply.' }, { status: 400 });
+      }
+    }
 
-    // Fetch the member record to verify organization mapping
+    // Member record, keyed by the authenticated user id. This is the ONLY
+    // source of member/organization identity; nothing in the body can override it.
     const { data: member, error: memberErr } = await supabaseAdminLocal
       .schema('kunity')
       .from('members')
@@ -70,85 +144,87 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Member profile not found' }, { status: 403 });
     }
 
-    let result;
+    // ------------------------------------------------------------ idempotency --
+    const { resolveIdempotencyKey } = await import('@/lib/idempotency');
+    const idem = resolveIdempotencyKey(req.headers.get('Idempotency-Key'), {
+      memberId: member.id,
+      action,
+      amount,
+      accountId: accountId ?? null,
+      loanId: loanId ?? null,
+      productId: action === 'loan' ? body.productId : null,
+    });
+
+    if (!idem.ok) {
+      return NextResponse.json({ error: idem.error }, { status: 400 });
+    }
+
+    // Request provenance for the audit row. `x-forwarded-for` is a list.
+    const ipAddress = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() || null;
+    const userAgent = req.headers.get('user-agent') || null;
+
+    let result: unknown;
 
     if (action === 'withdraw') {
-      if (!accountId) return NextResponse.json({ error: 'Missing accountId' }, { status: 400 });
-      
-      const { data, error } = await supabaseAdminLocal.rpc(
-        'member_withdraw_atomic',
-        {
-          p_member_id: member.id,
-          p_organization_id: member.organization_id,
-          p_account_id: accountId,
-          p_amount: amount
-        }
-      );
-      if (error) throw error;
+      const { data, error } = await supabaseAdminLocal.rpc('member_withdraw_atomic', {
+        p_member_id: member.id,
+        p_organization_id: member.organization_id,
+        p_account_id: accountId,
+        p_amount: amount,
+        p_idempotency_key: idem.key,
+        p_actor_id: null,          // SQL defaults the actor to the member's own profile
+        p_ip_address: ipAddress,
+        p_user_agent: userAgent,
+      });
+      if (error) return memberMoneyError(error);
       result = data;
 
     } else if (action === 'loan') {
-      // Loans are applied under an admin-defined loan product, which sets the rate and limits.
-      const productId = body.productId;
-      if (typeof productId !== 'string' || !UUID_RE.test(productId)) {
-        return NextResponse.json({ error: 'Choose a loan product to apply.' }, { status: 400 });
-      }
-      const { data, error } = await supabaseAdminLocal.rpc(
-        'member_apply_loan_for_product',
-        {
-          p_member_id: member.id,
-          p_organization_id: member.organization_id,
-          p_product_id: productId,
-          p_amount: amount
-        }
-      );
-      if (error) throw error;
-      result = data;
-
-    } else if (action === 'repay') {
-      if (!accountId || !loanId) return NextResponse.json({ error: 'Missing accountId or loanId' }, { status: 400 });
-      
-      const { data, error } = await supabaseAdminLocal.rpc(
-        'member_repay_loan_atomic',
-        {
-          p_member_id: member.id,
-          p_organization_id: member.organization_id,
-          p_account_id: accountId,
-          p_loan_id: loanId,
-          p_amount: amount
-        }
-      );
-      if (error) throw error;
+      const { data, error } = await supabaseAdminLocal.rpc('member_apply_loan_for_product', {
+        p_member_id: member.id,
+        p_organization_id: member.organization_id,
+        p_product_id: body.productId,
+        p_amount: amount,
+        p_idempotency_key: idem.key,
+      });
+      if (error) return memberMoneyError(error);
       result = data;
 
     } else {
-      return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
+      const { data, error } = await supabaseAdminLocal.rpc('member_repay_loan_atomic', {
+        p_member_id: member.id,
+        p_organization_id: member.organization_id,
+        p_account_id: accountId,
+        p_loan_id: loanId,
+        p_amount: amount,
+        p_idempotency_key: idem.key,
+        p_actor_id: null,
+        p_ip_address: ipAddress,
+        p_user_agent: userAgent,
+      });
+      if (error) return memberMoneyError(error);
+      result = data;
     }
 
-    return NextResponse.json({ success: true, result });
+    // ------------------------------------------------------------------- SMS --
+    // Task 2 of this round: confirm the movement to the member, and never let a
+    // messaging failure affect the response. `notifyMoneyMovement` swallows all
+    // its own errors and is deliberately NOT awaited in a way that can throw.
+    try {
+      const { notifyMoneyMovement } = await import('@/lib/money-notifications');
+      await notifyMoneyMovement({
+        action: action as 'withdraw' | 'loan' | 'repay',
+        organizationId: member.organization_id,
+        memberId: member.id,
+        result,
+        source: 'member-transactions',
+      });
+    } catch (smsErr) {
+      console.warn('[member/transactions] notification dispatch failed (money already committed):', smsErr);
+    }
 
+    return memberMoneyResult(result);
   } catch (err: any) {
-    // FIN-27: business-rule rejections from the RPCs (RAISE EXCEPTION) are
-    // client errors — return them as 400 with the message, not a 500 that
-    // leaks internals and confuses the member app. Anything else is a genuine
-    // server error: log it and return a generic message.
-    const msg = String(err?.message || '');
-    const businessRule = [
-      'must be greater than zero',
-      'not found',
-      'is not active',
-      'not in a repayable state',
-      'Insufficient funds',
-      'exceeds remaining',
-      'already approved',
-      'Cannot approve',
-      'Disbursement amount mismatch',
-    ].some((pat) => msg.includes(pat));
-
-    if (businessRule) {
-      return NextResponse.json({ error: msg }, { status: 400 });
-    }
-
     console.error(`Error in /api/member/transactions:`, err);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }

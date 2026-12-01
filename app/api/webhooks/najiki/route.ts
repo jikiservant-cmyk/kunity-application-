@@ -140,6 +140,69 @@ export async function POST(req: Request) {
 
     // NaJiki webhook payload
     const payloadData = body.data || body;
+
+    // ---- PAYOUT NOTIFICATIONS ------------------------------------------------
+    //
+    // NaJiki sends partner notifications for withdrawals too, from
+    // enqueuePayoutNotificationUnsafe (src/lib/payouts.ts), and they arrive at
+    // this same URL — resolvePartnerWebhookUrl returns one path per application.
+    // The shape is deliberately different from a collection: `direction:
+    // 'payout'`, a `payoutIntentId`, `providerPayoutId`, `fundingStatus`, and no
+    // `paymentType`.
+    //
+    // Without this branch a payout notification falls through to the COLLECTIONS
+    // RPC (process_najiki_webhook), which looks up a payment_requests row by
+    // reference. There is no such row for a withdrawal, so the money is never
+    // settled: a payout NaJiki already PAID stays 'sending' forever, and nothing
+    // detects it. Confirmed by driving this route with NaJiki's real payload
+    // shape and its real signer.
+    const isPayoutNotification = payloadData.direction === 'payout' || !!payloadData.payoutIntentId;
+    if (isPayoutNotification) {
+      const payoutStatus = String(payloadData.status || '').trim().toLowerCase();
+      const payoutReference = payloadData.reference ? String(payloadData.reference) : '';
+      const payoutMetadata = (payloadData.metadata || {}) as Record<string, unknown>;
+      const kunityPayoutId =
+        typeof payoutMetadata.kunityPayoutId === 'string' ? payoutMetadata.kunityPayoutId : '';
+
+      console.log(
+        `[Najiki Webhook] Payout notification ${payoutReference}: status=${payoutStatus}` +
+          ` kunityPayoutId=${kunityPayoutId || 'unknown'}`
+      );
+
+      if (!kunityPayoutId && !payoutReference) {
+        // Nothing identifies the row. 400 is correct: NaJiki will not retry a
+        // malformed body into a different answer.
+        return NextResponse.json({ error: 'Payout notification has no id' }, { status: 400 });
+      }
+
+      // Only terminal states settle the queue. 'processing'/anything else is
+      // acknowledged and left alone — the reconciliation pass owns those.
+      if (payoutStatus !== 'success' && payoutStatus !== 'failed') {
+        return NextResponse.json({ received: true, direction: 'payout', status: payoutStatus });
+      }
+
+      const admin = getSupabaseAdmin();
+      const { data: settled, error: settleErr } = await admin.schema('kunity').rpc(
+        'settle_payout_from_notification',
+        {
+          p_kunity_payout_id: kunityPayoutId || null,
+          p_najiki_reference: payoutReference || null,
+          p_succeeded: payoutStatus === 'success',
+          p_failure_reason: payloadData.failureReason ?? null,
+          p_provider_ref: payloadData.providerPayoutId ?? null,
+        }
+      );
+
+      if (settleErr) {
+        console.error('[Najiki Webhook] Payout settle RPC failed:', settleErr);
+        // 500 so NaJiki retries: the money HAS moved, so this must not be lost.
+        return NextResponse.json({ error: 'Could not settle payout' }, { status: 500 });
+      }
+
+      console.log('[Najiki Webhook] Payout settled:', settled);
+      return NextResponse.json({ success: true, direction: 'payout', result: settled });
+    }
+
     const {
       reference,
       amount,
@@ -433,10 +496,18 @@ export async function POST(req: Request) {
             // not credited to a savings account, so it gets a receipt, not a deposit alert.
             const isActivation = depInfo.payment_type === 'account_activation'
               || String(depInfo.internal_reference || '').startsWith('PAY-ACT-');
-            const typeLabel = isActivation ? 'Account Activation Deposit' : 'Savings Deposit';
+            // A loan repayment is not a deposit. Telling a member "your Savings
+            // Deposit has been credited" when they just paid off a loan is wrong
+            // in the one message they will remember, so it gets its own wording.
+            const isLoanRepayment = String(depInfo.payment_type || '').toLowerCase() === 'loan_repayment';
+            const typeLabel = isActivation
+              ? 'Account Activation Deposit'
+              : isLoanRepayment ? 'Loan Repayment' : 'Savings Deposit';
             const messageText = isActivation
               ? `Dear {{first_name}}, we have received your membership activation fee of UGX {{amount}}. TxRef: {{tx_ref}}. Thank you!`
-              : `Dear {{first_name}}, your {{payment_type}} of UGX {{amount}} has been received and credited to your SACCO account successfully. TxRef: {{tx_ref}}. Thank you!`;
+              : isLoanRepayment
+                ? `Dear {{first_name}}, your loan repayment of UGX {{amount}} has been received and applied to your loan. TxRef: {{tx_ref}}. Thank you!`
+                : `Dear {{first_name}}, your {{payment_type}} of UGX {{amount}} has been received and credited to your SACCO account successfully. TxRef: {{tx_ref}}. Thank you!`;
             
             const { sendSms } = await import('../../../../lib/sms');
             const sms = await sendSms({
@@ -445,7 +516,7 @@ export async function POST(req: Request) {
               tenantId: depInfo.organization_id,
               recipientPhone: phone,
               message: messageText,
-              eventType: isActivation ? 'ACTIVATION_RECEIPT' : 'DEPOSIT_ALERT',
+              eventType: isActivation ? 'ACTIVATION_RECEIPT' : isLoanRepayment ? 'LOAN_REPAYMENT_RECEIPT' : 'DEPOSIT_ALERT',
               originUrl: req.url,
               templateData: {
                 first_name: firstName,

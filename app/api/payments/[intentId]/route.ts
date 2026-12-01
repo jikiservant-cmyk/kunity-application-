@@ -1,5 +1,64 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeNajikiBaseUrl, resolveNajikiBaseUrl } from '@/lib/najiki-url';
+import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
+
+/**
+ * Replay the completion NaJiki would have delivered, using the values we already
+ * hold on the intent row.
+ *
+ * Deliberately NOT a separate "credit the member" implementation: it calls the
+ * same kunity.process_najiki_webhook the webhook route calls, so a recovered
+ * payment is recorded by exactly the same code, with the same amount/currency/
+ * type checks and the same idempotency. Two ways to record a payment is how the
+ * two drift apart.
+ *
+ * There is no signature to forge here — this runs server-side after the caller
+ * has been authenticated and proven to own the intent.
+ */
+async function replayCompletedPayment(
+  reference: string,
+  requestRecord: {
+    amount: string | number | null;
+    payment_type: string | null;
+    loan_id: string | null;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const { createClient } = require('@supabase/supabase-js');
+    const supabaseAdmin = createClient(
+      process.env.NEXT_PUBLIC_SUPABASE_URL || 'http://localhost:54321',
+      process.env.SUPABASE_SERVICE_ROLE_KEY || 'dummy-key'
+    );
+
+    const amount = Number(requestRecord.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { ok: false, error: 'The intent has no usable amount to settle' };
+    }
+
+    const { data, error } = await supabaseAdmin.schema('kunity').rpc('process_najiki_webhook', {
+      p_reference: reference,
+      p_status: 'success',
+      p_amount: amount,
+      p_fee: 0,
+      p_external_entity_id: null,
+      p_payment_type: requestRecord.payment_type,
+      p_payload: {
+        source: 'recovered_from_status_poll',
+        reference,
+        paymentType: requestRecord.payment_type,
+        loanId: requestRecord.loan_id,
+      },
+    });
+
+    if (error) return { ok: false, error: error.message };
+    if (data && data.success === false) {
+      return { ok: false, error: String(data.error || 'Rejected by the ledger') };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Recovery failed' };
+  }
+}
 
 export async function GET(
   req: NextRequest,
@@ -37,7 +96,7 @@ export async function GET(
     const { data: requestRecord } = await supabaseAdmin
       .schema('kunity')
       .from('payment_requests')
-      .select('member_id, status, organization_id')
+      .select('member_id, status, organization_id, amount, currency, payment_type, loan_id')
       .eq('internal_reference', intentId)
       .maybeSingle();
 
@@ -60,16 +119,30 @@ export async function GET(
 
     const apiUrl = resolveNajikiBaseUrl();
     const apiKey = process.env.NAJIKI_API_KEY || "";
-    // NaJiki returns 404 for a tenant-scoped payment unless the caller names the same tenant code
-    // that was sent when the payment was created (see /api/payments/intent). Use the same lookup.
-    let tenantCode: string = requestRecord.organization_id;
-    const { data: tenantRow } = await supabaseAdmin
-      .schema('public')
-      .from('tenants')
-      .select('code')
-      .eq('id', requestRecord.organization_id)
-      .maybeSingle();
-    if (tenantRow?.code) tenantCode = tenantRow.code;
+    // NaJiki returns 404 for a tenant-scoped payment unless the caller names the
+    // same tenant code that was sent when the payment was created. Resolve it
+    // through the SAME one resolver the create path uses.
+    //
+    // This used to fall back to `requestRecord.organization_id` — the Kunity
+    // organization uuid — when public.tenants had no matching row. NaJiki cannot
+    // resolve a uuid as a tenant code (the real code is 'kun-sac'), so that
+    // fallback turned a missing mapping into a confusing 404 from NaJiki instead
+    // of a clear error here.
+    const tenantResolution = await resolveNajikiTenantCode(
+      supabaseAdmin,
+      requestRecord.organization_id
+    );
+    if (!tenantResolution.ok || !tenantResolution.tenantCode) {
+      return NextResponse.json(
+        {
+          error:
+            'This SACCO has no NaJiki tenant code configured, so payment status cannot be checked. ' +
+            (tenantResolution.error || ''),
+        },
+        { status: 503 }
+      );
+    }
+    const tenantCode = tenantResolution.tenantCode;
 
     const response = await fetch(
       `${apiUrl}/api/payments/${encodeURIComponent(intentId)}?tenantCode=${encodeURIComponent(tenantCode)}`,
@@ -88,8 +161,36 @@ export async function GET(
     }
     const data = await response.json();
     const gatewayStatus = String(data?.status || '').toLowerCase();
+
+    // ---- RECOVERY: the webhook never arrived -------------------------------
+    //
+    // NaJiki's notification is the primary way a payment is recorded, but it is
+    // delivered over the network and can be lost: their retry worker gives up
+    // after maxAttempts, and if the webhook URL was undiscoverable at the time
+    // (application.baseUrl unset, or a private/placeholder URL rejected by their
+    // SSRF check) it is never delivered at all.
+    //
+    // Until this, the answer to "NaJiki says paid, our ledger says pending" was
+    // to report 'processing' forever. A member could pay, be debited, and never
+    // be credited, with the UI showing a spinner that never resolves.
+    //
+    // So when the gateway reports success and the ledger does not, replay the
+    // SAME signed notification NaJiki would have sent. That path is already
+    // written, idempotent and money-safe: process_najiki_webhook refuses an
+    // amount/currency/type mismatch, and returns "Already processed" on replay.
     if (gatewayStatus === 'success' || gatewayStatus === 'successful') {
-      return NextResponse.json({ ...data, status: 'processing', source: 'gateway' });
+      const recovered = await replayCompletedPayment(intentId, requestRecord);
+      if (recovered.ok) {
+        return NextResponse.json({ status: 'success', source: 'recovered' });
+      }
+      // Recovery failed for a reason an operator must see, but the caller must
+      // still not be told "paid" — the ledger is the source of truth.
+      console.error(
+        `[payments/status] Recovery for ${intentId} did not credit the member: ${recovered.error}`
+      );
+      return NextResponse.json(
+        { ...data, status: 'processing', source: 'gateway', recovery: recovered.error },
+      );
     }
     return NextResponse.json(data);
   } catch (err: any) {

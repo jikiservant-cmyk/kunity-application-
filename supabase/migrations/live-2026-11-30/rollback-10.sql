@@ -1,0 +1,24 @@
+-- ============================================================================
+-- Rollback for 10_payout_settlement_notification.sql
+--
+-- Drops kunity.settle_payout_from_notification.
+--
+-- BEFORE YOU RUN THIS, understand what it does and does not undo:
+--
+--   • The function only READS and UPDATES kunity.withdrawal_payouts, plus calls
+--     kunity.reverse_failed_payout for the failed case. Dropping it does not
+--     touch any money already settled by it.
+--
+--   • /api/webhooks/najiki calls this function for payout notifications. After
+--     the drop, every payout notification answers 500 and NaJiki retries until
+--     its attempt budget runs out. Withdrawals then stop settling from
+--     notifications and only the polling reconciler
+--     (reconcileUnconfirmedPayouts via /api/cron/payouts) can move them.
+--
+--   • Deployment order matters: revert the route or the cron scheduler together
+--     with this, not before it.
+--
+-- reverse_failed_payout and the rest of file 09 are NOT touched.
+-- ============================================================================
+
+DROP FUNCTION IF EXISTS kunity.settle_payout_from_notification(UUID, TEXT, BOOLEAN, TEXT, TEXT);

@@ -1,0 +1,82 @@
+-- ============================================================================
+-- 44_journal_line_type_labels.sql
+--
+-- Round 10, Task 1, file 2 of 3. Adds three missing enum labels. No functions,
+-- no data, no table changes.
+--
+-- WHY THIS FILE IS SEPARATE FROM 43
+--
+--   PostgreSQL will not let you use a newly added enum label in the same
+--   transaction that adds it (SQLSTATE 55P04, "unsafe use of new value of enum
+--   type"). It is allowed to be *added* inside a transaction, but not *used*
+--   inside that same one. So this must commit before any function that writes
+--   the new labels is created. That is why 43 holds the columns and this file
+--   holds the labels.
+--
+-- WHAT IS MISSING, AND WHAT BREAKS WITHOUT IT
+--
+--   Live kunity.journal_line_type:
+--       deposit, withdrawal, loan_disbursement, repayment_principal,
+--       repayment_interest, penalty, fee, share_contribution,
+--       share_withdrawal, transfer, reversal, other
+--
+--   kunity.member_repay_loan_atomic (22:160,164) writes 'repayment' and
+--   'interest'. Neither is a label. Every loan repayment therefore raises
+--   22P02 (invalid input value for enum) and rolls back.
+--
+--   ('activation', written by migration 27:188, is covered by file 45 rather
+--   than here, because the corrected engine writes 'other' for the activation
+--   fee — an enum label is not needed once the function is fixed.)
+--
+-- WHY ADD RATHER THAN RENAME
+--
+--   'repayment' and 'interest' may already exist in production rows if any
+--   writer ever inserted them as text before this schema was enforced, and the
+--   app's reporting code already groups on them. Renaming 'repayment_principal'
+--   to 'repayment' would silently reinterpret existing financial history. Adding
+--   labels changes no existing row and no existing meaning.
+--
+-- WHY THESE ARE SAFE ON A SHARED DATABASE
+--
+--   * ALTER TYPE ... ADD VALUE is additive. Existing rows are untouched.
+--   * The enum is used only by kunity.journal_lines and kunity.* functions.
+--     No other application references kunity.journal_line_type.
+--   * On PostgreSQL 12+ (this project runs 17), ADD VALUE outside a transaction
+--     block is a lightweight catalog change that does not rewrite the table.
+--   * The labels are added at the END of the ordering, so any ORDER BY on the
+--     enum that relies on declaration order keeps its current behaviour for
+--     existing values.
+--
+-- DELIBERATELY NOT WRAPPED IN BEGIN/COMMIT
+--
+--   ADD VALUE inside an explicit transaction block is permitted on PG12+, but
+--   it then cannot be used until that transaction commits, and if the block also
+--   contained anything else the whole thing becomes fragile. Each statement here
+--   is independently idempotent, so there is nothing to roll back. If the first
+--   succeeds and the second fails, re-running is a no-op for the first.
+--
+-- ROLLBACK: supabase/rollbacks/44_journal_line_type_labels.down.sql
+--           (a documentation-only rollback — see that file)
+-- Reviewed, NOT applied.
+-- ============================================================================
+
+-- Repayment of principal against the loan receivable. Distinct from
+-- 'repayment_principal', which the corrected engine in file 45 keeps using for
+-- clarity; this label exists so the migration-22 and migration-16 bodies, and
+-- any rows already carrying it, remain valid.
+ALTER TYPE kunity.journal_line_type ADD VALUE IF NOT EXISTS 'repayment';
+
+-- Interest income recognised on a repayment.
+ALTER TYPE kunity.journal_line_type ADD VALUE IF NOT EXISTS 'interest';
+
+-- ============================================================================
+-- Verification (run manually after applying; see the readiness report):
+--
+--   SELECT e.enumlabel
+--   FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+--   JOIN pg_namespace n ON n.oid = t.typnamespace
+--   WHERE n.nspname = 'kunity' AND t.typname = 'journal_line_type'
+--   ORDER BY e.enumsortorder;
+--
+-- Expect 14 labels: the original 12 plus 'repayment' and 'interest' at the end.
+-- ============================================================================

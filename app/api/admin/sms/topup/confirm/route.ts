@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { createServerClient } from "@supabase/ssr";
 import { verifyAdminAndTenant } from '@/lib/admin-auth';
 import { smsSendLimiter } from '@/lib/rate-limit';
@@ -119,14 +120,18 @@ export async function POST(req: NextRequest) {
     const apiKey = process.env.NAJIKI_API_KEY || "";
     // NaJiki (GET /api/payments/[reference]) returns 404 for a tenant-scoped payment unless the
     // request names the same tenant code. Without this, every confirmation failed.
-    const { data: tenantRow } = await supabaseAdmin
-      .schema('public')
-      .from('tenants')
-      .select('code')
-      .eq('id', tenantId)
-      .maybeSingle();
-    // Same rule as when the payment was created (admin topup route): the tenant code, else the tenant id.
-    const najikiTenantCode: string = tenantRow?.code || tenantId;
+    // Same resolver as the create path. This used to fall back to `tenantId`
+    // (a Kunity organization uuid) when public.tenants had no row — NaJiki
+    // cannot resolve a uuid as a tenant code, so the confirmation 404'd with no
+    // explanation of why.
+    const tenantResolution = await resolveNajikiTenantCode(supabaseAdmin, tenantId);
+    if (!tenantResolution.ok || !tenantResolution.tenantCode) {
+      return NextResponse.json(
+        { error: 'This SACCO has no NaJiki tenant code configured, so the top-up cannot be confirmed.' },
+        { status: 503 }
+      );
+    }
+    const najikiTenantCode: string = tenantResolution.tenantCode;
     const najikiRes = await fetch(
       `${apiUrl}/api/payments/${encodeURIComponent(intentId)}?tenantCode=${encodeURIComponent(najikiTenantCode)}`,
       {

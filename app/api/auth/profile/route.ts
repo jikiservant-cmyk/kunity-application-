@@ -1,8 +1,85 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { profileUpdateLimiter, registrationLimiter } from '@/lib/rate-limit';
 import { registrationBlockReason, identityChangeReason } from '@/lib/registration-guard';
 import { resolveJoinCodeToOrg } from '@/lib/join-code-lookup';
+
+/**
+ * Fill in a member row that already exists (normally the skeleton the signup
+ * triggers create). Writes only the fields this endpoint owns — never status,
+ * organization_id or member_number — and clears a nullable column first only
+ * when PostgREST would otherwise create a duplicate key on a UNIQUE column.
+ */
+async function supersedeMemberRow(
+  supabaseAdmin: SupabaseClient,
+  memberId: string,
+  organizationId: string,
+  updatePayload: Record<string, any>
+) {
+  const apply = () => supabaseAdmin
+    .schema('kunity')
+    .from('members')
+    .update(updatePayload)
+    .eq('id', memberId)
+    .eq('organization_id', organizationId);
+
+  const first = await apply();
+  if (!first.error) return { error: null };
+
+  // 23505 = unique_violation. A UNIQUE column (e.g. national_id) may still hold
+  // a value on another row this member previously created — clear ours and retry.
+  if (first.error.code === '23505') {
+    const retry = await supabaseAdmin
+      .schema('kunity')
+      .from('members')
+      .update({ national_id: null, phone: null })
+      .eq('id', memberId)
+      .eq('organization_id', organizationId);
+    if (!retry.error) {
+      const second = await apply();
+      if (!second.error) return { error: null };
+      return { error: second.error };
+    }
+  }
+
+  return { error: first.error };
+}
+
+/** Welcome SMS for a genuinely new member. Never throws; deduplicated per member. */
+async function sendWelcomeSms(input: {
+  tenantId: string;
+  phone: string;
+  firstName: string;
+  memberId: string;
+  saccoName: string;
+  originUrl: string;
+}) {
+  const shortId = input.memberId.slice(0, 8).toUpperCase();
+  const welcomeMsg =
+    `Hello ${input.firstName}, welcome to ${input.saccoName}! Your membership application has been received. ` +
+    `Your Member ID is: ${shortId}. Keep this ID for your records.`;
+  try {
+    const { sendSms } = await import('@/lib/sms');
+    const sms = await sendSms({
+      tenantId: input.tenantId,
+      recipientPhone: input.phone,
+      message: welcomeMsg,
+      eventType: 'WELCOME',
+      originUrl: input.originUrl,
+      templateData: {
+        first_name: input.firstName,
+        member_id: shortId,
+        sacco_name: input.saccoName,
+      },
+      idempotencyKey: `welcome-${input.memberId}`,
+    });
+    if (!sms.success) {
+      console.warn('Could not send member welcome SMS notification:', sms.error);
+    }
+  } catch (smsErr) {
+    console.warn('Could not send member welcome SMS notification:', smsErr);
+  }
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -202,16 +279,33 @@ export async function POST(req: NextRequest) {
       if (nextOfKinName !== undefined) updatePayload.next_of_kin_name = nextOfKinName;
       if (nextOfKinPhone !== undefined) updatePayload.next_of_kin_phone = nextOfKinPhone;
 
-      const { error: updateErr } = await supabaseAdmin
-        .schema('kunity')
-        .from('members')
-        .update(updatePayload)
-        .eq('id', authenticatedUserId)
-        .eq('organization_id', existingMember.organization_id);
+      // The signup triggers create a skeleton member row (id + name + email) the
+      // moment auth.users is inserted, so a genuine first registration always
+      // lands in this branch. Those fields have never been filled in, so this
+      // request is what completes the signup — and it must send the welcome SMS.
+      // The skeleton has never held a National ID or a phone number; the first
+      // request that supplies either one is the registration that completes.
+      const completingSignup =
+        !existingMember.national_id &&
+        !existingMember.phone &&
+        (!!nationalId || !!phone);
+
+      const { error: updateErr } = await supersedeMemberRow(supabaseAdmin, authenticatedUserId, existingMember.organization_id, updatePayload);
 
       if (updateErr) {
         console.error('Failed to update member profile:', updateErr);
         return NextResponse.json({ error: updateErr.message }, { status: 500 });
+      }
+
+      if (completingSignup && phone) {
+        await sendWelcomeSms({
+          tenantId: existingMember.organization_id,
+          phone,
+          firstName: existingMember.first_name || firstName,
+          memberId: authenticatedUserId,
+          saccoName: targetOrg.name || 'our SACCO',
+          originUrl: req.url,
+        });
       }
 
       return NextResponse.json({ success: true, message: 'Member profile updated successfully' });
@@ -326,33 +420,14 @@ export async function POST(req: NextRequest) {
 
     // 7. Send Member Welcome SMS Notification
     if (phone && createdHere) {
-      const shortId = authenticatedUserId.slice(0, 8).toUpperCase();
-      const saccoName = targetOrg.name || 'our SACCO';
-      const welcomeMsg = `Hello ${firstName}, welcome to ${saccoName}! Your membership application has been received. Your Member ID is: ${shortId}. Keep this ID for your records.`;
-      // Direct dispatch through the shared SMS service. sendSms never throws —
-      // it reports failures — and the idempotency key deduplicates the welcome
-      // SMS per member across retries and replays.
-      try {
-        const { sendSms } = await import('@/lib/sms');
-        const sms = await sendSms({
-          tenantId: orgId,
-          recipientPhone: phone,
-          message: welcomeMsg,
-          eventType: 'WELCOME',
-          originUrl: req.url,
-          templateData: {
-            first_name: firstName,
-            member_id: shortId,
-            sacco_name: saccoName
-          },
-          idempotencyKey: `welcome-${authenticatedUserId}`
-        });
-        if (!sms.success) {
-          console.warn('Could not send member welcome SMS notification:', sms.error);
-        }
-      } catch (smsErr) {
-        console.warn('Could not send member welcome SMS notification:', smsErr);
-      }
+      await sendWelcomeSms({
+        tenantId: orgId,
+        phone,
+        firstName,
+        memberId: authenticatedUserId,
+        saccoName: targetOrg.name || 'our SACCO',
+        originUrl: req.url,
+      });
     }
 
     return NextResponse.json({ success: true, message: 'Member profile registered successfully' });

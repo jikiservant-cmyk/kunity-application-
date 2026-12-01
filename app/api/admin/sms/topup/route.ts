@@ -205,12 +205,30 @@ export async function POST(req: NextRequest) {
       amount = pricedAmount;
     }
 
-    // Fetch tenant code
-    let tenantCode = tenantId;
-    const { data: tenantData } = await supabaseAdmin.schema('public').from('tenants').select('code').eq('id', tenantId).maybeSingle();
-    if (tenantData?.code) {
-        tenantCode = tenantData.code;
+    // Fetch the NaJiki tenant CODE. public.tenants.id holds the Kunity tenant
+    // uuid; `.code` holds the short code NaJiki actually recognises. Defaulting
+    // to tenantId sent a uuid as the tenant code whenever the lookup missed,
+    // and for the `sacco` application an unknown tenant is a 400/404. Refuse
+    // rather than let NaJiki guess whose wallet to credit.
+    const { data: tenantData, error: tenantLookupErr } = await supabaseAdmin
+      .schema('public')
+      .from('tenants')
+      .select('code, is_active')
+      .eq('id', tenantId)
+      .maybeSingle();
+
+    if (tenantLookupErr || !tenantData?.code) {
+      console.error('[SMS Topup API] No NaJiki tenant code for tenant', tenantId, tenantLookupErr);
+      return NextResponse.json({
+        error: 'This SACCO has no NaJiki tenant configured, so an SMS top-up cannot be paid for. Add it in Setup. No money was taken.'
+      }, { status: 503 });
     }
+    if (tenantData.is_active === false) {
+      return NextResponse.json({
+        error: 'This SACCO\'s NaJiki tenant is inactive. No top-up was started and no money was taken.'
+      }, { status: 503 });
+    }
+    const tenantCode = String(tenantData.code).trim();
 
     // SMS WALLET FIX (2026-10-13): write the pending ledger row BEFORE asking NaJiki for a
     // payment. Before, the row was written after the call and its insert result was ignored.

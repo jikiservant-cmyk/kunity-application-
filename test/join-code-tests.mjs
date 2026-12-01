@@ -34,10 +34,10 @@ async function setup() {
     CREATE POLICY organizations_read_active ON kunity.organizations
       FOR SELECT TO anon, authenticated USING (is_active = true);
     GRANT ALL ON kunity.organizations TO service_role;
-    INSERT INTO kunity.organizations (id, name, code, is_active, api_key) VALUES
-      ('11111111-0000-0000-0000-00000000000a', 'Sacco A', 'SA', true, 'SECRET-KEY-A'),
-      ('11111111-0000-0000-0000-00000000000b', 'Sacco B', 'SB', true, 'SECRET-KEY-B'),
-      ('11111111-0000-0000-0000-00000000000c', 'Old Sacco', 'OS', false, 'SECRET-KEY-C');
+    INSERT INTO kunity.organizations (id, name, code, is_active, api_key, join_code) VALUES
+      ('11111111-0000-0000-0000-00000000000a', 'Sacco A', 'SA', true, 'SECRET-KEY-A', 'AAAAAAAAAA'),
+      ('11111111-0000-0000-0000-00000000000b', 'Sacco B', 'SB', true, 'SECRET-KEY-B', 'BBBBBBBBBB'),
+      ('11111111-0000-0000-0000-00000000000c', 'Old Sacco', 'OS', false, 'SECRET-KEY-C', 'CCCCCCCCCC');
   `);
   return db;
 }
@@ -58,6 +58,9 @@ async function main() {
 
   console.log('\nPHASE 2 — after migration 24');
   db = await setup();
+  // Migration 24 predates the alphabet CHECK (migration 38 adds it), and its
+  // hex default can mint '0'/'1'. Model the world as it was when 24 ran.
+  await db.exec('ALTER TABLE kunity.organizations DROP CONSTRAINT IF EXISTS organizations_join_code_format_chk');
   await db.exec(read('supabase/migrations/24_sacco_join_codes.sql'));
 
   const codes = (await db.query('SELECT join_code FROM kunity.organizations')).rows.map(x => x.join_code);

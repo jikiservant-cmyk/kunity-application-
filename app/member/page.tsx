@@ -554,7 +554,9 @@ export default function MemberDashboard() {
       const activeAccounts = accountsData.filter((a: any) => a.is_active === true && a.status === 'active');
       const inactiveAccounts = accountsData.filter((a: any) => a.is_active === false || a.status !== 'active');
       
-      const mainWallet = activeAccounts?.find((a: any) => a.account_category === 'asset') || activeAccounts?.[0] || inactiveAccounts?.[0];
+      // Member accounts are 'liability' (see /api/member/open-account). Prefer a
+      // liability account as the wallet, then any active one, then any at all.
+      const mainWallet = activeAccounts?.find((a: any) => a.account_category === 'liability') || activeAccounts?.[0] || inactiveAccounts?.[0];
       setWallet(mainWallet);
       setAllAccounts(activeAccounts || []);
 

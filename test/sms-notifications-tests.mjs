@@ -20,7 +20,14 @@ check('welcome SMS is sent only by the request that created the member row', () 
 });
 
 check('welcome SMS carries a deduplication id', () => {
-  assert.match(read('app/api/auth/profile/route.ts'), /idempotencyKey: `welcome-\$\{authenticatedUserId\}`/);
+  const s = read('app/api/auth/profile/route.ts');
+  // The key must be `welcome-<id>`. Assert the PROPERTY, not a local variable
+  // name: the id has to come from the verified session, because a client-supplied
+  // id would let two callers be deduplicated as one (or one as many).
+  assert.match(s, /idempotencyKey: `welcome-\$\{[A-Za-z0-9_.]+\}`/, 'welcome SMS key must be welcome-<id>');
+  assert.match(s, /const authenticatedUserId = authUser\.id;/, 'the id must be the verified session user');
+  // ...and the welcome function must receive exactly that value.
+  assert.match(s, /memberId: authenticatedUserId,/, 'welcome SMS must be keyed by the authenticated user id');
 });
 
 for (const f of ['app/api/webhooks/najiki/route.ts']) {
@@ -32,7 +39,8 @@ for (const f of ['app/api/webhooks/najiki/route.ts']) {
     assert.match(s, /const isActivation = depInfo\.payment_type === 'account_activation'/);
     assert.match(s, /PAY-ACT-/);
     assert.match(s, /membership activation fee of UGX/);
-    assert.match(s, /eventType: isActivation \? 'ACTIVATION_RECEIPT' : 'DEPOSIT_ALERT'/);
+    assert.match(s, /eventType: isActivation \? 'ACTIVATION_RECEIPT' :/);
+    assert.doesNotMatch(s, /eventType: isActivation \? 'DEPOSIT_ALERT'/);
   });
 }
 

@@ -139,7 +139,7 @@ const db = {
     { id: 'sm-1', tenant_id: TENANT_A, phone_number: '+256772111111', event_code: 'WELCOME', status: 'sent', cost: 50, compiled_message: 'Hello Grace, welcome!', created_at: '2026-10-01T11:00:00Z' },
     { id: 'sm-b', tenant_id: TENANT_B, phone_number: '+256999999999', event_code: 'BROADCAST', status: 'sent', cost: 50, compiled_message: 'Beta only' },
   ],
-  'kunity.audit_log': [],
+  'kunity.audit_events': [],
 };
 
 const auditInserts = [];
@@ -196,7 +196,7 @@ const server = http.createServer(async (req, res) => {
     return json(200, filtered);
   }
   if (req.method === 'POST') {
-    if (table === 'audit_log') auditInserts.push(body);
+    if (table === 'audit_events') auditInserts.push(body);
     const inserted = Array.isArray(body) ? body : [body];
     for (const r of inserted) rows.push(r);
     return json(201, {});
@@ -303,7 +303,9 @@ await check('tenant isolation: Beta Sacco rows never appear', async () => {
   assert.ok(!ledger.text.includes('777'));
 });
 await check('every download is audit-logged', async () => {
-  assert.ok(auditInserts.some((a) => a.action === 'data_export' && a.new_data?.report === 'ledger'));
+  assert.ok(auditInserts.some((a) =>
+    a.event_type === 'data_export' && a.metadata?.new_data?.report === 'ledger'),
+    JSON.stringify(auditInserts));
 });
 await check('filename identifies the SACCO and report', async () => {
   const cd = ledger.headers.get('content-disposition') || '';
