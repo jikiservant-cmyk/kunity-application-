@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { createServerClient } from '@supabase/ssr';
 import { paymentIntentLimiter } from '@/lib/rate-limit';
 import { najikiHostLabel, resolveNajikiBaseUrl, NajikiConfigError } from '@/lib/najiki-url';
+import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { checkNajikiAvailability, providerUnavailableMessage } from '@/lib/najiki-health';
 
 // SECURITY: CORS allowlist. Never reflect an arbitrary caller-supplied Origin —
@@ -175,15 +176,53 @@ export async function POST(req: Request) {
     // RPC's whitelist. Only the types the member app actually uses are allowed
     // for member callers; unknown types would be held for review at webhook
     // time anyway — reject them here with a clear error.
-    const requestedType = (paymentTypeCode || 'account_activation').trim();
+    // A member calling without a type is making a savings deposit. Defaulting
+    // this to account_activation posted every plain deposit to ACTIVATION FEE
+    // INCOME instead of the member's savings account.
+    const requestedType = (paymentTypeCode || 'deposit').trim();
     const isMemberCaller = !!callerMember?.organization_id;
-    const memberAllowedTypes = ['deposit', 'account_activation'];
+    // loan_repayment is a collection NaJiki supports and Kunity now posts
+    // (see process_najiki_webhook): the member pays their instalment by mobile
+    // money instead of from a savings balance.
+    const memberAllowedTypes = ['deposit', 'account_activation', 'loan_repayment'];
     if (isMemberCaller && !memberAllowedTypes.includes(requestedType)) {
       return NextResponse.json(
         { error: `Invalid paymentTypeCode. Allowed: ${memberAllowedTypes.join(', ')}` },
         { status: 400, headers: corsHeaders }
       );
     }
+    // A loan repayment must name the loan. Falling back to "the member's only
+    // repayable loan" is done in the webhook, but when the member HAS a loan id
+    // it must not be dropped: a repayment allocated to the wrong loan corrupts
+    // both schedules. An unknown or foreign loan id is rejected here.
+    let loanId: string | null = null;
+    if (requestedType === 'loan_repayment') {
+      const requestedLoanId = typeof body.loanId === 'string' ? body.loanId.trim() : '';
+      if (requestedLoanId) {
+        const { data: loanCheck, error: loanErr } = await supabaseAdminLocal2
+          .schema('kunity')
+          .from('loans')
+          .select('id, status, member_id')
+          .eq('id', requestedLoanId)
+          .maybeSingle();
+
+        if (loanErr) {
+          console.error('[payments/intent] loan lookup failed:', loanErr);
+          return NextResponse.json({ error: 'Could not verify the loan. No payment was requested.' }, { status: 503, headers: corsHeaders });
+        }
+        if (!loanCheck || loanCheck.member_id !== authUser.id) {
+          return NextResponse.json({ error: 'Loan not found for this member' }, { status: 404, headers: corsHeaders });
+        }
+        if (!['disbursed', 'active'].includes(String(loanCheck.status))) {
+          return NextResponse.json(
+            { error: `This loan cannot be repaid (status: ${loanCheck.status})` },
+            { status: 409, headers: corsHeaders }
+          );
+        }
+        loanId = requestedLoanId;
+      }
+    }
+
     // FIN-36: an activation payment needs a savings account to post into. If
     // the member has none, the payment webhook cannot record the money and
     // rolls back, so the member would be charged and never activated. Refuse
@@ -249,22 +288,26 @@ export async function POST(req: Request) {
       );
     }
 
-    // Fetch tenant code from public.tenants
-    let tenantCode = finalOrganizationId;
-    {
-      const { data: tenant, error } = await supabaseAdminLocal2
-        .schema('public')
-        .from('tenants')
-        .select('code')
-        .eq('id', finalOrganizationId)
-        .maybeSingle();
-
-      if (tenant && tenant.code) {
-        tenantCode = tenant.code;
-      } else if (error) {
-        console.error("Failed to fetch tenant code:", error);
-      }
+    // Resolve the NaJiki tenant CODE for this SACCO.
+    //
+    // One rule for the whole app (lib/payments/tenant-code.ts): org_settings
+    // override, then public.tenants.code, then the organization code. NaJiki's
+    // `sacco` application requires this on every deposit, and it decides whose
+    // wallet is credited — so an unresolved tenant is a REFUSAL, never a guess.
+    // Verified live: organization k-unity-sac (486ef96a-…) is tenant kun-sac.
+    const tenantResolution = await resolveNajikiTenantCode(supabaseAdminLocal2, finalOrganizationId);
+    if (!tenantResolution.ok) {
+      console.error('[payments/intent] tenant resolution failed:', tenantResolution.error);
+      return NextResponse.json(
+        {
+          error:
+            tenantResolution.error ||
+            'This SACCO has no NaJiki tenant configured, so a payment cannot be collected. No money was taken.',
+        },
+        { status: 503, headers: corsHeaders }
+      );
     }
+    const tenantCode: string = String(tenantResolution.tenantCode);
 
     // No default origin. A missing/malformed NAJIKI_API_URL must fail here, before
     // any payment request is made, rather than silently reaching a stale host.
@@ -289,7 +332,7 @@ export async function POST(req: Request) {
     const najikiPayload = {
       applicationCode: process.env.NAJIKI_APPLICATION_CODE || 'sacco',
       tenantCode: tenantCode,
-      paymentTypeCode: paymentTypeCode || 'account_activation',
+      paymentTypeCode: requestedType,
       externalEntityId: finalMemberId,
       amount: numericAmount,     // Ensure strict number type
       currency: finalCurrency,
@@ -397,7 +440,7 @@ export async function POST(req: Request) {
 
     // Generate a valid UUID for the payment_requests primary key id
     const dbId = crypto.randomUUID();
-    const finalPaymentTypeCode = paymentTypeCode || 'account_activation';
+    const finalPaymentTypeCode = requestedType;
 
     // Fallback to service role admin client bypass if available
     const supabaseAdminLocal3 = createServerClient(
@@ -418,6 +461,7 @@ export async function POST(req: Request) {
       idempotency_key: idempotencyKey,
       internal_reference: najikiReference, // Store the NaJiki reference as the internal reference so webhook / status matches
       payment_type: finalPaymentTypeCode,
+      ...(loanId ? { loan_id: loanId } : {}),
       payload: intent,
       provider: 'najiki'
     });

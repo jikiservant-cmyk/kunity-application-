@@ -89,6 +89,7 @@ const files = [
   '06_withdrawal_settings.sql',
   '07_withdrawal_payouts.sql',
   '08_balance_reconciliation.sql',
+  '09_payout_reversal_and_loan_repayment.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1311,6 +1312,51 @@ console.log('\n== 16. audit attribution when profiles is empty ==');
   record('...and is flagged unresolved, not silently blank',
     wdRow.metadata?.actor_resolved === false, JSON.stringify(wdRow.metadata?.actor_resolved));
 }
+// ---------------------------------------------------------------------------
+console.log('\n== 17. payout reversal (file 09) ==');
+{
+  // A refused withdrawal must put the member's money back. Before file 09 there
+  // was no function to do it, so a failed payout stranded the debit forever.
+  const fn = await q(`SELECT proname FROM pg_proc
+    WHERE pronamespace='kunity'::regnamespace AND proname='reverse_failed_payout'`);
+  record('reverse_failed_payout exists', fn.length === 1);
+
+  const col = await q(`SELECT column_name FROM information_schema.columns
+    WHERE table_schema='kunity' AND table_name='payment_requests' AND column_name='loan_id'`);
+  record('payment_requests.loan_id exists, so a repayment can name its loan', col.length === 1);
+
+  const guarded = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='reverse_failed_payout'`);
+  record('it refuses to reverse a payout already marked sent',
+    /has already been SENT/.test(guarded[0]?.prosrc ?? ''));
+  record('it is idempotent on the payout id',
+    /already_reversed/.test(guarded[0]?.prosrc ?? ''));
+}
+
+// ---------------------------------------------------------------------------
+console.log('\n== 18. loan repayment through the webhook (file 09) ==');
+{
+  const wf = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='process_najiki_webhook'`);
+  const src = wf[0]?.prosrc ?? '';
+  record('the webhook no longer refuses loan_repayment',
+    src.includes('loan_repayment') && !/v_type NOT IN \('deposit', 'buy_sms'\)/.test(src));
+  record('it still recognises deposit', src.includes("'deposit'"));
+  record('it still recognises account_activation', src.includes('account_activation'));
+  record('it still recognises buy_sms', src.includes('buy_sms'));
+  record('it allocates interest before principal',
+    src.indexOf('v_pay_interest := LEAST') < src.indexOf('v_pay_principal := LEAST'));
+  record('it keeps the nested-data currency hardening',
+    /p_payload->'data'->>'currency'/.test(src));
+  record('it refuses an overpayment rather than inventing a negative balance',
+    /exceeds the outstanding balance/.test(src));
+  // An overpayment must still BALANCE: the cash debited is the full amount, so
+  // the part not applied to the loan has to be credited somewhere real.
+  record('an overpayment credits the excess to the member instead of unbalancing the entry',
+    /v_excess/.test(src) && /credited to savings/.test(src));
+  record('the excess cannot go negative', /Loan allocation \(%\) exceeded the collected amount/.test(src));
+}
+
 console.log('\n-- nothing outside kunity was touched --');
 {
   const publicTables = await q(`SELECT table_name FROM information_schema.tables

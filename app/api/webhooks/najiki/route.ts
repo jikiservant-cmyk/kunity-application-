@@ -433,10 +433,18 @@ export async function POST(req: Request) {
             // not credited to a savings account, so it gets a receipt, not a deposit alert.
             const isActivation = depInfo.payment_type === 'account_activation'
               || String(depInfo.internal_reference || '').startsWith('PAY-ACT-');
-            const typeLabel = isActivation ? 'Account Activation Deposit' : 'Savings Deposit';
+            // A loan repayment is not a deposit. Telling a member "your Savings
+            // Deposit has been credited" when they just paid off a loan is wrong
+            // in the one message they will remember, so it gets its own wording.
+            const isLoanRepayment = String(depInfo.payment_type || '').toLowerCase() === 'loan_repayment';
+            const typeLabel = isActivation
+              ? 'Account Activation Deposit'
+              : isLoanRepayment ? 'Loan Repayment' : 'Savings Deposit';
             const messageText = isActivation
               ? `Dear {{first_name}}, we have received your membership activation fee of UGX {{amount}}. TxRef: {{tx_ref}}. Thank you!`
-              : `Dear {{first_name}}, your {{payment_type}} of UGX {{amount}} has been received and credited to your SACCO account successfully. TxRef: {{tx_ref}}. Thank you!`;
+              : isLoanRepayment
+                ? `Dear {{first_name}}, your loan repayment of UGX {{amount}} has been received and applied to your loan. TxRef: {{tx_ref}}. Thank you!`
+                : `Dear {{first_name}}, your {{payment_type}} of UGX {{amount}} has been received and credited to your SACCO account successfully. TxRef: {{tx_ref}}. Thank you!`;
             
             const { sendSms } = await import('../../../../lib/sms');
             const sms = await sendSms({
@@ -445,7 +453,7 @@ export async function POST(req: Request) {
               tenantId: depInfo.organization_id,
               recipientPhone: phone,
               message: messageText,
-              eventType: isActivation ? 'ACTIVATION_RECEIPT' : 'DEPOSIT_ALERT',
+              eventType: isActivation ? 'ACTIVATION_RECEIPT' : isLoanRepayment ? 'LOAN_REPAYMENT_RECEIPT' : 'DEPOSIT_ALERT',
               originUrl: req.url,
               templateData: {
                 first_name: firstName,
