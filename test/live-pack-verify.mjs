@@ -94,6 +94,7 @@ const files = [
   '11_payout_function_privileges.sql',
   '12_payout_in_flight_reversal_and_resurrection.sql',
   '13_terminal_state_is_not_overwritable.sql',
+  '14_member_read_scope.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1524,6 +1525,29 @@ console.log('\n== 24. a terminal payout state cannot be overwritten by a notific
   // other three must all be reachable by the terminal-state guard.
   record('exactly two states are advanceable by a success',
     /NOT IN \('pending', 'sending'\)/.test(src));
+}
+
+console.log('\n== 25. the authenticated role cannot read credentials or foreign ledgers (file 14) ==');
+{
+  // Rounds 21-23 attacked anon. authenticated is a real member and is the role
+  // the RLS policies were written for, so the policies are the attack surface.
+  const canRead = await q(`SELECT has_table_privilege('authenticated', 'kunity.payment_configs', 'SELECT') AS can`);
+  record('authenticated cannot SELECT payment_configs', canRead[0]?.can === false);
+  const anonCan = await q(`SELECT has_table_privilege('anon', 'kunity.payment_configs', 'SELECT') AS can`);
+  record('anon cannot SELECT payment_configs either', anonCan[0]?.can === false);
+
+  // The service key is how a future admin surface would read it.
+  const svcCan = await q(`SELECT has_table_privilege('service_role', 'kunity.payment_configs', 'SELECT') AS can`);
+  record('service_role retains payment_configs access', svcCan[0]?.can === true);
+
+  // journal_entries must be scoped by journal_lines ownership, not organization.
+  const pol = await q(`SELECT pg_get_expr(polqual, polrelid) AS expr FROM pg_policy
+    WHERE polrelid='kunity.journal_entries'::regclass AND polcmd='r'`);
+  const expr = pol[0]?.expr ?? '';
+  record('journal_entries read policy references journal_lines', /journal_lines/.test(expr));
+  record('journal_entries read policy requires the member own the line', /auth\.uid\(\)/.test(expr));
+  record('journal_entries is no longer scoped to the whole organization',
+    !/members m[\s\S]*organization_id = journal_entries\.organization_id/.test(expr));
 }
 
 console.log('\n-- nothing outside kunity was touched --');
