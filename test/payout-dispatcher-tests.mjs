@@ -421,6 +421,79 @@ console.log('\n== 11. NaJiki idempotency replays are not mistaken for rejections
   globalThis.fetch = realFetch;
 }
 
+// ---------------------------------------------------------------------------
+// Round 22 regressions. Both of these were real, and both were live.
+// ---------------------------------------------------------------------------
+console.log('\n== round 22: hard failure on a sending row must still reverse ==');
+{
+  // The row is 'sending' at the moment NaJiki reports a hard failure. Round 21's
+  // blanket 'sending' guard made the reversal raise, which stranded the member's
+  // money: the webhook 500s, NaJiki retries, it raises again, forever.
+  //
+  // p_confirm_not_sent is the provider's "nothing was sent" verdict. If this
+  // stops being passed, money gets stranded again — so assert the call shape.
+  const calls = [];
+  const db = {
+    schema() { return this; },
+    from() { return this; },
+    update() { return this; },
+    eq() { return this; },
+    is() { return this; },
+    select() { return this; },
+    maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+    rpc(name, args) {
+      calls.push({ name, args });
+      return Promise.resolve({ data: { reversed: true, already_reversed: false }, error: null });
+    },
+    then(res) { return Promise.resolve({ data: null, error: null }).then(res); },
+  };
+
+  const out = await settlePayout(db, baseRow({ status: 'sending' }), {
+    status: 'failed',
+    reference: 'NJK-REF-1',
+    providerPayoutId: 'PP-1',
+    failureReason: 'insufficient funds at provider',
+  });
+
+  const rev = calls.find((c) => c.name === 'reverse_failed_payout');
+  record('a hard failure calls reverse_failed_payout', !!rev);
+  record('it passes the provider verdict p_confirm_not_sent=true', rev?.args?.p_confirm_not_sent === true,
+    `got ${JSON.stringify(rev?.args?.p_confirm_not_sent)}`);
+  record('the payout is reported failed, not retried forever', out.outcome === 'failed', out.outcome);
+}
+
+console.log('\n== round 22: an ambiguous send must NOT claim a provider verdict ==');
+{
+  // The mirror image. Here NaJiki did not tell us anything conclusive, so the
+  // money may be in the air. Passing p_confirm_not_sent here would re-open the
+  // double-pay hole, so assert the opposite: no reversal at all.
+  const calls = [];
+  const db = {
+    schema() { return this; },
+    from() { return this; },
+    update() { return this; },
+    eq() { return this; },
+    is() { return this; },
+    select() { return this; },
+    maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+    rpc(name, args) {
+      calls.push({ name, args });
+      return Promise.resolve({ data: null, error: null });
+    },
+    then(res) { return Promise.resolve({ data: null, error: null }).then(res); },
+  };
+
+  const out = await settlePayout(db, baseRow({ status: 'sending' }), {
+    status: 'processing',
+    reference: 'NJK-REF-2',
+  });
+
+  record('an ambiguous send never calls reverse_failed_payout',
+    !calls.some((c) => c.name === 'reverse_failed_payout'));
+  record('the row stays parked as sending for reconciliation', out.reversed === false);
+  record('it is reported as retry, not failed', out.outcome === 'retry', out.outcome);
+}
+
 console.log(`\n${results.filter((r) => r.pass).length}/${results.length} passed`);
 const failed = results.filter((r) => !r.pass);
 if (failed.length) {

@@ -92,6 +92,7 @@ const files = [
   '09_payout_reversal_and_loan_repayment.sql',
   '10_payout_settlement_notification.sql',
   '11_payout_function_privileges.sql',
+  '12_payout_in_flight_reversal_and_resurrection.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1467,6 +1468,27 @@ console.log('\n== 22. no money function is left executable by anon (file 11) =='
     record(`file 11 revokes ${name}`, new RegExp(`REVOKE[^;]*${name}`).test(src));
     record(`file 11 re-grants ${name} to service_role`, new RegExp(`GRANT[^;]*${name}[^;]*service_role`).test(src));
   }
+}
+
+console.log('\n== 23. the payout state machine has no unguarded transitions (file 12) ==');
+{
+  const rev = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='reverse_failed_payout'`);
+  record('reverse_failed_payout exists', rev.length === 1);
+  const src = rev[0]?.prosrc ?? '';
+  // Round 21 refused every 'sending' reversal and thereby stranded the money on a
+  // hard provider rejection. The guard must be conditional on the provider verdict.
+  record('an in-flight payout is refused without a provider verdict',
+    /status = 'sending' AND NOT COALESCE\(p_confirm_not_sent/.test(src));
+  record('a payout is never reversed twice',
+    /reversal_entry_id IS NOT NULL THEN[\s\S]*refusing to reverse twice/.test(src));
+
+  const settle = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='settle_payout_from_notification'`);
+  const ssrc = settle[0]?.prosrc ?? '';
+  record('a settled-again success cannot resurrect a reversed payout',
+    /reversal_entry_id IS NOT NULL THEN[\s\S]*needs_review/.test(ssrc));
+  record('the settlement path forwards the failure verdict to the reversal', /TRUE\s*\)/.test(ssrc));
 }
 
 console.log('\n-- nothing outside kunity was touched --');

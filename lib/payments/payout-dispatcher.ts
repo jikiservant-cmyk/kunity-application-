@@ -165,6 +165,11 @@ export async function settlePayout(
       p_reason: (result.failureReason || result.error || 'provider rejected the payout').slice(0, 200),
       p_provider: 'najiki',
       p_provider_ref: result.providerPayoutId || result.reference,
+      // We are here because NaJiki gave a HARD failure verdict, so there is no
+      // transfer in the air. That is the one thing that lets a 'sending' row be
+      // reversed. Without this the reversal raises and the member's money is
+      // stranded — the row is 'sending' at the moment the provider rejects it.
+      p_confirm_not_sent: true,
     });
 
     const reversed = !error && reversal?.reversed === true;
@@ -237,6 +242,8 @@ export async function dispatchPendingPayouts(
         p_reason: 'no destination phone number recorded on the payout',
         p_provider: 'najiki',
         p_provider_ref: null,
+        // Nothing was ever sent: the row had no destination to send to. Safe.
+        p_confirm_not_sent: true,
       });
       outcomes.push({
         payoutId: row.id,
@@ -400,6 +407,9 @@ export async function reconcileUnconfirmedPayouts(
         p_reason: (state.failureReason || 'NaJiki reports the payout failed').slice(0, 200),
         p_provider: 'najiki',
         p_provider_ref: state.providerPayoutId || reference,
+        // Reconciliation asked NaJiki directly and got a hard failure verdict.
+        // That is the provider confirming nothing was sent.
+        p_confirm_not_sent: true,
       });
       const reversed = !revErr && reversal?.reversed === true;
 
