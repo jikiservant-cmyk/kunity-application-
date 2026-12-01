@@ -158,6 +158,21 @@ record('enum label interest exists',
 record('_org_system_account resolves (was 42883)',
   !!(await one(db, `SELECT kunity._org_system_account($1::uuid,'SYS-WALLET-01','Cash','asset','%WALLET%')`,
     [ORG])));
+{
+  // A single legacy overload left in place is a complete bypass: the old
+  // 4-argument call keeps working with none of the new guards. Assert exactly
+  // one signature exists for each money function.
+  for (const [fn, expected] of [
+    ['member_withdraw_atomic', 1], ['member_repay_loan_atomic', 1],
+    ['disburse_loan_atomic', 1], ['member_apply_loan_for_product', 1],
+    ['admin_approve_loan', 1],
+  ]) {
+    const n = Number((await one(db, `SELECT COUNT(*) n FROM pg_proc p
+      JOIN pg_namespace ns ON ns.oid = p.pronamespace
+      WHERE ns.nspname='kunity' AND p.proname = $1`, [fn])).n);
+    record(`exactly one overload of ${fn} exists`, n === expected, `found ${n}`);
+  }
+}
 record('idempotency table exists',
   !!(await one(db, `SELECT 1 FROM information_schema.tables
     WHERE table_schema='kunity' AND table_name='money_idempotency_keys'`)));

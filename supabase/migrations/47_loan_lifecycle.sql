@@ -167,7 +167,8 @@ BEGIN
     'interest_rate', v_product.interest_rate,
     'term_months', v_product.term_months,
     'status', 'pending',
-    'idempotency_key', p_idempotency_key
+    'idempotency_key', p_idempotency_key,
+    'member_id',      p_member_id
   );
 
   PERFORM kunity._money_audit(
@@ -525,7 +526,8 @@ BEGIN
     'journal_entry_id', v_entry_id,
     'installments', v_periods,
     'status', 'disbursed',
-    'idempotency_key', p_idempotency_key
+    'idempotency_key', p_idempotency_key,
+    'member_id',      p_member_id
   );
 
   PERFORM kunity._money_audit(
@@ -828,7 +830,8 @@ BEGIN
     'new_balance', v_new_balance,
     'journal_entry_id', v_entry_id,
     'loan_completed', v_all_paid,
-    'idempotency_key', p_idempotency_key
+    'idempotency_key', p_idempotency_key,
+    'member_id',      p_member_id
   );
 
   PERFORM kunity._money_audit(

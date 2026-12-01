@@ -316,7 +316,11 @@ BEGIN
     'amount',         p_amount,
     'new_balance',    v_new_balance,
     'currency',       v_currency,
-    'idempotency_key', p_idempotency_key
+    'idempotency_key', p_idempotency_key,
+    -- Attribution does not depend on the member having a linked profile: the
+    -- member id is always recorded, so a movement is always traceable to a
+    -- person even when actor_id (which FKs to profiles) has to be NULL.
+    'member_id',      p_member_id
   );
 
   PERFORM kunity._money_audit(
@@ -343,6 +347,18 @@ REVOKE ALL ON FUNCTION kunity.member_withdraw_atomic(UUID, UUID, UUID, NUMERIC, 
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION kunity.member_withdraw_atomic(UUID, UUID, UUID, NUMERIC, TEXT, UUID, INET, TEXT)
   TO service_role;
+
+-- FINDING (this round, by the attack suite): the 4-argument function from
+-- migration 21 was still present after CREATE OR REPLACE created the 8-argument
+-- version above. PostgreSQL keeps both as overloads, so a caller using the old
+-- 4-argument call signature — which is exactly what the previous version of
+-- app/api/member/transactions/route.ts did — would have silently kept using the
+-- OLD body: no idempotency, no limits, no audit. The whole point of this round
+-- would have been bypassable by not changing the client.
+--
+-- It is dropped here. The test suite asserts that exactly ONE
+-- member_withdraw_atomic exists.
+DROP FUNCTION IF EXISTS kunity.member_withdraw_atomic(UUID, UUID, UUID, NUMERIC);
 
 COMMENT ON FUNCTION kunity.member_withdraw_atomic(UUID, UUID, UUID, NUMERIC, TEXT, UUID, INET, TEXT) IS
   'Round 10: atomic, idempotent, limited, audited member withdrawal. Debits the member wallet, credits the organizational cash account, decrements the SACCO float. Does not initiate an external payout.';
