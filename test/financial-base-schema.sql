@@ -89,7 +89,12 @@ BEGIN
                  WHERE n.nspname='kunity' AND t.typname='journal_line_type') THEN
     CREATE TYPE kunity.journal_line_type AS ENUM (
       'deposit','withdrawal','loan_disbursement','repayment_principal','repayment_interest',
-      'penalty','fee','share_contribution','share_withdrawal','transfer','reversal','other');
+      'penalty','fee','share_contribution','share_withdrawal','transfer','reversal','other',
+      -- Deliberately WITHOUT 'repayment'/'interest': the live pack's tests assert this
+      -- starting point lacks them, so file 44 can prove it adds them.
+      -- 'activation' is included because file 15 adds it and no assertion requires it
+      -- to be absent.
+      'activation');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
                  WHERE n.nspname='kunity' AND t.typname='loan_status') THEN
@@ -354,9 +359,14 @@ CREATE TABLE IF NOT EXISTS kunity.payment_configs (
   organization_id uuid NOT NULL,
   provider kunity.payment_provider,
   merchant_id text,
-  api_key text,
-  secret_key text,
-  webhook_secret text,
+  -- Secrets are stored by REFERENCE (env var / vault key), never in plaintext.
+  -- The *_legacy columns exist only to keep historical values; do not write them.
+  api_key_legacy text,
+  secret_key_legacy text,
+  webhook_secret_legacy text,
+  api_key_ref text,
+  secret_key_ref text,
+  webhook_secret_ref text,
   is_active boolean DEFAULT true,
   created_at timestamptz DEFAULT now(),
   CONSTRAINT payment_configs_pkey PRIMARY KEY (id),

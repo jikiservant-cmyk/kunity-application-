@@ -129,6 +129,19 @@ async function run(req: NextRequest) {
   const failed = all.filter((o) => o.outcome === 'failed').length;
   const retry = all.filter((o) => o.outcome === 'retry').length;
 
+  // Queue health after this run. Without this the route reports only what it did,
+  // not what is left behind: a payout parked in 'sending' or one that needs a
+  // human is invisible in `outcomes` once the run ends. `oldest_pending_age_seconds`
+  // is the number that answers "is anything actually stuck?".
+  //
+  // Best-effort: a health read must never fail the cron run that just moved money.
+  let health: unknown = null;
+  try {
+    const { data, error } = await supabaseAdmin.schema('kunity').rpc('payout_queue_health');
+    health = error ? { error: error.message } : data;
+  } catch (err) {
+    health = { error: (err as Error)?.message ?? 'health unavailable' };
+  }
 
   return NextResponse.json({
     success: true,
@@ -137,6 +150,7 @@ async function run(req: NextRequest) {
     sent,
     failed,
     awaiting_reconciliation: retry,
+    queue_health: health,
     outcomes: all,
   });
 }

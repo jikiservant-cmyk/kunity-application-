@@ -95,6 +95,7 @@ const files = [
   '12_payout_in_flight_reversal_and_resurrection.sql',
   '13_terminal_state_is_not_overwritable.sql',
   '14_member_read_scope.sql',
+  '15_close_outstanding_items.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1548,6 +1549,47 @@ console.log('\n== 25. the authenticated role cannot read credentials or foreign 
   record('journal_entries read policy requires the member own the line', /auth\.uid\(\)/.test(expr));
   record('journal_entries is no longer scoped to the whole organization',
     !/members m[\s\S]*organization_id = journal_entries\.organization_id/.test(expr));
+}
+
+console.log('\n== 26. the round 19-24 carry-overs are actually closed (file 15) ==');
+{
+  // 1. No function may keep a caller-writable schema ahead of kunity in its path.
+  const loose = await q(`
+    SELECT p.proname
+    FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace
+      AND p.prosecdef
+      AND p.proconfig IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM unnest(p.proconfig) c
+        WHERE c LIKE 'search_path=%' AND c LIKE '%public%'
+      )
+    ORDER BY p.proname`);
+  record('no SECURITY DEFINER function keeps public in its search_path',
+    loose.length === 0, loose.map((r) => r.proname).join(', ') || 'none');
+
+  // 2. payment_configs must not hold plaintext secrets as the primary columns.
+  const cols = await q(`SELECT column_name FROM information_schema.columns
+    WHERE table_schema='kunity' AND table_name='payment_configs'`);
+  // q() returns row objects, not arrays.
+  const names = cols.map((r) => r.column_name);
+  record('payment_configs exposes secret REFERENCES, not plaintext columns',
+    names.includes('api_key_ref') && names.includes('webhook_secret_ref'));
+  record('plaintext secret columns are demoted to _legacy',
+    names.includes('api_key_legacy') && names.includes('webhook_secret_legacy'));
+  const chk = await q(`SELECT count(*)::int AS n FROM pg_constraint
+    WHERE conrelid='kunity.payment_configs'::regclass AND conname='payment_configs_secret_ref_chk'`);
+  record('a reference-format CHECK stops a pasted secret', Number(chk[0]?.n) === 1);
+
+  // 3. needs_review must be observable, not just returned.
+  const view = await q(`SELECT 1 AS ok FROM pg_views
+    WHERE schemaname='kunity' AND viewname='v_payouts_needing_review'`);
+  record('a view surfaces payouts needing review', view.length === 1);
+
+  const health = await q(`SELECT kunity.payout_queue_health() AS h`);
+  const h = typeof health[0]?.h === 'string' ? JSON.parse(health[0].h) : health[0]?.h;
+  record('queue health is queryable and reports needs_review',
+    h && typeof h === 'object' && 'needs_review' in h && 'oldest_pending_age_seconds' in h);
 }
 
 console.log('\n-- nothing outside kunity was touched --');

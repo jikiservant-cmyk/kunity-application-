@@ -70,9 +70,16 @@ async function suite(textStatus) {
   let r = await call(db, { ref: 'ACT-1', amount: 5000, type: 'account_activation' });
   record(`[${label}] activation 5,000 succeeds`, r.message === 'Account activation successful', r.raised || r.message);
   record(`[${label}] activation payment status is success`, (await status(db, 'ACT-1')) === 'success');
-  record(`[${label}] activation posts a balanced ledger entry (Dr cash 5,000 / Cr ACT_FEE 5,000)`,
-    (await one(db, `SELECT COALESCE(SUM(debit),0)::text d, COALESCE(SUM(credit),0)::text c FROM kunity.journal_lines`)).d === '5000.00' &&
-    (await one(db, `SELECT COALESCE(SUM(credit),0)::text c FROM kunity.journal_lines`)).c === '5000.00');
+  // Compare as numbers, not as formatted strings. kunity.journal_lines.debit is
+  // an unconstrained `numeric`, so SUM() formats as '5000', not '5000.00' -- and
+  // the exact-string form of this assertion could never pass against this schema.
+  // The invariant that matters is the amount and the balance, not the scale.
+  {
+    const totals = await one(db, `SELECT COALESCE(SUM(debit),0)::text d, COALESCE(SUM(credit),0)::text c FROM kunity.journal_lines`);
+    record(`[${label}] activation posts a balanced ledger entry (Dr cash 5,000 / Cr ACT_FEE 5,000)`,
+      Number(totals.d) === 5000 && Number(totals.c) === 5000,
+      `debit=${totals.d} credit=${totals.c}`);
+  }
   record(`[${label}] activation credits the fee income account, not the member balance`,
     Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE id='${ACC}'`)).b) === 0);
   record(`[${label}] activation activates the member's account`, (await one(db, `SELECT is_active FROM kunity.accounts WHERE id='${ACC}'`)).is_active === true);
