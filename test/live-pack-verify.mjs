@@ -96,6 +96,7 @@ const files = [
   '13_terminal_state_is_not_overwritable.sql',
   '14_member_read_scope.sql',
   '15_close_outstanding_items.sql',
+  '16_lock_school_registration_rpc.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1590,6 +1591,45 @@ console.log('\n== 26. the round 19-24 carry-overs are actually closed (file 15) 
   const h = typeof health[0]?.h === 'string' ? JSON.parse(health[0].h) : health[0]?.h;
   record('queue health is queryable and reports needs_review',
     h && typeof h === 'object' && 'needs_review' in h && 'oldest_pending_age_seconds' in h);
+}
+
+
+console.log('\n-- section 27: the school-registration RPC is not anonymous-callable --');
+{
+  // This function belongs to the 2025 school release and is NOT created by this
+  // pack. In the offline pack it is absent, so file 16 is a deliberate no-op and
+  // there is nothing to assert; the privilege assertions apply when the function
+  // is present (i.e. against a database that has it).
+  const fn = await q(`SELECT p.oid, p.prosecdef
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname='public' AND p.proname='rp_create_school_from_admin_profile'`);
+
+  if (fn.length === 0) {
+    record('file 16 is a safe no-op when the RPC is absent', true);
+  } else {
+    record('the school-registration RPC still exists', fn.length === 1);
+    record('it is still SECURITY DEFINER', fn[0]?.prosecdef === true);
+
+    const priv = await q(`SELECT
+        has_function_privilege('anon', p.oid, 'EXECUTE')          AS anon_can,
+        has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_can,
+        has_function_privilege('service_role', p.oid, 'EXECUTE')  AS svc_can
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname='public' AND p.proname='rp_create_school_from_admin_profile'`);
+    record('anon can no longer execute it', priv[0]?.anon_can === false);
+    record('authenticated can no longer execute it', priv[0]?.auth_can === false);
+    record('service_role can still execute it', priv[0]?.svc_can === true);
+
+    const trg = await q(`SELECT t.tgname FROM pg_trigger t
+      WHERE NOT t.tgisinternal AND t.tgname='trg_admin_profiles_school'`);
+    record('the school-registration trigger is unchanged', trg.length === 1);
+
+    const path = await q(`SELECT p.proconfig::text AS cfg FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname='public' AND p.proname='rp_create_school_from_admin_profile'`);
+    record('its search_path still starts at pg_catalog',
+      String(path[0]?.cfg || '').includes('pg_catalog'));
+  }
 }
 
 console.log('\n-- nothing outside kunity was touched --');

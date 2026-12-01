@@ -30,6 +30,8 @@ import {
 
 const SETTING_KEYS = Object.values(WITHDRAWAL_KEYS);
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 interface OrgSettingsRow {
   key: string;
   value: string | null;
@@ -95,6 +97,28 @@ export async function POST(req: NextRequest) {
 
     const tenantCheck = assertTenantMatch(adminAuth, targetOrgId);
     if (!tenantCheck.allowed) return NextResponse.json({ error: tenantCheck.error }, { status: 403 });
+
+    // A global admin may name any organization. Verify it actually exists before
+    // writing settings for it: an invented id would otherwise create orphan
+    // kunity.org_settings rows and an audit trail pointing at nothing. This does
+    // not grant access — assertTenantMatch already decided that — it only stops
+    // writes to a tenant that is not real.
+    if (!UUID_RE.test(targetOrgId)) {
+      return NextResponse.json({ error: 'Invalid organization id' }, { status: 400 });
+    }
+    const { data: targetOrg, error: orgErr } = await supabaseAdmin
+      .schema('kunity')
+      .from('organizations')
+      .select('id')
+      .eq('id', targetOrgId)
+      .maybeSingle();
+    if (orgErr) {
+      console.error('[admin/withdrawals] organization lookup failed:', orgErr);
+      return NextResponse.json({ error: 'Could not verify the organization' }, { status: 500 });
+    }
+    if (!targetOrg) {
+      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
+    }
 
     const ip = toInetOrNull(req.headers.get('x-forwarded-for'));
     const ua = req.headers.get('user-agent') || undefined;

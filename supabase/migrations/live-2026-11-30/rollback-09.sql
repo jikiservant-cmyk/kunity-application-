@@ -13,6 +13,12 @@
 
 BEGIN;
 
+-- The live function has FIVE arguments (p_confirm_not_sent was added later).
+-- `DROP FUNCTION IF EXISTS` matches on the exact argument list, so naming the
+-- old four-argument signature is a SILENT NO-OP: the rollback reported success
+-- while leaving reverse_failed_payout in place. Name the real signature, and
+-- keep them both so a database at either revision rolls back.
+DROP FUNCTION IF EXISTS kunity.reverse_failed_payout(UUID, TEXT, TEXT, TEXT, BOOLEAN);
 DROP FUNCTION IF EXISTS kunity.reverse_failed_payout(UUID, TEXT, TEXT, TEXT);
 
 -- Restore the currency-hardening wrapper, verbatim from migration 39.
