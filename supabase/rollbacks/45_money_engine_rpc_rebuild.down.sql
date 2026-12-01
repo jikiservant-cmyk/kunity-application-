@@ -9,6 +9,14 @@
 -- category) ONLY IF no function still depends on the enum form. In practice
 -- you should roll back 47 and 46 first, which removes those dependencies.
 --
+-- WHAT THIS ROLLBACK DOES NOT REVERT, stated explicitly:
+--
+--   * It does not restore the previous function BODIES. It only removes the new
+--     helpers this file added. To get the old bodies back you must re-run the
+--     original migration files (see the tail of this file).
+--   * It does not revert any money that has already moved.
+--   * It does not remove the enum labels added by file 44 (PostgreSQL cannot).
+--
 -- Note: restoring the TEXT form reintroduces defect #8 (42883 on every call).
 -- It is a rollback to a known-broken state, which is what a rollback is.
 -- ============================================================================

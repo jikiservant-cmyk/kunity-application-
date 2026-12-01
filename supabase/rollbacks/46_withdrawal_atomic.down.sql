@@ -7,6 +7,16 @@
 -- writes columns that 43 added — so after rolling back 43 as well it will fail
 -- at runtime exactly as it did before this round).
 --
+-- WHAT THIS ROLLBACK DOES NOT REVERT, stated explicitly:
+--
+--   * It does not restore the previous 4-argument BODY. It drops the new
+--     function; re-running 21_financial_integrity.sql is what restores the old
+--     one (see below).
+--   * It does not reverse a withdrawal that already happened, and it does not
+--     re-credit a member. Money that moved, moved.
+--   * It does not delete the audit rows written by the withdrawn code. Audit
+--     history is intentionally append-only.
+--
 -- The safest way to restore the old body verbatim is to re-run
 -- supabase/migrations/21_financial_integrity.sql, which is idempotent.
 -- That file also redefines several other functions; if you have already rolled
