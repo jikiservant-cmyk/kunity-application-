@@ -143,15 +143,18 @@ These are **not** satisfied by the migration. In severity order:
 1. **No loan products exist.** `kunity.loan_products` has 0 rows, so `member_apply_loan_for_product`
    will reject every application with "Loan product is not available in this organization".
    At least one active product per organisation is required.
-2. **`org_settings` is empty.** Withdrawal limits therefore run on the hardcoded defaults
-   (500 000 per transaction / 2 000 000 per day / 5 per day). This is intentional and documented
-   in file 04, but you should seed the real limits per organisation.
-3. **App routes still call the old signatures.** `app/api/member/transactions/route.ts`,
-   `app/api/admin/loans/route.ts` and `app/api/cron/loan-reminders/route.ts` do not yet pass
-   `p_idempotency_key`, and the admin loan route does not call `admin_approve_loan`. Until they
-   are rewired, **no idempotency protection is active for real traffic** — the 4-arg legacy
-   wrapper generates a per-minute key, which collapses duplicate submissions inside a minute but
-   is not true client-supplied idempotency.
+2. **`org_settings` is empty — and since file 06, that means withdrawals are OFF.** File 06
+   makes `withdraw.enabled` default to **false**, so a SACCO that has never configured
+   withdrawals does not offer them. Both live SACCOs currently have no row, so **every withdrawal
+   is refused until an admin turns the switch on** in Admin → Settings → Member Withdrawals.
+   Limits fall back to 500 000 per transaction / 2 000 000 per day / 5 per day until saved.
+3. ~~App routes still call the old signatures.~~ **CORRECTION 2026-12-01:** this was wrong, and
+   the error was mine — I carried a stale note forward without checking. Verified in the repo:
+   `app/api/member/transactions/route.ts` passes `p_idempotency_key` on all three RPCs,
+   `app/api/admin/loans/route.ts:99` calls `admin_approve_loan` with all five parameters, and
+   line 142 calls `disburse_loan_atomic` with a loan-derived key. The routes were already rewired
+   in Round 10. What remains true is that they use `SUPABASE_SERVICE_ROLE_KEY`, which is why the
+   `REVOKE ... FROM authenticated` in this pack did **not** break them.
 4. **PostgREST exposure unconfirmed.** `pgrst.db_schemas` was NULL at inspection time; `kunity`
    must be in the exposed schema list for the HTTP layer to reach these functions at all.
 5. **`CRON_SECRET` and a scheduler** are still needed for `run_loan_overdue_sweep`.

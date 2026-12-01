@@ -54,6 +54,7 @@ const MEM2 = '22222222-0000-0000-0000-0000000000c2';
 const ACC = '44444444-0000-0000-0000-0000000000d1';
 const ACC2 = '44444444-0000-0000-0000-0000000000d2';
 const PROD_LN = '55555555-0000-0000-0000-0000000000e2';
+const PROD_SAV = '55555555-0000-0000-0000-0000000000e1';
 
 const db = new PGlite();
 await db.exec(PLATFORM);
@@ -83,6 +84,7 @@ const files = [
   '03_account_helper_and_idempotency.sql',
   '04_withdrawal.sql',
   '05_loan_lifecycle.sql',
+  '06_withdrawal_settings.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -127,6 +129,19 @@ await db.exec(`
          ('${ACC2}','${ORG}','${MEM2}','Bob','SAV-B','liability',1000000,true,false);
   INSERT INTO kunity.loan_products (id, organization_id, name, interest_rate, min_principal, max_principal, term_months, is_active)
   VALUES ('${PROD_LN}','${ORG}','L',10,1000,500000,3,true);
+  INSERT INTO kunity.savings_products (id, organization_id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active)
+  VALUES ('${PROD_SAV}','${ORG}','Ordinary Savings',2,0,true,'weekly',true);
+  INSERT INTO kunity.member_savings (id, organization_id, member_id, savings_product_id, account_id, status)
+  VALUES (gen_random_uuid(),'${ORG}','${MEM}','${PROD_SAV}','${ACC}','active');
+  -- Withdrawals are OFF unless a SACCO turns them on. ORG turns them on; ORG2
+  -- deliberately does not, so the disabled path is exercised.
+  INSERT INTO kunity.org_settings (organization_id, key, value)
+  VALUES ('${ORG}','withdraw.enabled','true');
+  -- Both live orgs have a float wallet. File 06 refuses to invent one, so the
+  -- fixture must provide it rather than relying on the old auto-create.
+  INSERT INTO kunity.sacco_wallets (id, organization_id, balance, last_updated, app_type)
+  VALUES (gen_random_uuid(),'${ORG}',1000000,NOW(),'sacco'),
+         (gen_random_uuid(),'${ORG2}',1000000,NOW(),'sacco');
 `);
 
 const one = async (sql, p) => (await db.query(sql, p)).rows[0];
@@ -158,8 +173,8 @@ console.log('\n-- withdrawal --');
     return Math.abs(Number(s.d) - Number(s.c)) < 0.005;
   })());
   record('audit row written', (await q(`SELECT 1 FROM kunity.audit_events WHERE event_type='money.withdrawal'`)).length === 1);
-  record('SACCO float decremented', Number((await one(
-    `SELECT balance FROM kunity.sacco_wallets WHERE organization_id=$1`, [ORG])).balance) === -25000);
+  record('SACCO float decremented by the withdrawal', Number((await one(
+    `SELECT balance FROM kunity.sacco_wallets WHERE organization_id=$1`, [ORG])).balance) === 1000000 - 25000);
 
   const idor = await WD({ member: MEM, account: ACC2, amount: 1000, key: 'live-idor-0001' });
   record('IDOR on another member\'s account refused', !idor.ok, idor.err);
@@ -167,6 +182,132 @@ console.log('\n-- withdrawal --');
   record('missing idempotency key refused', !noKey.ok);
   const lim = await WD({ amount: 600000, key: 'live-lim-0001' });
   record('per-transaction limit enforced', !lim.ok, lim.err);
+
+  // ---- the gap that hid the blocker -------------------------------------
+  // File 04 summed SUM(credit) over line_type='withdrawal', but the member's
+  // line is the DEBIT side, so the daily amount always looked like 0. The old
+  // suite only ever asserted the daily COUNT, which is why it passed 61/61.
+  // These assert the daily AMOUNT, cumulatively, across several withdrawals.
+  // Fresh member + account: this section asserts a CUMULATIVE daily total, so it
+  // must not inherit the withdrawals the earlier section already made today.
+  await db.exec(`
+    INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status)
+      VALUES ('22222222-0000-0000-0000-0000000000c7','${ORG}','M7','Dee','D','active');
+    INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+      VALUES ('44444444-0000-0000-0000-0000000000d7','${ORG}','22222222-0000-0000-0000-0000000000c7','Dee','SAV-D','liability',1000000,true,false);
+    INSERT INTO kunity.member_savings (id, organization_id, member_id, savings_product_id, account_id, status)
+      VALUES (gen_random_uuid(),'${ORG}','22222222-0000-0000-0000-0000000000c7','${PROD_SAV}','44444444-0000-0000-0000-0000000000d7','active');
+    INSERT INTO kunity.org_settings (organization_id, key, value)
+    VALUES ('${ORG}','withdraw.max_per_txn','100000'),
+           ('${ORG}','withdraw.max_per_day','70000'),
+           ('${ORG}','withdraw.max_per_day_count','10')
+    ON CONFLICT (organization_id, key) DO UPDATE SET value = EXCLUDED.value`);
+
+  const dayStart = await one(`SELECT kunity._day_start_local('${ORG}', NULL) d`);
+
+  const D = (amount, key) => WD({ member: '22222222-0000-0000-0000-0000000000c7', account: '44444444-0000-0000-0000-0000000000d7', amount, key });
+  const d1 = await D(30000, 'day-amt-0001');
+  record('first withdrawal inside the daily cap succeeds', d1.ok, d1.err || '');
+  const d2 = await D(30000, 'day-amt-0002');
+  record('second withdrawal inside the daily cap succeeds', d2.ok, d2.err || '');
+  record('running daily total is the sum of debits, not zero',
+    Number(d2.value?.r?.daily_total_after) === 60000,
+    String(d2.value?.r?.daily_total_after));
+
+  const d3 = await D(30000, 'day-amt-0003');
+  record('third withdrawal breaching the daily AMOUNT cap is refused', !d3.ok, d3.err || '');
+  record('and the refusal names the daily limit', /daily limit/i.test(d3.err || ''), d3.err || '');
+
+  const d4 = await D(10000, 'day-amt-0004');
+  record('a withdrawal that still fits under the cap succeeds', d4.ok, d4.err || '');
+
+  // The cap must come from org_settings, not the hardcoded default.
+  const capNow = Number((await one(
+    `SELECT kunity._setting_num('${ORG}','withdraw.max_per_day',2000000) v`)).v);
+  record('daily cap is read from org_settings, not the default', capNow === 70000, String(capNow));
+
+  // Malformed config must fall back to the default, never remove the limit.
+  await db.exec(`INSERT INTO kunity.org_settings (organization_id, key, value)
+    VALUES ('${ORG}','withdraw.max_per_day','not-a-number')
+    ON CONFLICT (organization_id, key) DO UPDATE SET value = EXCLUDED.value`);
+  const fallback = await one(`SELECT kunity._setting_num('${ORG}','withdraw.max_per_day',2000000) v`);
+  record('garbage limit value falls back to the default', Number(fallback.v) === 2000000, String(fallback.v));
+  const neg = await (async () => {
+    await db.exec(`INSERT INTO kunity.org_settings (organization_id, key, value)
+      VALUES ('${ORG}','withdraw.max_per_day','-5')
+      ON CONFLICT (organization_id, key) DO UPDATE SET value = EXCLUDED.value`);
+    return await one(`SELECT kunity._setting_num('${ORG}','withdraw.max_per_day',2000000) v`);
+  })();
+  record('negative limit falls back to the default', Number(neg.v) === 2000000, String(neg.v));
+}
+
+console.log('\n-- per-SACCO withdrawal switch --');
+{
+  // ORG2 exists and has members but never enabled withdrawals.
+  await db.exec(`INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status)
+      VALUES ('22222222-0000-0000-0000-0000000000c9','${ORG2}','M9','Cara','C','active')
+      ON CONFLICT (id) DO NOTHING;
+    INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+      VALUES ('44444444-0000-0000-0000-0000000000d9','${ORG2}','22222222-0000-0000-0000-0000000000c9','Cara','SAV-C','liability',1000000,true,false)
+      ON CONFLICT (id) DO NOTHING;
+    INSERT INTO kunity.savings_products (id, organization_id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active)
+      VALUES ('55555555-0000-0000-0000-0000000000e9','${ORG2}','Ordinary',2,0,true,'weekly',true)
+      ON CONFLICT (id) DO NOTHING;
+    INSERT INTO kunity.member_savings (id, organization_id, member_id, savings_product_id, account_id, status)
+      VALUES (gen_random_uuid(),'${ORG2}','22222222-0000-0000-0000-0000000000c9','55555555-0000-0000-0000-0000000000e9','44444444-0000-0000-0000-0000000000d9','active');`);
+
+  const off = await WD({
+    member: '22222222-0000-0000-0000-0000000000c9',
+    org: ORG2,
+    account: '44444444-0000-0000-0000-0000000000d9',
+    amount: 1000, key: 'switch-off-0001',
+  });
+  record('a SACCO that never enabled withdrawals refuses them', !off.ok, off.err || '');
+  record('and says the switch is off', /not enabled/i.test(off.err || ''), off.err || '');
+
+  const balBefore = Number((await one(
+    `SELECT cached_balance b FROM kunity.accounts WHERE id='44444444-0000-0000-0000-0000000000d9'`)).b);
+
+  await db.exec(`INSERT INTO kunity.org_settings (organization_id, key, value)
+    VALUES ('${ORG2}','withdraw.enabled','true')`);
+  const on = await WD({
+    member: '22222222-0000-0000-0000-0000000000c9',
+    org: ORG2,
+    account: '44444444-0000-0000-0000-0000000000d9',
+    amount: 1000, key: 'switch-on-0001',
+  });
+  record('turning the switch on allows the withdrawal', on.ok, on.err || '');
+  record('and the balance actually moved',
+    balBefore - Number((await one(
+      `SELECT cached_balance b FROM kunity.accounts WHERE id='44444444-0000-0000-0000-0000000000d9'`)).b) === 1000);
+
+  await db.exec(`UPDATE kunity.org_settings SET value='false'
+    WHERE organization_id='${ORG2}' AND key='withdraw.enabled'`);
+  const offAgain = await WD({
+    member: '22222222-0000-0000-0000-0000000000c9',
+    org: ORG2,
+    account: '44444444-0000-0000-0000-0000000000d9',
+    amount: 1000, key: 'switch-off-0002',
+  });
+  record('turning it back off refuses again', !offAgain.ok, offAgain.err || '');
+
+  // Product-level opt-in, independent of the SACCO switch.
+  await db.exec(`UPDATE kunity.savings_products SET allows_withdrawals = false
+    WHERE id = '${PROD_SAV}'`);
+  const prodOff = await WD({ amount: 1000, key: 'prod-off-0001' });
+  record('a savings product with allows_withdrawals=false refuses', !prodOff.ok, prodOff.err || '');
+  record('and names the product', /savings product/i.test(prodOff.err || ''), prodOff.err || '');
+  await db.exec(`UPDATE kunity.savings_products SET allows_withdrawals = true WHERE id = '${PROD_SAV}'`);
+
+  // Day boundary is the SACCO's local midnight, not UTC.
+  const kgl = await one(`SELECT kunity._day_start_local('${ORG}', 'Africa/Kampala') d`);
+  record('day boundary is midnight Kampala (UTC+3)', 
+    new Date(kgl.d).getUTCHours() === 21, String(kgl.d));
+  const badTz = await one(`SELECT kunity._day_start_local('${ORG}', 'Not/AZone') d`);
+  record('a bogus timezone does not break the withdrawal path', !!badTz.d);
+
+  record('no wallet was ever created with a negative balance', (await q(
+    `SELECT 1 FROM kunity.sacco_wallets WHERE balance < 0`)).length === 0);
 }
 
 console.log('\n-- loan lifecycle --');
@@ -359,7 +500,9 @@ console.log('\n-- regression: live has an EMPTY kunity.profiles (23503 guard) --
     `SELECT count(*)::int n FROM kunity.members m
      LEFT JOIN kunity.profiles p ON p.id = m.profile_id
      WHERE m.deleted_at IS NULL AND p.id IS NULL`);
-  record('fixture now mirrors live (member.profile_id dangling)', dangling.n === 2);
+  const totalMembers = await one(`SELECT count(*)::int n FROM kunity.members WHERE deleted_at IS NULL`);
+  record('fixture now mirrors live (every member profile_id dangles)',
+    dangling.n === totalMembers.n && totalMembers.n >= 2, `${dangling.n}/${totalMembers.n}`);
 
   const w = await WD({ amount: 1000, key: 'noprof-wd-0001' });
   record('withdrawal succeeds with an empty profiles table', w.ok && w.value?.r?.success === true, w.err || '');

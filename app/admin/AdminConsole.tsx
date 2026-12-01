@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import ProductsSettings from './ProductsSettings';
+import WithdrawalSettings from './WithdrawalSettings';
 import AdminOverview, { type AdminConsoleTab } from './AdminOverview';
 import AdminSmsWorkspace, { type AdminSmsRecipientType } from './AdminSmsWorkspace';
 import styles from './AdminConsole.module.css';
@@ -1585,6 +1586,8 @@ New members become active automatically when they pay the activation fee. Declin
             </div>
 
             <ProductsSettings orgId={orgId} onToast={setToastMessage} />
+
+            <WithdrawalSettings orgId={orgId} onToast={setToastMessage} />
 
             <div style={{ backgroundColor: T.cardWarm, borderRadius: 16, padding: '20px 24px', border: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div>

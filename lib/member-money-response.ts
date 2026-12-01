@@ -48,6 +48,18 @@ const BUSINESS_RULES: Array<{ test: RegExp; status: number; message?: string }> 
   { test: /loan amount must be/i, status: 400 },
   { test: /idempotency key is required/i, status: 400 },
   { test: /account is not active/i, status: 400 },
+
+  // Per-SACCO withdrawal controls (file 06 of live-2026-11-30). These are
+  // deliberate policy decisions by the SACCO, not faults, so they are 403 with
+  // a plain explanation. A member who sees "not enabled" should ask their SACCO,
+  // not retry.
+  { test: /withdrawals are not enabled for this sacco/i, status: 403,
+    message: 'Withdrawals are currently not available at your SACCO. Please contact them.' },
+  { test: /withdrawals are not allowed on this savings product/i, status: 403,
+    message: 'Your savings product does not allow withdrawals. Please contact your SACCO.' },
+  { test: /withdrawals are disabled for this sacco/i, status: 403,
+    message: 'Withdrawals are currently not available at your SACCO. Please contact them.' },
+  { test: /no float wallet configured/i, status: 409 },
 ];
 
 /**

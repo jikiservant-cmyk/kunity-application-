@@ -178,6 +178,9 @@ out.tooManyDp = await status({ message: 'Withdrawal amount may have at most 2 de
 out.tooBig = await status({ message: 'Withdrawal amount is out of range' });
 out.overRepay = await status({ message: 'Amount exceeds the remaining loan balance of 99000.00' });
 out.dailyLimit = await status({ message: 'Withdrawal would exceed the daily limit of 2000000' });
+out.saccoOff = await status({ message: 'Withdrawals are not enabled for this SACCO' });
+out.productOff = await status({ message: 'Withdrawals are not allowed on this savings product' });
+out.noWallet = await status({ message: 'This SACCO has no float wallet configured; a withdrawal cannot be recorded' });
 out.countLimit = await status({ message: 'Withdrawal count would exceed the daily limit of 5' });
 out.repayState = await status({ message: 'Loan is not in a repayable state (status: pending)' });
 out.alreadyDisbursed = await status({ message: 'Loan has already been disbursed (status: disbursed)' });
@@ -226,6 +229,14 @@ record('over-repayment is 400 with the remaining balance', mapped.overRepay.stat
   /99000/.test(mapped.overRepay.body.error));
 record('the daily amount limit is 400', mapped.dailyLimit.status === 400);
 record('the daily count limit is 400', mapped.countLimit.status === 400);
+record('a SACCO with withdrawals switched off is 403, not a server error',
+  mapped.saccoOff.status === 403, `got ${mapped.saccoOff.status}`);
+record('the switch-off message points the member at their SACCO',
+  /contact them|contact your SACCO/i.test(mapped.saccoOff.body.error), mapped.saccoOff.body.error);
+record('a product that forbids withdrawals is 403',
+  mapped.productOff.status === 403, `got ${mapped.productOff.status}`);
+record('a missing float wallet is 409 (needs an operator, not a retry loop)',
+  mapped.noWallet.status === 409, `got ${mapped.noWallet.status}`);
 record('repaying a pending loan is 400 with the state', mapped.repayState.status === 400 &&
   /pending/.test(mapped.repayState.body.error));
 record('a second disbursement is 409', mapped.alreadyDisbursed.status === 409);
