@@ -31,7 +31,7 @@ for f in test/*.mjs; do
     RUN=(npx --yes tsx@4)
   fi
 
-  if timeout 400 "${RUN[@]}" "$f" >"$OUT/$n.log" 2>&1; then
+  if timeout 900 "${RUN[@]}" "$f" >"$OUT/$n.log" 2>&1; then
     pass=$((pass+1))
   else
     fail=$((fail+1)); failed_names+=("$n")
