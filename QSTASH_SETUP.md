@@ -43,12 +43,21 @@ old bearer mode. Keep it; do not rotate it during migration.
 
 ## 2. Create the schedule
 
-One-off, from your machine:
+**In the console** (QStash → Request Builder): set **Type = Schedule** (not
+Publish — Publish fires once and stops), URL = your production
+`https://<domain>/api/cron/tick`, body empty, Method POST, cron `*/5 * * * *`.
+
+> Region note: this project's QStash is on **EU**. The REST host is
+> `https://qstash-eu-central-1.upstash.io`; the default `https://qstash.upstash.io`
+> also routes to EU. A US-region account needs `qstash-us-east-1`.
+
+Or one-off, from your machine:
 
 ```bash
 curl -X POST https://qstash.upstash.io/v2/schedules/https://your-domain.com/api/cron/tick \
   -H "Authorization: Bearer $QSTASH_TOKEN" \
   -H "Upstash-Cron: */5 * * * *"
+# EU account: swap the host for https://qstash-eu-central-1.upstash.io
 ```
 
 Verify it exists:
@@ -97,7 +106,14 @@ Expected body:
 
 - **401** — wrong secret, or (in `require` mode) no QStash signature.
 - **200** — everything worked.
-- **207** — partial; read `stages.<name>.error`.
+- **207** — partial; read `stages.<name>.error`. Note 207 is still `2xx`, so
+  QStash counts it as delivered and does **not** retry it. Partial failure is
+  reported to you, not retried forever.
+
+**Watch your daily message budget.** At `*/5` a healthy run is 288/day against
+the 1,000 free tier. A *failing* endpoint burns 4 deliveries per tick (1 + 3
+retries) = 1,152/day, so a long outage on the free plan will exhaust it. Fix a
+401 promptly rather than leaving it overnight.
 
 Then confirm QStash itself is delivering: **QStash console → Logs** should show
 `200` every interval, not `401`. A `401` there means `APP_BASE_URL` does not
