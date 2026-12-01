@@ -136,12 +136,22 @@ REVOKE ALL ON FUNCTION kunity._org_system_account(UUID, TEXT, TEXT, kunity.accou
 
 -- ---------------------------------------------------------------------------
 -- 2. Idempotency claim / complete.
+--
+-- The signature gains a 5th parameter (p_request). On the live database the
+-- 4-argument version already exists, and CREATE OR REPLACE CANNOT change a
+-- signature — it would create a second function, and the loan REPCs that call it
+-- with four arguments would keep resolving to the OLD body, silently skipping
+-- the member-match and request-fingerprint guards added here. Verified live:
+-- both signatures ended up present. So drop it explicitly first.
 -- ---------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS kunity._money_claim_idempotency(UUID, UUID, TEXT, TEXT);
+
 CREATE OR REPLACE FUNCTION kunity._money_claim_idempotency(
   p_organization_id UUID,
   p_member_id       UUID,
   p_scope           TEXT,
-  p_key             TEXT
+  p_key             TEXT,
+  p_request         JSONB DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -164,6 +174,24 @@ BEGIN
   FOR UPDATE;
 
   IF FOUND THEN
+    -- The unique key is (organization, scope, key) with NO member, so member B
+    -- presenting member A's key would otherwise be handed A's stored result —
+    -- including A's balance and journal entry id. Refuse with the same message
+    -- used for an unknown member, so it is not an ownership oracle either.
+    IF v_row.member_id IS DISTINCT FROM p_member_id THEN
+      RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
+    END IF;
+
+    -- A key must mean one request. Replaying it with a different amount or a
+    -- different account used to return the ORIGINAL result, so the caller could
+    -- believe a 10,000 withdrawal went through when 200,000 had left, or the
+    -- reverse. The request fingerprint is stored with the claim.
+    IF p_request IS NOT NULL AND v_row.request IS NOT NULL
+       AND v_row.request IS DISTINCT FROM p_request THEN
+      RAISE EXCEPTION 'This idempotency key was already used for a different request'
+        USING ERRCODE = '22023';
+    END IF;
+
     IF v_row.status = 'completed' THEN
       RETURN COALESCE(v_row.result, '{}'::jsonb) || jsonb_build_object('replayed', true);
     ELSIF v_row.status = 'in_progress' THEN
@@ -190,9 +218,9 @@ BEGIN
   END IF;
 
   INSERT INTO kunity.money_idempotency_keys (
-    organization_id, member_id, scope, idem_key, status
+    organization_id, member_id, scope, idem_key, status, request
   ) VALUES (
-    p_organization_id, p_member_id, p_scope, p_key, 'in_progress'
+    p_organization_id, p_member_id, p_scope, p_key, 'in_progress', p_request
   );
 
   RETURN NULL;
@@ -203,6 +231,16 @@ EXCEPTION
     WHERE organization_id = p_organization_id
       AND scope = p_scope
       AND idem_key = p_key;
+
+    IF v_row.member_id IS DISTINCT FROM p_member_id THEN
+      RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
+    END IF;
+
+    IF p_request IS NOT NULL AND v_row.request IS NOT NULL
+       AND v_row.request IS DISTINCT FROM p_request THEN
+      RAISE EXCEPTION 'This idempotency key was already used for a different request'
+        USING ERRCODE = '22023';
+    END IF;
 
     IF v_row.status = 'completed' THEN
       RETURN COALESCE(v_row.result, '{}'::jsonb) || jsonb_build_object('replayed', true);
@@ -268,7 +306,8 @@ BEGIN
 END;
 $fn$;
 
-REVOKE ALL ON FUNCTION kunity._money_claim_idempotency(UUID, UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION kunity._money_claim_idempotency(UUID, UUID, TEXT, TEXT, JSONB)
+  FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION kunity._money_complete_idempotency(UUID, TEXT, TEXT, JSONB) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION kunity._money_audit(UUID, UUID, TEXT, TEXT, UUID, TEXT, JSONB, INET, TEXT) FROM PUBLIC, anon, authenticated;
 

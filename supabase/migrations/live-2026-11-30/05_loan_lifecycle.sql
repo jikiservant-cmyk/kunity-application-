@@ -91,7 +91,8 @@ BEGIN
   END IF;
 
   v_replay := kunity._money_claim_idempotency(
-    p_organization_id, p_member_id, 'loan_apply', p_idempotency_key
+    p_organization_id, p_member_id, 'loan_apply', p_idempotency_key,
+    jsonb_build_object('amount', p_amount, 'product_id', p_product_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -415,7 +416,8 @@ BEGIN
   END IF;
 
   v_replay := kunity._money_claim_idempotency(
-    p_organization_id, p_member_id, 'disburse', p_idempotency_key
+    p_organization_id, p_member_id, 'disburse', p_idempotency_key,
+    jsonb_build_object('amount', p_disbursement_amount, 'loan_id', p_loan_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -615,7 +617,8 @@ BEGIN
   END IF;
 
   v_replay := kunity._money_claim_idempotency(
-    p_organization_id, p_member_id, 'repay', p_idempotency_key
+    p_organization_id, p_member_id, 'repay', p_idempotency_key,
+    jsonb_build_object('amount', p_amount, 'account_id', p_account_id, 'loan_id', p_loan_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;

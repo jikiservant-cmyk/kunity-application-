@@ -55,6 +55,8 @@ const ACC = '44444444-0000-0000-0000-0000000000d1';
 const ACC2 = '44444444-0000-0000-0000-0000000000d2';
 const PROD_LN = '55555555-0000-0000-0000-0000000000e2';
 const PROD_SAV = '55555555-0000-0000-0000-0000000000e1';
+const SYSW = '66666666-0000-0000-0000-0000000000f1';
+const SYSW2 = '66666666-0000-0000-0000-0000000000f2';
 
 const db = new PGlite();
 await db.exec(PLATFORM);
@@ -127,6 +129,12 @@ await db.exec(`
   INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
   VALUES ('${ACC}','${ORG}','${MEM}','Alice','SAV-A','liability',1000000,true,false),
          ('${ACC2}','${ORG}','${MEM2}','Bob','SAV-B','liability',1000000,true,false);
+  -- Live has SYS-WALLET-01 (an asset account) for both orgs. File 06 resolves it
+  -- by exact code and refuses to invent one inside a money path, so the fixture
+  -- must mirror live here too.
+  INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+  VALUES ('${SYSW}','${ORG}',NULL,'Organizational Mobile Money Wallet','SYS-WALLET-01','asset',0,true,true),
+         ('${SYSW2}','${ORG2}',NULL,'Organizational Mobile Money Wallet','SYS-WALLET-01','asset',0,true,true);
   INSERT INTO kunity.loan_products (id, organization_id, name, interest_rate, min_principal, max_principal, term_months, is_active)
   VALUES ('${PROD_LN}','${ORG}','L',10,1000,500000,3,true);
   INSERT INTO kunity.savings_products (id, organization_id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active)
@@ -579,6 +587,218 @@ console.log('\n-- regression: live has an EMPTY kunity.profiles (23503 guard) --
     const b = await one(`SELECT kunity._profile_or_null($1::uuid) v`, [PROF]);
     return a.v === null && b.v === null;
   })());
+}
+
+// ---------------------------------------------------------------------------
+// Round 12: attacks on the round-12 rewrite of member_withdraw_atomic.
+// Every block runs inside a transaction that is rolled back.
+// ---------------------------------------------------------------------------
+console.log('\n== 12. round-12 attacks on the withdrawal RPC ==');
+{
+  const WD = `SELECT kunity.member_withdraw_atomic($1::uuid,$2::uuid,$3::uuid,$4::numeric,$5::text,NULL::uuid,NULL::inet,NULL::text) r`;
+
+  // Each scenario seeds what it needs, runs, then rolls back.
+  const scenario = async (setup, run) => {
+    await db.exec('BEGIN');
+    try {
+      if (setup) await db.exec(setup);
+      return await run();
+    } finally {
+      try { await db.exec('ROLLBACK'); } catch {}
+    }
+  };
+  // The RPC raises, which aborts the surrounding transaction. A savepoint lets
+  // the assertions after a rejected call still read the fixture.
+  const callWd = async (member, acc, amount, key) => {
+    await db.exec('SAVEPOINT wd');
+    try {
+      const row = await one(WD, [member, ORG, acc, amount, key]);
+      await db.exec('RELEASE SAVEPOINT wd');
+      return { ok: true, msg: '', result: row.r };
+    } catch (e) {
+      await db.exec('ROLLBACK TO SAVEPOINT wd');
+      return { ok: false, msg: String(e.message || e) };
+    }
+  };
+  const fail = callWd;
+  const FAT_FLOAT = `UPDATE kunity.sacco_wallets SET balance = 9000000 WHERE organization_id = '${ORG}'`;
+
+  // 12a. A float of 9,000 must not fund a 150,000 payout, and the member keeps
+  //      their balance: the float is reserved before the debit now.
+  {
+    const r = await scenario(
+      `UPDATE kunity.sacco_wallets SET balance = 9000 WHERE organization_id = '${ORG}'`,
+      async () => {
+        const before = (await one(`SELECT cached_balance::text b FROM kunity.accounts WHERE id=$1`, [ACC])).b;
+        const out = await fail(MEM, ACC, 9001, 'wd-float-0001');
+        const a = (await one(`SELECT cached_balance::text b FROM kunity.accounts WHERE id=$1`, [ACC])).b;
+        const w = (await one(`SELECT balance::text b FROM kunity.sacco_wallets WHERE organization_id=$1`, [ORG])).b;
+        return { ...out, before, accBal: a, walBal: w };
+      });
+    record('12a a float of 9,000 cannot fund a 9,001 withdrawal',
+      !r.ok && /float is insufficient/i.test(r.msg), r.msg);
+    record('12a member balance untouched when the float refuses',
+      r.accBal === r.before, `${r.before} -> ${r.accBal}`);
+    record('12a float left non-negative', r.walBal === '9000', `wallet=${r.walBal}`);
+  }
+
+  // 12b. The product check follows the debited account, not the member.
+  const addProduct = (id, allows) => `INSERT INTO kunity.savings_products
+      (id, organization_id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active)
+      VALUES ('${id}','${ORG}','p-${allows}',0,0,${allows},'weekly',true) ON CONFLICT DO NOTHING`;
+  const addLink = (id, acc, prod) => `INSERT INTO kunity.member_savings
+      (id, organization_id, member_id, savings_product_id, account_id, status)
+      VALUES ('${id}','${ORG}','${MEM}','${prod}','${acc}','active') ON CONFLICT DO NOTHING`;
+  const P_FIXED = '99999999-0000-0000-0000-0000000000aa';
+
+  {
+    const r = await scenario(
+      `${FAT_FLOAT};
+       ${addProduct(P_FIXED, false)};
+       ${addLink('aaaaaaa1-0000-0000-0000-000000000001', ACC2, P_FIXED)}`,
+      () => fail(MEM, ACC, 1000, 'wd-prod-00001'));
+    record('12b a no-withdrawal product on ANOTHER account does not block this one', r.ok, r.msg);
+  }
+  {
+    const r = await scenario(
+      `${FAT_FLOAT};
+       ${addProduct(P_FIXED, false)};
+       ${addLink('aaaaaaa1-0000-0000-0000-000000000002', ACC, P_FIXED)}`,
+      () => fail(MEM, ACC, 1000, 'wd-prod-00002'));
+    record('12b a no-withdrawal product on THIS account does block it',
+      !r.ok && /not allowed on this savings product/i.test(r.msg), r.msg);
+  }
+
+  // 12c. An account with no savings link at all is refused by default.
+  {
+    const r = await scenario(FAT_FLOAT, () => fail(MEM2, ACC2, 100, 'wd-nolink-001'));
+    record('12c account with no savings link is refused by default',
+      !r.ok && /not a savings account/i.test(r.msg), r.msg);
+  }
+  // 12c'. ... and the SACCO can opt in explicitly.
+  {
+    const r = await scenario(
+      `${FAT_FLOAT};
+       INSERT INTO kunity.org_settings (organization_id, key, value)
+       VALUES ('${ORG}','withdraw.allow_unspecified_accounts','true') ON CONFLICT DO NOTHING`,
+      () => fail(MEM2, ACC2, 100, 'wd-nolink-002'));
+    record("12c' a SACCO can opt an unspecified account in explicitly", r.ok, r.msg);
+  }
+
+  // 12d. min_balance is enforced (it existed live and was never used).
+  {
+    const r = await scenario(FAT_FLOAT, async () => {
+      // Floor sits 500 below the live balance, so a 1,000 withdrawal breaches it
+      // and a 100 does not.
+      const b = Number((await one(`SELECT cached_balance FROM kunity.accounts WHERE id=$1`, [ACC])).cached_balance);
+      await db.exec(`UPDATE kunity.savings_products SET min_balance = ${b - 500}
+        WHERE id = '${PROD_SAV}'`);
+      const bad = await fail(MEM, ACC, 1000, 'wd-minbal-001');
+      const good = await fail(MEM, ACC, 100, 'wd-minbal-002');
+      return { bad, good, floor: b - 500 };
+    });
+    record('12d a withdrawal that breaches the product minimum balance is refused',
+      !r.bad.ok && /minimum balance/i.test(r.bad.msg), r.bad.msg);
+    record('12d a withdrawal that stays above the floor still works', r.good.ok, r.good.msg);
+  }
+
+  // 12e. The daily cap is per member, across all their accounts.
+  {
+    const r = await scenario(
+      `${FAT_FLOAT};
+       INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+       VALUES ('44444444-0000-0000-0000-0000000000d3','${ORG}','${MEM}','Alice second','SAV-A2','liability',5000,true,false);
+       ${addProduct('99999999-0000-0000-0000-0000000000ab', true)};
+       -- The suite has already withdrawn a few times today, so the cap is set
+       -- relative to what this member has actually used.
+       UPDATE kunity.org_settings
+       SET value = (2 + (SELECT count(*) FROM kunity.journal_lines
+                         WHERE member_id = '${MEM}' AND line_type = 'withdrawal'
+                           AND created_at >= (now() - interval '1 day')))::text
+       WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day_count';
+       INSERT INTO kunity.member_savings (id, organization_id, member_id, savings_product_id, account_id, status)
+       VALUES ('aaaaaaa1-0000-0000-0000-000000000003','${ORG}','${MEM}','99999999-0000-0000-0000-0000000000ab','44444444-0000-0000-0000-0000000000d3','active')`,
+      async () => {
+        const cap = Number((await one(`SELECT s.value FROM kunity.org_settings s
+          WHERE s.organization_id=$1 AND s.key='withdraw.max_per_day_count'`, [ORG])).value);
+        const used = Number((await one(`SELECT count(*) n FROM kunity.journal_lines
+          WHERE member_id=$1 AND line_type='withdrawal'
+            AND created_at >= (now() - interval '1 day')`, [MEM])).n);
+        for (let i = 0; i < cap - used; i++) {
+          const ok = await callWd(MEM, ACC, 1, `wd-count-000${i}`);
+          if (!ok.ok) throw new Error('seed withdrawal ' + i + ' failed: ' + ok.msg);
+        }
+        // The second account has seen no withdrawals today; the member-wide cap
+        // is reached anyway.
+        return fail(MEM, '44444444-0000-0000-0000-0000000000d3', 1, 'wd-count-0009');
+      });
+    record("12e per-day count is shared across a member's accounts",
+      !r.ok && /daily limit/i.test(r.msg), r.msg);
+  }
+
+  // 12e2. Another member's key must not hand over this member's result.
+  {
+    const r = await scenario(FAT_FLOAT, async () => {
+      const first = await callWd(MEM, ACC, 100, 'wd-shared-0001');
+      if (!first.ok) return { setup: first.msg };
+      // MEM2 replays MEM's key.
+      return { cross: await callWd(MEM2, ACC, 100, 'wd-shared-0001') };
+    });
+    record("12e2 another member's idempotency key is refused, not replayed",
+      !r.cross?.ok && /not found in this organization/i.test(r.cross?.msg || ''), r.cross?.msg);
+  }
+
+  // 12e3. Same key, different amount must be refused rather than replaying the
+  //       original result (which would lie about what left the account).
+  {
+    const r = await scenario(FAT_FLOAT, async () => {
+      const first = await callWd(MEM, ACC, 100, 'wd-reuse-0001');
+      if (!first.ok) return { setup: first.msg };
+      return { second: await callWd(MEM, ACC, 200, 'wd-reuse-0001') };
+    });
+    record('12e3 a key reused with a different amount is refused',
+      !r.second?.ok && /different request/i.test(r.second?.msg || ''), r.second?.msg);
+  }
+
+  // 12e4. The identical request replayed is still a clean replay.
+  {
+    const r = await scenario(FAT_FLOAT, async () => {
+      const a = await callWd(MEM, ACC, 100, 'wd-reuse-0002');
+      const b = await callWd(MEM, ACC, 100, 'wd-reuse-0002');
+      return { a, b, bal: (await one(`SELECT cached_balance::text b FROM kunity.accounts WHERE id=$1`, [ACC])).b };
+    });
+    record('12e4 the identical request replays without moving money again',
+      r.a?.ok && r.b?.ok && r.b.result?.replayed === true, String(r.b?.result?.replayed));
+  }
+
+  // 12f. NaN is rejected by an explicit test, not by float comparison luck.
+  {
+    const r = await scenario(FAT_FLOAT, () => fail(MEM, ACC, Number.NaN, 'wd-nan-00001'));
+    record('12f NaN amount is rejected explicitly',
+      !r.ok && /finite number|greater than zero|out of range/i.test(r.msg), r.msg);
+  }
+
+  // 12g. The journal reference is wide enough never to collide in practice.
+  {
+    const ref = await scenario(FAT_FLOAT, async () => {
+      const row = await one(WD, [MEM, ORG, ACC, 500, 'wd-ref-000001']);
+      const e = await one(`SELECT reference FROM kunity.journal_entries WHERE id = $1`, [row.r.journal_entry_id]);
+      return e.reference;
+    });
+    record('12g journal reference is unique-width and carries the key',
+      /^WD-[0-9A-F]{32}-wd-ref-000001$/.test(String(ref)), String(ref));
+  }
+
+  // 12h. A succeeded withdrawal reports payout_status pending, so nobody reads
+  //      "ledger written" as "cash sent".
+  {
+    const r = await scenario(FAT_FLOAT, async () => {
+      const row = await one(WD, [MEM, ORG, ACC, 500, 'wd-payout-001']);
+      return row.r;
+    });
+    record("12h result marks the payout leg as pending", r?.payout_status === 'pending', String(r?.payout_status));
+    record('12h result reports the float after the payout', r?.float_after === 8999500, String(r?.float_after));
+  }
 }
 
 console.log('\n-- nothing outside kunity was touched --');

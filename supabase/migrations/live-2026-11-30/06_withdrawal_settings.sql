@@ -201,8 +201,26 @@ COMMIT;
 --      * limits come from org_settings with validated defaults
 --      * no more silent negative sacco_wallets row
 --
+--    Compared with the previous revision of THIS file (round 12 review):
+--      * SACCO float is reserved and checked BEFORE any money moves, and can
+--        no longer go negative. 9,000 of float used to cover a 500,000 payout.
+--      * the product check is tied to the account being debited. It used to
+--        loop over the member's OTHER savings links, which blocked a member
+--        with a fixed-deposit product and ignored the debited account's own
+--        product.
+--      * savings_products.min_balance is enforced (it existed live, unused).
+--      * an account with no savings link is refused unless the SACCO opts in
+--        via withdraw.allow_unspecified_accounts.
+--      * the daily cap counts every account the member holds, not just one.
+--      * the cash account is resolved by exact code; no ILIKE, no
+--        self-provisioning inside a money path.
+--      * journal reference is 32 hex chars + key, not 8.
+--      * NaN is rejected explicitly instead of relying on NaN >= 1e15.
+--      * lock_timeout 5s so a queued retry fails instead of hanging.
+--
 --    Lock order is unchanged and still the documented one:
---      idempotency -> members -> accounts -> loans -> loan_installments
+--      members -> accounts -> sacco_wallets
+--    (the idempotency row is inserted, not locked, before the member row)
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION kunity.member_withdraw_atomic(
   p_member_id       UUID,
@@ -219,6 +237,7 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, kunity, pg_temp
 AS $fn$
+#variable_conflict use_column
 DECLARE
   v_replay      JSONB;
   v_member      RECORD;
@@ -235,15 +254,26 @@ DECLARE
   v_new_balance NUMERIC;
   v_actor       UUID;
   v_currency    TEXT;
-  v_product     RECORD;
+  v_savings_rows INTEGER;
+  v_blocking     INTEGER;
+  v_min_balance NUMERIC;
   v_result      JSONB;
 BEGIN
+  -- A retry that is queued behind the first attempt on the same member row
+  -- must not hang forever. 5s is far above a normal commit.
+  PERFORM set_config('lock_timeout', '5s', true);
+
   IF p_idempotency_key IS NULL THEN
     RAISE EXCEPTION 'An idempotency key is required for a withdrawal'
       USING ERRCODE = '22023';
   END IF;
 
-  IF p_amount IS NULL OR p_amount <= 0 THEN
+  IF p_amount IS NULL OR p_amount <> p_amount THEN
+    RAISE EXCEPTION 'Withdrawal amount must be a finite number greater than zero'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_amount <= 0 THEN
     RAISE EXCEPTION 'Withdrawal amount must be greater than zero' USING ERRCODE = '22023';
   END IF;
 
@@ -263,6 +293,8 @@ BEGIN
   -- Identity is established BEFORE the idempotency claim and BEFORE any
   -- per-SACCO policy is read, so an invalid member or organization cannot learn
   -- whether withdrawals are enabled for that SACCO.
+  -- LOCK ORDER (documented, every money RPC must follow it):
+  --   members -> accounts -> sacco_wallets
   SELECT m.id, m.status, m.profile_id
   INTO v_member
   FROM kunity.members m
@@ -281,7 +313,8 @@ BEGIN
   END IF;
 
   v_replay := kunity._money_claim_idempotency(
-    p_organization_id, p_member_id, 'withdraw', p_idempotency_key
+    p_organization_id, p_member_id, 'withdraw', p_idempotency_key,
+    jsonb_build_object('amount', p_amount, 'account_id', p_account_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -320,44 +353,77 @@ BEGIN
 
   v_currency := COALESCE(v_account.currency, 'UGX');
 
-  -- ---- product opt-in ----------------------------------------------------
-  -- savings_products.allows_withdrawals already existed live. If the member has
-  -- exactly one active savings link we honour it. If they have none, or several
-  -- with conflicting settings, we fall back to the SACCO switch alone and let
-  -- the limits below decide, rather than guessing which product governs.
-  -- A FROZEN savings link must not be usable to withdraw. Live data has
-  -- member_savings.status in ('active','frozen'), so filtering on 'active'
-  -- alone would quietly skip a frozen link and let the withdrawal proceed.
-  IF EXISTS (
-    SELECT 1 FROM kunity.member_savings ms
+  -- ---- savings link ------------------------------------------------------
+  -- This used to loop over every savings link the MEMBER held and ignore the
+  -- account being debited. Two consequences, both real:
+  --   * a member with a fixed-deposit product (allows_withdrawals = false) was
+  --     blocked from withdrawing their ordinary savings;
+  --   * the reverse — an account with a permissive product let the member's
+  --     whole balance out of an account whose own product forbids it.
+  -- The check is now tied to the account being debited.
+  SELECT count(*), count(*) FILTER (WHERE ms.status <> 'active')
+  INTO v_savings_rows, v_blocking
+  FROM kunity.member_savings ms
+  WHERE ms.account_id = p_account_id
+    AND ms.member_id = p_member_id
+    AND ms.organization_id = p_organization_id
+    AND ms.deleted_at IS NULL;
+
+  IF v_savings_rows > 0 THEN
+    -- Live carries a CHECK allowing only ('active','closed','frozen'), so this
+    -- allowlist and the frozen check below agree.
+    IF v_blocking > 0 THEN
+      RAISE EXCEPTION 'This savings account is frozen or closed; withdrawals are not allowed'
+        USING ERRCODE = '22023';
+    END IF;
+
+    IF EXISTS (
+      SELECT 1
+      FROM kunity.member_savings ms
+      JOIN kunity.savings_products sp ON sp.id = ms.savings_product_id
+      WHERE ms.account_id = p_account_id
+        AND ms.member_id = p_member_id
+        AND ms.organization_id = p_organization_id
+        AND ms.deleted_at IS NULL
+        AND sp.organization_id = p_organization_id
+        AND sp.deleted_at IS NULL
+        AND sp.allows_withdrawals IS FALSE
+    ) THEN
+      RAISE EXCEPTION 'Withdrawals are not allowed on this savings product'
+        USING ERRCODE = '22023';
+    END IF;
+
+    -- savings_products.min_balance existed live and was never enforced: a
+    -- product with a 20,000 floor could be drained to zero by withdrawals.
+    SELECT MAX(COALESCE(sp.min_balance, 0))
+    INTO v_min_balance
+    FROM kunity.member_savings ms
+    JOIN kunity.savings_products sp ON sp.id = ms.savings_product_id
     WHERE ms.account_id = p_account_id
       AND ms.member_id = p_member_id
       AND ms.organization_id = p_organization_id
       AND ms.deleted_at IS NULL
-      AND ms.status = 'frozen'
-  ) THEN
-    RAISE EXCEPTION 'This savings account is frozen; withdrawals are not allowed'
-      USING ERRCODE = '22023';
-  END IF;
-
-  -- Product opt-in. Checked for every live savings link on this account; a
-  -- single product that forbids withdrawals blocks the withdrawal.
-  FOR v_product IN
-    SELECT sp.allows_withdrawals
-    FROM kunity.member_savings ms
-    JOIN kunity.savings_products sp ON sp.id = ms.savings_product_id
-    WHERE ms.member_id = p_member_id
-      AND ms.organization_id = p_organization_id
-      AND ms.deleted_at IS NULL
-      AND ms.status <> 'closed'
       AND sp.organization_id = p_organization_id
-      AND sp.deleted_at IS NULL
-  LOOP
-    IF v_product.allows_withdrawals IS FALSE THEN
-      RAISE EXCEPTION 'Withdrawals are not allowed on this savings product'
+      AND sp.deleted_at IS NULL;
+
+    IF COALESCE(v_min_balance, 0) > 0
+       AND COALESCE(v_account.cached_balance, 0) - p_amount < v_min_balance THEN
+      RAISE EXCEPTION 'Withdrawal would leave less than the minimum balance of %', v_min_balance
         USING ERRCODE = '22023';
     END IF;
-  END LOOP;
+  ELSE
+    -- No savings link on this account. Live has no share/loan accounts yet, but
+    -- when they arrive they must not be withdrawable through this RPC. Opt in
+    -- per account category in org_settings instead of assuming.
+    IF NOT kunity._setting_bool(
+      p_organization_id,
+      'withdraw.allow_unspecified_accounts',
+      false
+    ) THEN
+      RAISE EXCEPTION 'This account is not a savings account, so it cannot be withdrawn from'
+        USING ERRCODE = '22023';
+    END IF;
+  END IF;
 
   -- ---- limits ------------------------------------------------------------
   v_max_txn   := kunity._setting_num(p_organization_id, 'withdraw.max_per_txn',       500000);
@@ -375,14 +441,16 @@ BEGIN
       USING ERRCODE = '22023';
   END IF;
 
-  -- Daily accumulation. The member's own withdrawal line is a DEBIT, so the
-  -- amount withdrawn today is SUM(debit) - SUM(credit). Summing credit alone
-  -- (as file 04 did) always returned 0 and left the daily cap unenforced.
+  -- Daily accumulation runs across ALL of the member's accounts, not just this
+  -- one. Counting per account let a member with two accounts withdraw twice the
+  -- SACCO's daily cap. The member's own withdrawal line is a DEBIT, so the
+  -- amount taken is SUM(debit) - SUM(credit); summing credit alone (as file 04
+  -- did) always returned 0 and left the daily cap unenforced.
   SELECT COALESCE(SUM(COALESCE(jl.debit, 0) - COALESCE(jl.credit, 0)), 0),
          COUNT(*)
   INTO v_today_total, v_today_count
   FROM kunity.journal_lines jl
-  WHERE jl.account_id = p_account_id
+  WHERE jl.member_id = p_member_id
     AND jl.line_type = 'withdrawal'
     AND jl.created_at >= v_day_start;
 
@@ -406,24 +474,67 @@ BEGIN
     RAISE EXCEPTION 'Withdrawal would overdraw the account' USING ERRCODE = '22023';
   END IF;
 
-  -- ---- double entry ------------------------------------------------------
-  v_cash_id := kunity._org_system_account(
-    p_organization_id, 'SYS-WALLET-01', 'Organizational Mobile Money Wallet',
-    'asset', '%WALLET%'
-  );
-  IF v_cash_id IS NULL THEN
-    RAISE EXCEPTION 'Missing organizational cash account for organization %', p_organization_id;
+  -- ---- SACCO float, BEFORE any money moves -------------------------------
+  -- The float is the cash that actually leaves the SACCO. It used to be checked
+  -- only after the member's balance had already been debited and the ledger
+  -- written, so a float of 9,000 against a 500,000 withdrawal produced a
+  -- -491,000 wallet and a "successful" withdrawal with no cash behind it. It is
+  -- now reserved first, and it can never go negative.
+  SELECT w.id, w.balance INTO v_wallet
+  FROM kunity.sacco_wallets w
+  WHERE w.organization_id = p_organization_id AND w.deleted_at IS NULL
+  ORDER BY w.created_at ASC
+  LIMIT 1
+  FOR UPDATE;
+  -- NOTE: this serialises every withdrawal in an org on one row, which is the
+  -- right thing for a single shared float but will be the first throughput
+  -- ceiling. process_livepay_webhook updates the same row with
+  -- `balance = balance + n`, and it is the ONLY other writer. It does not use
+  -- FOR UPDATE and keeps its lock inside a single statement, so it cannot
+  -- deadlock against this ordering; adding a lock to it would. If deposits ever
+  -- come from a second function, revisit this together.
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'This SACCO has no float wallet configured; a withdrawal cannot be recorded'
+      USING ERRCODE = '22023';
   END IF;
 
+  IF COALESCE(v_wallet.balance, 0) < p_amount THEN
+    RAISE EXCEPTION 'SACCO float is insufficient for this withdrawal'
+      USING ERRCODE = '22023';
+  END IF;
+
+  -- ---- system accounts ---------------------------------------------------
+  -- Resolved by EXACT code only. The old call also pattern-matched on
+  -- '%WALLET%' and self-provisioned a new asset account, which in a money path
+  -- means cash can silently post to a freshly invented account. A missing
+  -- system account is now an operator problem, surfaced as an error.
+  SELECT a.id INTO v_cash_id
+  FROM kunity.accounts a
+  WHERE a.organization_id = p_organization_id
+    AND a.member_id IS NULL
+    AND a.code = 'SYS-WALLET-01'
+  ORDER BY a.is_system DESC, a.created_at ASC
+  LIMIT 1;
+
+  IF v_cash_id IS NULL THEN
+    RAISE EXCEPTION 'Missing organizational cash account SYS-WALLET-01 for organization %',
+      p_organization_id USING ERRCODE = '22023';
+  END IF;
+
+  -- ---- double entry ------------------------------------------------------
   UPDATE kunity.accounts
   SET cached_balance = v_new_balance, updated_at = NOW()
   WHERE id = p_account_id;
 
+  -- reference is NOT unique live and nothing parses it, but 8 hex characters
+  -- collide (birthday bound: ~10% by 80k entries) and ambiguous references are
+  -- a support nightmare, so use the full 32 hex characters and the key.
   INSERT INTO kunity.journal_entries (
     organization_id, reference, description, source_module, created_by, created_at, updated_at
   ) VALUES (
     p_organization_id,
-    'WD-' || left(gen_random_uuid()::text, 8),
+    'WD-' || upper(replace(gen_random_uuid()::text, '-', '')) || '-' || left(p_idempotency_key, 24),
     'Member withdrawal (account ' || left(p_account_id::text, 8) || ')',
     'member_withdrawal', v_actor, NOW(), NOW()
   )
@@ -443,22 +554,6 @@ BEGIN
     'Cash paid out for member withdrawal', NOW(), NOW()
   );
 
-  -- ---- SACCO float -------------------------------------------------------
-  -- Lock the wallet, then move it. No silent INSERT with a negative balance:
-  -- a SACCO without a float row is a provisioning problem that must be fixed
-  -- by an operator, not papered over by a member withdrawal.
-  SELECT w.id, w.balance INTO v_wallet
-  FROM kunity.sacco_wallets w
-  WHERE w.organization_id = p_organization_id AND w.deleted_at IS NULL
-  ORDER BY w.created_at ASC
-  LIMIT 1
-  FOR UPDATE;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'This SACCO has no float wallet configured; a withdrawal cannot be recorded'
-      USING ERRCODE = '22023';
-  END IF;
-
   UPDATE kunity.sacco_wallets
   SET balance = COALESCE(v_wallet.balance, 0) - p_amount, last_updated = NOW()
   WHERE id = v_wallet.id;
@@ -469,6 +564,12 @@ BEGIN
     'currency', v_currency, 'idempotency_key', p_idempotency_key, 'member_id', p_member_id,
     'day_start', v_day_start, 'daily_total_after', v_today_total + p_amount,
     'daily_count_after', v_today_count + 1,
+    'float_after', COALESCE(v_wallet.balance, 0) - p_amount,
+    'min_balance', COALESCE(v_min_balance, 0),
+    -- The ledger records the payout now; the provider leg is NOT done here.
+    -- The API must set this to 'recorded' only after it confirms the mobile-money
+    -- payout, and reverse the entry (line_type 'reversal') if that fails.
+    'payout_status', 'pending',
     'limits', jsonb_build_object(
       'max_per_txn', v_max_txn, 'max_per_day', v_max_day, 'max_per_day_count', v_max_count
     )

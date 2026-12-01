@@ -187,6 +187,11 @@ out.alreadyDisbursed = await status({ message: 'Loan has already been disbursed 
 out.openLoan = await status({ message: 'You already have an open loan application or loan in progress' });
 out.failedKey = await status({ message: 'This idempotency key belongs to a failed attempt; use a new key to retry' });
 out.notActive = await status({ message: 'Account is not active' });
+out.floatShort = await status({ message: 'SACCO float is insufficient for this withdrawal' });
+out.frozen = await status({ message: 'This savings account is frozen or closed; withdrawals are not allowed' });
+out.otherKey = await status({ code: '42501', message: 'Member not found in this organization' });
+out.keyReuse = await status({ message: 'This idempotency key was already used for a different request' });
+out.minBalance = await status({ message: 'Withdrawal would leave less than the minimum balance of 50000' });
 out.unknown = await status({ code: 'XX000', message: 'relation "kunity.nope" does not exist' });
 out.strayNotFoundWording = await status({ message: 'some internal thing was not found in cache' });
 
@@ -237,6 +242,16 @@ record('a product that forbids withdrawals is 403',
   mapped.productOff.status === 403, `got ${mapped.productOff.status}`);
 record('a missing float wallet is 409 (needs an operator, not a retry loop)',
   mapped.noWallet.status === 409, `got ${mapped.noWallet.status}`);
+record('a short SACCO float is a retry-later, not a rejection', mapped.floatShort.status === 503,
+  `got ${mapped.floatShort.status}`);
+record('a frozen savings link is a 403', mapped.frozen.status === 403, `got ${mapped.frozen.status}`);
+record('key reuse with different parameters is a 409', mapped.keyReuse.status === 409,
+  `got ${mapped.keyReuse.status}`);
+record('breaching the minimum balance is a 403', mapped.minBalance.status === 403,
+  `got ${mapped.minBalance.status}`);
+record("another member's key is not an ownership oracle",
+  mapped.otherKey.status === 403 && /does not belong to you|not found/i.test(String(mapped.otherKey.body?.error)),
+  JSON.stringify(mapped.otherKey.body));
 record('repaying a pending loan is 400 with the state', mapped.repayState.status === 400 &&
   /pending/.test(mapped.repayState.body.error));
 record('a second disbursement is 409', mapped.alreadyDisbursed.status === 409);

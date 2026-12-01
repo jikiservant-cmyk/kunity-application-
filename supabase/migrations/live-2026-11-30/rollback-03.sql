@@ -19,6 +19,7 @@ BEGIN;
 
 DROP FUNCTION IF EXISTS kunity._money_audit(UUID, UUID, TEXT, TEXT, UUID, TEXT, JSONB, INET, TEXT);
 DROP FUNCTION IF EXISTS kunity._money_complete_idempotency(UUID, TEXT, TEXT, JSONB);
+DROP FUNCTION IF EXISTS kunity._money_claim_idempotency(UUID, UUID, TEXT, TEXT, JSONB);
 DROP FUNCTION IF EXISTS kunity._money_claim_idempotency(UUID, UUID, TEXT, TEXT);
 DROP FUNCTION IF EXISTS kunity._org_system_account(UUID, TEXT, TEXT, kunity.account_category, TEXT);
 

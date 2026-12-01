@@ -97,6 +97,22 @@ CREATE TABLE IF NOT EXISTS kunity.money_idempotency_keys (
     UNIQUE (organization_id, scope, idem_key)
 );
 
+-- request: fingerprint of WHAT was asked for (amount, account, loan, product).
+-- NOTE: _money_claim_idempotency takes it as a 5th DEFAULTED parameter. On a
+-- database where the 4-argument version already exists, CREATE OR REPLACE cannot
+-- change the signature and therefore creates a SECOND function — and calls with
+-- four arguments keep resolving to the old body, silently skipping every new
+-- guard. Apply the explicit DROP in file 03 before that CREATE OR REPLACE.
+-- NULL for rows claimed before this column existed. A replay carrying a
+-- different fingerprint is refused instead of silently returning the old result.
+ALTER TABLE kunity.money_idempotency_keys
+  ADD COLUMN IF NOT EXISTS request jsonb;
+
+-- Index for the daily-limit query in member_withdraw_atomic, which now sums a
+-- member's withdrawals across all of their accounts.
+CREATE INDEX IF NOT EXISTS idx_journal_lines_member_type_created
+  ON kunity.journal_lines (member_id, line_type, created_at DESC);
+
 -- member_id FK added defensively: a member row is always the caller, but never
 -- let a stale id abort the whole migration.
 DO $do$

@@ -60,6 +60,16 @@ const BUSINESS_RULES: Array<{ test: RegExp; status: number; message?: string }> 
   { test: /withdrawals are disabled for this sacco/i, status: 403,
     message: 'Withdrawals are currently not available at your SACCO. Please contact them.' },
   { test: /no float wallet configured/i, status: 409 },
+  // A key already used for a different amount/account. Retrying will not help;
+  // the client must start a new request with a new key.
+  { test: /already used for a different request/i, status: 409,
+    message: 'This request key was already used for a different transaction. Please start the request again.' },
+  // The SACCO's float, not the member's balance. Operational, and nothing has
+  // moved, so it is a retry-later (503) rather than a rejection.
+  { test: /float is insufficient/i, status: 503,
+    message: 'Your SACCO cannot pay out that amount right now. Nothing was deducted; please contact them.' },
+  // Frozen / closed savings link.
+  { test: /frozen or closed|cannot be withdrawn from|minimum balance/i, status: 403 },
 ];
 
 /**

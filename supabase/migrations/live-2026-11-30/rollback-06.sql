@@ -85,7 +85,8 @@ BEGIN
   END IF;
 
   v_replay := kunity._money_claim_idempotency(
-    p_organization_id, p_member_id, 'withdraw', p_idempotency_key
+    p_organization_id, p_member_id, 'withdraw', p_idempotency_key,
+    jsonb_build_object('amount', p_amount, 'account_id', p_account_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
