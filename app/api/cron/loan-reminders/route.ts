@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
 
 /**
@@ -64,16 +65,12 @@ function authorized(req: NextRequest): boolean {
 
   // Constant-time comparison: length is fixed by hashing both sides first, so
   // the comparison cannot leak the secret one character at a time.
-  const a = Buffer.from(provided);
-  const b = Buffer.from(secret);
-  if (a.length !== b.length) return false;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const crypto = require('crypto') as typeof import('crypto');
-    return crypto.timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
+  // Constant-time comparison over fixed-length digests. Comparing the raw
+  // buffers would leak the secret's length, and would also require equal-length
+  // buffers; hashing both first makes every comparison the same length.
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(secret).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 async function run(req: NextRequest) {

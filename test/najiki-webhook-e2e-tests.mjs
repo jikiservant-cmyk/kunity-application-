@@ -1,0 +1,359 @@
+/**
+ * END-TO-END verification of the NaJiki -> Kunity webhook boundary.
+ *
+ * This is the layer the other suites do not cover. `live-pack-verify.mjs`
+ * proves the SQL is correct, and `najiki-payload-contract-tests.mjs` proves the
+ * bodies we *send* match NaJiki's schemas. Neither exercises the actual HTTP
+ * route with the actual signature NaJiki produces — so an integration mistake
+ * there (wrong header name, wrong signed string, wrong field name picked off
+ * the payload) would pass every existing test and still drop real money.
+ *
+ * What this test does:
+ *   1. Imports the REAL route handler (app/api/webhooks/najiki/route.ts).
+ *   2. Builds the request with NaJiki's REAL signer
+ *      (/tmp/najiki/src/lib/notification-signature.ts) -- not a
+ *      re-implementation, because a verifier cross-checked against its own
+ *      authors tests nothing.
+ *   3. Stubs the database boundary and asserts on what the route asks it to do.
+ *
+ * The database boundary is stubbed because the route talks to Supabase over
+ * HTTP. The SQL it calls is verified separately against a real Postgres by
+ * live-pack-verify.mjs; what is under test here is the route's decision-making
+ * and the exact arguments it passes down.
+ *
+ * Run: node --import ./test/lib/ts-resolve.mjs test/najiki-webhook-e2e-tests.mjs
+ */
+import { createHmac } from 'crypto';
+import { pathToFileURL } from 'url';
+import { existsSync } from 'fs';
+
+const NAJIKI_SRC = process.env.NAJIKI_SRC || '/tmp/najiki/src/lib';
+const SECRET = 'whsec_e2e_test_secret_value';
+process.env.NAJIKI_WEBHOOK_SECRET = SECRET;
+
+const results = [];
+const record = (name, pass, detail = '') => {
+  results.push({ name, pass });
+  console.log(`  ${pass ? '✅ PASS' : '❌ FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
+};
+
+// ---------------------------------------------------------------------------
+// NaJiki's own signer, if the source tree is available. Falling back to a local
+// implementation is honest but weaker, so it is reported loudly.
+// ---------------------------------------------------------------------------
+let buildNotificationHeaders = null;
+let signerSource = 'unavailable';
+if (existsSync(`${NAJIKI_SRC}/notification-signature.ts`)) {
+  const mod = await import(pathToFileURL(`${NAJIKI_SRC}/notification-signature.ts`).href);
+  buildNotificationHeaders = mod.buildNotificationHeaders;
+  signerSource = 'najiki source';
+} else {
+  const ts = String(Date.now());
+  buildNotificationHeaders = (secret, payloadString, now = Date.now()) => ({
+    'Content-Type': 'application/json',
+    'X-Najiki-Notification': 'true',
+    'X-Najiki-Timestamp': String(now),
+    'X-Najiki-Signature': `t=${now},v=${createHmac('sha256', secret).update(`${now}.${payloadString}`).digest('hex')}`,
+  });
+}
+console.log(`\nSigner: ${signerSource}\n`);
+
+// ---------------------------------------------------------------------------
+// Database boundary stub
+// ---------------------------------------------------------------------------
+const db = { rpcCalls: [], selects: [], rpcHandlers: {} };
+
+function makeQuery(table) {
+  const q = {
+    table,
+    filters: {},
+    select(cols) { q._select = cols; return q; },
+    eq(k, v) { q.filters[k] = v; return q; },
+    maybeSingle() {
+      db.selects.push({ table, filters: { ...q.filters }, cols: q._select });
+      const h = db.rpcHandlers[`select:${table}`];
+      return Promise.resolve(h ? h(q.filters) : { data: null, error: null });
+    },
+  };
+  return q;
+}
+
+const fakeClient = {
+  schema() { return fakeClient; },
+  from(table) { return makeQuery(table); },
+  rpc(name, args) {
+    db.rpcCalls.push({ name, args });
+    const h = db.rpcHandlers[name];
+    if (!h) return Promise.resolve({ data: null, error: null });
+    return Promise.resolve(h(args));
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Module loading. @supabase/supabase-js is replaced so the route uses the fake
+// client; everything else is the real application source.
+// ---------------------------------------------------------------------------
+const stubUrl = pathToFileURL('/home/user/kunity-application-/test/lib/__stub-supabase.mjs').href;
+const { register } = await import('node:module');
+register(
+  'data:text/javascript,' +
+    encodeURIComponent(`
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === '@supabase/supabase-js') {
+    return { url: ${JSON.stringify(stubUrl)}, shortCircuit: true };
+  }
+  // Next's package has no "exports" map that Node's ESM resolver accepts for
+  // the extensionless specifier used in app source; point at the real file.
+  if (specifier === 'next/server') {
+    return { url: ${JSON.stringify(pathToFileURL('/home/user/kunity-application-/node_modules/next/server.js').href)}, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}`),
+  import.meta.url
+);
+
+globalThis.__FAKE_SUPABASE_CLIENT__ = fakeClient;
+
+const { POST } = await import('../app/api/webhooks/najiki/route.ts');
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function signedRequest(payload, opts = {}) {
+  const payloadString = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const headers = buildNotificationHeaders(opts.secret ?? SECRET, payloadString, opts.now);
+  const res = new Request('https://kunity.test/api/webhooks/najiki', {
+    method: 'POST',
+    headers,
+    body: payloadString,
+  });
+  return { req: res, payloadString };
+}
+
+/** A notification exactly as NaJiki's deliverPartnerWebhook builds it. */
+function najikiNotification(over = {}) {
+  return {
+    paymentIntentId: '11111111-1111-1111-1111-111111111111',
+    reference: 'SACCO-DEP-AB12CD34-0011223344',
+    status: 'success',
+    amount: 5000,
+    currency: 'UGX',
+    providerPaymentId: 'MM1234567890',
+    failureReason: null,
+    externalEntityId: 'member-1',
+    tenantId: 'tenant-uuid',
+    tenantCode: 'kun-sac',
+    paymentType: 'deposit',
+    paymentTypeCode: 'deposit',
+    metadata: {},
+    ...over,
+  };
+}
+
+function reset() {
+  db.rpcCalls = [];
+  db.selects = [];
+  db.rpcHandlers = {};
+}
+
+// ===========================================================================
+// 1. Signature verification (the gate on every path)
+// ===========================================================================
+console.log('--- 1. Signature verification ---');
+{
+  reset();
+  db.rpcHandlers['process_najiki_webhook'] = () => ({
+    data: { success: true, message: 'Success recorded. Journal entries created.', payment_request_id: 'pr-1' },
+    error: null,
+  });
+  db.rpcHandlers['select:payment_requests'] = () => ({
+    data: { amount: '5000.00', payment_type: 'deposit', internal_reference: 'PAY-DEP-1', organization_id: 'org-1', member_id: 'm-1', members: { first_name: 'Aminah', phone: '256772000111' } },
+    error: null,
+  });
+  const { req } = signedRequest(najikiNotification());
+  const res = await POST(req);
+  record('a correctly signed notification is accepted', res.status === 200, `status ${res.status}`);
+}
+
+{
+  reset();
+  const { req } = signedRequest(najikiNotification(), { secret: 'the_wrong_secret' });
+  const res = await POST(req);
+  record('a signature made with the wrong secret is rejected with 401', res.status === 401, `status ${res.status}`);
+}
+
+{
+  reset();
+  const { req } = signedRequest(najikiNotification());
+  const tampered = new Request(req.url, {
+    method: 'POST',
+    headers: req.headers,
+    body: req.headers.get('x-najiki-signature') ? JSON.stringify(najikiNotification({ amount: 999999 })) : '{}',
+  });
+  const res = await POST(tampered);
+  record('a body altered after signing is rejected with 401', res.status === 401, `status ${res.status}`);
+}
+
+{
+  reset();
+  const { req } = signedRequest(najikiNotification(), { now: Date.now() - 6 * 60 * 1000 });
+  const res = await POST(req);
+  record('a signature older than 5 minutes is rejected with 401 (replay)', res.status === 401, `status ${res.status}`);
+}
+
+{
+  reset();
+  const body = JSON.stringify(najikiNotification());
+  const headers = buildNotificationHeaders(SECRET, body, Date.now());
+  delete headers['X-Najiki-Signature'];
+  const res = await POST(new Request('https://kunity.test/api/webhooks/najiki', { method: 'POST', headers, body }));
+  record('a request with no signature header is rejected with 401', res.status === 401, `status ${res.status}`);
+}
+
+// ===========================================================================
+// 2. Field pickup: what the route reads off NaJiki's payload
+// ===========================================================================
+console.log('\n--- 2. Payload field pickup ---');
+{
+  reset();
+  let seen = null;
+  db.rpcHandlers['process_najiki_webhook'] = (args) => {
+    seen = args;
+    return { data: { success: true, message: 'Already processed' }, error: null };
+  };
+  const { req } = signedRequest(najikiNotification());
+  await POST(req);
+  record('`reference` reaches process_najiki_webhook', seen?.p_reference === 'SACCO-DEP-AB12CD34-0011223344', `got ${seen?.p_reference}`);
+  record('`amount` reaches process_najiki_webhook', seen?.p_amount === 5000, `got ${seen?.p_amount}`);
+  record('`paymentType` is picked up (not undefined)', seen?.p_payment_type === 'deposit', `got ${seen?.p_payment_type}`);
+  record('status is lower-cased before the RPC', seen?.p_status === 'success', `got ${seen?.p_status}`);
+}
+
+{
+  // NaJiki sends BOTH paymentType and paymentTypeCode. A payload carrying only
+  // paymentTypeCode must still resolve, because the legacy type omits paymentType.
+  reset();
+  let seen = null;
+  db.rpcHandlers['process_najiki_webhook'] = (args) => {
+    seen = args;
+    return { data: { success: true, message: 'Already processed' }, error: null };
+  };
+  const n = najikiNotification({ paymentType: undefined, paymentTypeCode: 'loan_repayment' });
+  const { req } = signedRequest(n);
+  await POST(req);
+  record('paymentTypeCode is used when paymentType is absent', seen?.p_payment_type === 'loan_repayment', `got ${seen?.p_payment_type}`);
+}
+
+{
+  // metadata.paymentTypeCode is the third fallback.
+  reset();
+  let seen = null;
+  db.rpcHandlers['process_najiki_webhook'] = (args) => {
+    seen = args;
+    return { data: { success: true, message: 'Already processed' }, error: null };
+  };
+  const n = najikiNotification({ paymentType: undefined, paymentTypeCode: undefined, metadata: { paymentTypeCode: 'loan_repayment' } });
+  const { req } = signedRequest(n);
+  await POST(req);
+  record('metadata.paymentTypeCode is used as the last fallback', seen?.p_payment_type === 'loan_repayment', `got ${seen?.p_payment_type}`);
+}
+
+// ===========================================================================
+// 3. Status handling
+// ===========================================================================
+console.log('\n--- 3. Status handling ---');
+{
+  reset();
+  let seen = null;
+  db.rpcHandlers['process_najiki_webhook'] = (args) => {
+    seen = args;
+    return { data: { success: true, message: 'Already processed' }, error: null };
+  };
+  const { req } = signedRequest(najikiNotification({ status: 'SUCCESS' }));
+  await POST(req);
+  record('an upper-cased status is normalised', seen?.p_status === 'success', `got ${seen?.p_status}`);
+}
+
+// ===========================================================================
+// 4. Error mapping — the retry contract with NaJiki
+// ===========================================================================
+console.log('\n--- 4. Error mapping (retry contract) ---');
+{
+  reset();
+  db.rpcHandlers['process_najiki_webhook'] = () => ({
+    data: { success: false, error: 'Unknown payment reference' },
+    error: null,
+  });
+  const { req } = signedRequest(najikiNotification());
+  const res = await POST(req);
+  // NaJiki treats 4xx as permanent. A create-response race must be retryable.
+  record('"Unknown payment reference" returns 503 so NaJiki retries', res.status === 503, `status ${res.status}`);
+}
+{
+  reset();
+  db.rpcHandlers['process_najiki_webhook'] = () => ({
+    data: { success: false, error: 'Amount mismatch: expected 100, got 999' },
+    error: null,
+  });
+  const { req } = signedRequest(najikiNotification());
+  const res = await POST(req);
+  record('a business rejection returns 409 (permanent, not retried)', res.status === 409, `status ${res.status}`);
+}
+
+// ===========================================================================
+// 5. SMS delivery updates share the endpoint
+// ===========================================================================
+console.log('\n--- 5. SMS delivery updates ---');
+{
+  reset();
+  db.rpcHandlers['select:wallet_transactions'] = () => ({ data: null, error: null });
+  const { req } = signedRequest({ eventType: 'SMS_DELIVERY_UPDATE', reference: 'SMS-1', smsId: 'sms-1', status: 'delivered' });
+  const res = await POST(req);
+  const body = await res.json();
+  record('an SMS delivery update is acknowledged, not treated as a payment', res.status === 200 && body.eventType === 'SMS_DELIVERY_UPDATE', `status ${res.status}`);
+  record('an SMS delivery update does not reach the payment RPC', db.rpcCalls.length === 0, `${db.rpcCalls.length} rpc calls`);
+}
+
+// ===========================================================================
+// 6. LOAN REPAYMENT — the path that used to drop money
+// ===========================================================================
+console.log('\n--- 6. Loan repayment end to end ---');
+{
+  reset();
+  let seen = null;
+  db.rpcHandlers['process_najiki_webhook'] = (args) => {
+    seen = args;
+    return {
+      data: { success: true, message: 'Success recorded. Journal entries created.', payment_request_id: 'pr-loan-1' },
+      error: null,
+    };
+  };
+  db.rpcHandlers['select:payment_requests'] = () => ({
+    data: { amount: '400.00', payment_type: 'loan_repayment', internal_reference: 'PAY-LR-1', organization_id: 'org-1', member_id: 'm-1', members: { first_name: 'Aminah', phone: '256772000111' } },
+    error: null,
+  });
+  const { req } = signedRequest(najikiNotification({ paymentType: 'loan_repayment', paymentTypeCode: 'loan_repayment', amount: 400 }));
+  const res = await POST(req);
+  record('a loan repayment is accepted (200), not held for review', res.status === 200, `status ${res.status}`);
+  record('it reaches the ledger RPC with type loan_repayment', seen?.p_payment_type === 'loan_repayment', `got ${seen?.p_payment_type}`);
+}
+
+// ===========================================================================
+// 7. No reference and no entity id
+// ===========================================================================
+console.log('\n--- 7. Unaddressable notification ---');
+{
+  reset();
+  const { req } = signedRequest(najikiNotification({ reference: undefined, externalEntityId: undefined }));
+  const res = await POST(req);
+  record('a notification with neither reference nor externalEntityId is 400', res.status === 400, `status ${res.status}`);
+}
+
+// ---------------------------------------------------------------------------
+const passed = results.filter((r) => r.pass).length;
+const total = results.length;
+console.log(`\n${passed}/${total} passed`);
+if (signerSource !== 'najiki source') {
+  console.log('⚠️  NaJiki source was unavailable; signature cases used a local signer.');
+}
+process.exit(passed === total ? 0 : 1);

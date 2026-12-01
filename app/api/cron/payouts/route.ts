@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
-import { dispatchPendingPayouts } from '@/lib/payments/payout-dispatcher';
+import { dispatchPendingPayouts, reconcileUnconfirmedPayouts } from '@/lib/payments/payout-dispatcher';
 
 /**
  * Withdrawal payout worker.
@@ -57,16 +58,12 @@ function authorized(req: NextRequest): boolean {
   const header = req.headers.get('authorization') || '';
   const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
 
-  const a = Buffer.from(provided);
-  const b = Buffer.from(secret);
-  if (a.length !== b.length) return false;
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const crypto = require('crypto') as typeof import('crypto');
-    return crypto.timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
+  // Constant-time comparison over fixed-length digests. Comparing the raw
+  // buffers would leak the secret's length, and would also require equal-length
+  // buffers; hashing both first makes every comparison the same length.
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(secret).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 async function run(req: NextRequest) {
@@ -113,8 +110,14 @@ async function run(req: NextRequest) {
   const all: any[] = [];
   for (const orgId of orgIds) {
     try {
+      // Drain the sendable queue first, then resolve anything left unconfirmed.
+      // Order matters: a row parked by THIS run's ambiguous send is too recent
+      // to poll, so it is not immediately re-read in the same pass.
       const outcomes = await dispatchPendingPayouts({ db: supabaseAdmin }, orgId, perOrg);
       all.push(...outcomes);
+
+      const reconciled = await reconcileUnconfirmedPayouts({ db: supabaseAdmin }, orgId, perOrg);
+      all.push(...reconciled);
     } catch (err: any) {
       // One bad organization must not stop the others.
       console.error(`[cron/payouts] organization ${orgId} failed:`, err);
@@ -125,6 +128,7 @@ async function run(req: NextRequest) {
   const sent = all.filter((o) => o.outcome === 'sent').length;
   const failed = all.filter((o) => o.outcome === 'failed').length;
   const retry = all.filter((o) => o.outcome === 'retry').length;
+
 
   return NextResponse.json({
     success: true,

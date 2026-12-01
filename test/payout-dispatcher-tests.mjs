@@ -20,6 +20,7 @@ const {
   claimNextPayout,
   settlePayout,
   dispatchPendingPayouts,
+  reconcileUnconfirmedPayouts,
 } = await import('../lib/payments/payout-dispatcher.ts');
 
 const results = [];
@@ -40,6 +41,7 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
     const api = {
       select: () => api,
       eq: (col, val) => { filter[col] = val; return api; },
+      is: (col, val) => { filter[col] = val; return api; },
       in: () => api,
       order: () => api,
       limit: () => api,
@@ -49,25 +51,28 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
         const hit = state.payouts.find((p) => Object.entries(filter).every(([k, v]) => p[k] === v));
         return { data: hit ? { ...hit } : null, error: null };
       },
-      update: (patch) => ({
-        eq: (col, val) => ({
-          eq: (col2, val2) => {
-            const idx = state.payouts.findIndex((p) => p[col] === val && p[col2] === val2);
-            if (idx === -1) return { select: () => ({ maybeSingle: async () => ({ data: null }) }) };
-            log.updates.push({ table, patch, match: { [col]: val, [col2]: val2 } });
-            Object.assign(state.payouts[idx], patch);
-            return { select: () => ({ maybeSingle: async () => ({ data: { ...state.payouts[idx] } }) }) };
-          },
-          then: (resolve) => {
-            const idx = state.payouts.findIndex((p) => p[col] === val);
-            if (idx !== -1) {
-              log.updates.push({ table, patch, match: { [col]: val } });
-              Object.assign(state.payouts[idx], patch);
-            }
-            return Promise.resolve({ error: null }).then(resolve);
-          },
-        }),
-      }),
+      // Filter-accumulating update chain. Supports eq (equality) and is (null
+      // test), which is what the claim condition and the reconciliation query
+      // actually use.
+      update: (patch) => {
+        const filters = [];
+        const apply = () => {
+          const idx = state.payouts.findIndex((p) =>
+            filters.every(([col, val]) => (val === null ? p[col] === null || p[col] === undefined : p[col] === val))
+          );
+          if (idx === -1) return null;
+          log.updates.push({ table, patch, match: Object.fromEntries(filters) });
+          Object.assign(state.payouts[idx], patch);
+          return { ...state.payouts[idx] };
+        };
+        const chain = {
+          eq: (col, val) => { filters.push([col, val]); return chain; },
+          is: (col, val) => { filters.push([col, val]); return chain; },
+          select: () => ({ maybeSingle: async () => ({ data: apply(), error: null }) }),
+          then: (resolve) => { apply(); return Promise.resolve({ error: null }).then(resolve); },
+        };
+        return chain;
+      },
       then: (resolve) => Promise.resolve({ data: state.payouts, error: null }).then(resolve),
     };
     return api;
@@ -173,8 +178,11 @@ console.log('\n== 4. an ambiguous send is NEVER reversed and NEVER marked failed
   record('outcome is retry, not failed', out.outcome === 'retry', out.outcome);
   record('no reversal RPC is called', db.log.rpc.length === 0);
   record('the row is NOT marked failed', db.state.payouts[0].status !== 'failed', db.state.payouts[0].status);
-  record('the row goes back to pending for reconciliation',
-    db.state.payouts[0].status === 'pending', db.state.payouts[0].status);
+  // REGRESSION GUARD. This used to park the row in 'pending', which is the
+  // claimable state — so the very next worker run claimed it and sent it again.
+  // For an ambiguous send that is a double payment. 'sending' is not claimable.
+  record('the row is parked OUTSIDE the claimable state (regression: pending caused a resend)',
+    db.state.payouts[0].status === 'sending', db.state.payouts[0].status);
   record('it is flagged unconfirmed',
     String(db.state.payouts[0].failure_reason).includes('unconfirmed'),
     String(db.state.payouts[0].failure_reason));
@@ -246,6 +254,171 @@ console.log('\n== 8. a missing tenant mapping stops the payout without losing it
     db.state.payouts[0].status === 'pending', db.state.payouts[0].status);
   record('the message explains what to configure',
     /tenant/i.test(outcomes[0].message), outcomes[0].message);
+}
+
+console.log('\n== 9. an unconfirmed payout is NOT re-claimable (double-payment guard) ==');
+{
+  // The row left by an ambiguous send, exactly as settlePayout leaves it.
+  const parked = baseRow({
+    status: 'sending',
+    failure_reason: 'unconfirmed:awaiting_reconciliation',
+    provider_ref: 'NJK-REF-1',
+  });
+  {
+    const db = makeDb({ payouts: [{ ...parked }] });
+    const claimed = await claimNextPayout(db, 'org-1');
+    record('a parked unconfirmed row cannot be claimed', claimed === null,
+      claimed ? `claimed ${claimed.id}` : 'null');
+  }
+  {
+    // Even if the status were somehow 'pending' again, the reconciliation
+    // marker must still make it unclaimable.
+    const db = makeDb({ payouts: [{ ...parked, status: 'pending' }] });
+    const claimed = await claimNextPayout(db, 'org-1');
+    record('a pending row carrying the reconciliation marker cannot be claimed', claimed === null,
+      claimed ? `claimed ${claimed.id}` : 'null');
+  }
+}
+
+console.log('\n== 10. reconciliation drives a parked payout to a terminal state ==');
+{
+  const parked = baseRow({
+    status: 'sending',
+    failure_reason: 'unconfirmed:awaiting_reconciliation',
+    provider_ref: 'NJK-REF-1',
+    updated_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+  });
+
+  {
+    const db = makeDb({ payouts: [{ ...parked }] });
+    const out = await reconcileUnconfirmedPayouts(
+      {
+        db,
+        statusFetcher: async () => ({
+          ok: true, ambiguous: false, status: 'success', payoutId: 'np-1',
+          reference: 'NJK-REF-1', providerPayoutId: 'PP9', amount: 5000,
+          currency: 'UGX', failureReason: null, fundingStatus: 'backed',
+          httpStatus: 200, raw: {},
+        }),
+      },
+      'org-1', 5, 60_000
+    );
+    record('NaJiki success reconciles the row to sent', out[0].outcome === 'sent', out[0].outcome);
+    record('the row is now sent', db.state.payouts[0].status === 'sent', db.state.payouts[0].status);
+    record('the reconciliation marker is cleared',
+      !db.state.payouts[0].failure_reason, String(db.state.payouts[0].failure_reason));
+    record('nothing is reversed on success', db.log.rpc.length === 0, `${db.log.rpc.length} rpc calls`);
+  }
+
+  {
+    const db = makeDb({ payouts: [{ ...parked }], rpcResult: { reversed: true } });
+    const out = await reconcileUnconfirmedPayouts(
+      {
+        db,
+        statusFetcher: async () => ({
+          ok: false, ambiguous: false, status: 'failed', payoutId: 'np-1',
+          reference: 'NJK-REF-1', providerPayoutId: null, amount: 5000,
+          currency: 'UGX', failureReason: 'insufficient funds at provider',
+          fundingStatus: null, httpStatus: 200, raw: {},
+        }),
+      },
+      'org-1', 5, 60_000
+    );
+    record('NaJiki failure reconciles to failed', out[0].outcome === 'failed', out[0].outcome);
+    record('the member debit is reversed exactly once',
+      db.log.rpc.filter((c) => c.fn === 'reverse_failed_payout').length === 1,
+      `${db.log.rpc.length} rpc calls`);
+  }
+
+  {
+    // Still in flight: the row must stay parked, not be reversed.
+    const db = makeDb({ payouts: [{ ...parked }] });
+    const out = await reconcileUnconfirmedPayouts(
+      {
+        db,
+        statusFetcher: async () => ({
+          ok: false, ambiguous: true, status: 'processing', payoutId: 'np-1',
+          reference: 'NJK-REF-1', providerPayoutId: null, amount: 5000,
+          currency: 'UGX', failureReason: null, fundingStatus: null,
+          httpStatus: 200, raw: {},
+        }),
+      },
+      'org-1', 5, 60_000
+    );
+    record('a still-processing payout stays parked', out[0].outcome === 'retry', out[0].outcome);
+    record('a still-processing payout is not reversed', db.log.rpc.length === 0, `${db.log.rpc.length} rpc calls`);
+    record('the row stays unconfirmed', db.state.payouts[0].status === 'sending', db.state.payouts[0].status);
+  }
+
+  {
+    // Too recent to poll.
+    const fresh = baseRow({
+      status: 'sending',
+      failure_reason: 'unconfirmed:awaiting_reconciliation',
+      provider_ref: 'NJK-REF-1',
+      updated_at: new Date().toISOString(),
+    });
+    const db = makeDb({ payouts: [{ ...fresh }] });
+    let polled = false;
+    const out = await reconcileUnconfirmedPayouts(
+      { db, statusFetcher: async () => { polled = true; throw new Error('must not poll'); } },
+      'org-1', 5, 60_000
+    );
+    record('a just-sent payout is not polled yet', polled === false);
+    record('it stays in the queue', out[0].outcome === 'retry', out[0].outcome);
+  }
+
+  {
+    // No reference recorded: cannot poll, must not reverse.
+    const db = makeDb({ payouts: [{ ...parked, provider_ref: null }] });
+    let polled = false;
+    const out = await reconcileUnconfirmedPayouts(
+      { db, statusFetcher: async () => { polled = true; throw new Error('must not poll'); } },
+      'org-1', 5, 60_000
+    );
+    record('without a NaJiki reference it is not polled', polled === false);
+    record('without a reference the debit is NOT reversed', db.log.rpc.length === 0, `${db.log.rpc.length} rpc calls`);
+  }
+}
+
+console.log('\n== 11. NaJiki idempotency replays are not mistaken for rejections ==');
+{
+  // sendPayout must translate the two replay codes into opposite outcomes.
+  const { sendPayout } = await import('../lib/payments/najiki-payout.ts');
+  process.env.NAJIKI_API_URL = 'https://najiki.test';
+  process.env.NAJIKI_API_KEY = 'test-key';
+
+  const req = {
+    tenantCode: 'kun-sac', amount: 5000, currency: 'UGX',
+    phoneNumber: '0772123456', idempotencyKey: 'kunity-payout-payout-1',
+    externalEntityId: 'member-1', reasonCode: 'savings_withdrawal',
+    description: 'SACCO withdrawal', metadata: {},
+  };
+  const realFetch = globalThis.fetch;
+
+  {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      error: 'already in flight', code: 'PAYOUT_IDEMPOTENCY_AMBIGUOUS',
+      ambiguous: true, duplicate: true, reference: 'NJK-REF-1', status: 'processing',
+    }), { status: 409, headers: { 'content-type': 'application/json' } });
+    const r = await sendPayout(req);
+    record('a replay with AMBIGUOUS stays ambiguous', r.ambiguous === true, `ambiguous=${r.ambiguous}`);
+    record('a replay with AMBIGUOUS is never reported as failed', r.status !== 'failed', r.status);
+    record('the replay is flagged as a duplicate', r.duplicate === true);
+  }
+
+  {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      error: 'key spent', code: 'PAYOUT_IDEMPOTENCY_SPENT',
+      duplicate: true, reference: 'NJK-REF-1', status: 'failed',
+      failureReason: 'provider rejected',
+    }), { status: 409, headers: { 'content-type': 'application/json' } });
+    const r = await sendPayout(req);
+    record('a replay with SPENT maps to failed', r.status === 'failed', r.status);
+    record('a SPENT replay is not ambiguous', r.ambiguous === false, `ambiguous=${r.ambiguous}`);
+  }
+
+  globalThis.fetch = realFetch;
 }
 
 console.log(`\n${results.filter((r) => r.pass).length}/${results.length} passed`);

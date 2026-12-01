@@ -22,7 +22,7 @@
 // cash they never received.
 // ============================================================================
 
-import { sendPayout, mapPayoutStatus, type PayoutResult } from './najiki-payout';
+import { sendPayout, fetchPayoutStatus, mapPayoutStatus, type PayoutResult } from './najiki-payout';
 import { resolveNajikiTenantCode } from './tenant-code';
 
 export interface PayoutRow {
@@ -41,6 +41,8 @@ export interface PayoutRow {
 export interface DispatcherDeps {
   /** service-role client bound to the kunity schema. */
   db: any;
+  /** Optional override for the reconciliation read, mostly for tests. */
+  statusFetcher?: (reference: string) => Promise<PayoutResult>;
   /** Optional override, mostly for tests. */
   sender?: (req: {
     tenantCode: string;
@@ -78,9 +80,19 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
     .eq('organization_id', organizationId)
     .eq('status', 'pending')
     .order('created_at', { ascending: true })
-    .limit(5);
+    .limit(25);
 
   if (error || !candidates?.length) return null;
+
+  // A row left behind by an ambiguous send MUST NOT be claimed again: the
+  // previous request may have paid the member, and a second send pays them
+  // twice. Two independent guards stop that:
+  //   • settlePayout parks such a row in status 'sending', not 'pending', and
+  //     'sending' is not claimable;
+  //   • the claim UPDATE additionally requires failure_reason IS NULL.
+  // The second guard matters because NaJiki can also report a replay while the
+  // row is still 'pending', and because fetch-then-update is not atomic across
+  // the candidate filter.
 
   for (const candidate of candidates) {
     const { data: claimed } = await db
@@ -94,6 +106,11 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
       })
       .eq('id', candidate.id)
       .eq('status', 'pending') // the actual claim condition
+      // Belt-and-braces for the guard below: even a row parked in 'pending'
+      // with a reconciliation marker is never claimable. Written as a plain
+      // column filter rather than .or(), because the marker contains a colon
+      // and PostgREST's `or=(...)` grammar treats that as a delimiter.
+      .is('failure_reason', null)
       .select('*')
       .maybeSingle();
 
@@ -172,11 +189,15 @@ export async function settlePayout(
   // Note the queue has no 'unconfirmed' state, and adding one would mean
   // changing the status CHECK constraint on a table that is already live. The
   // pending + reason pair is unambiguous to any reader and needs no migration.
+  // Status stays 'sending', NOT 'pending'. 'pending' is the claimable state, so
+  // putting an ambiguous payout back there means the very next worker run picks
+  // it up and sends it again. 'sending' is not claimable, so the row parks until
+  // reconciliation resolves it against NaJiki.
   await db
     .schema('kunity')
     .from('withdrawal_payouts')
     .update({
-      status: 'pending',
+      status: 'sending',
       provider: 'najiki',
       provider_ref: result.providerPayoutId || result.reference,
       attempts: 1,
@@ -269,6 +290,139 @@ export async function dispatchPendingPayouts(
     });
 
     outcomes.push(await settlePayout(db, row, result));
+  }
+
+  return outcomes;
+}
+
+/**
+ * How long a payout may sit unconfirmed before it is polled.
+ *
+ * A payout is reconciled out of order by a timer rather than immediately,
+ * because the money really can still be in flight; polling immediately mostly
+ * returns "processing" and burns NaJiki's status rate limit.
+ */
+export const RECONCILE_AFTER_MS = 2 * 60 * 1000;
+
+/**
+ * Resolve payouts whose send outcome was unknown.
+ *
+ * This is the other half of the ambiguity policy. Leaving an unconfirmed payout
+ * unclaimed prevents a double payment, but on its own it means the member is
+ * debited and never paid, with nothing that ever notices. This polls NaJiki and
+ * drives the row to a terminal state:
+ *
+ *   success -> 'sent'    (nothing to reverse; the money left)
+ *   failed  -> 'failed'  (reverse the member's debit, exactly once)
+ *   anything else        -> leave parked, try again next run
+ *
+ * The reversal is the safe direction: it runs only on an explicit NaJiki
+ * `failed`, never on a timeout.
+ */
+export async function reconcileUnconfirmedPayouts(
+  deps: DispatcherDeps,
+  organizationId: string,
+  max = 10,
+  olderThanMs = RECONCILE_AFTER_MS
+): Promise<PayoutOutcome[]> {
+  const { db } = deps;
+  const statusFetcher = deps.statusFetcher ?? fetchPayoutStatus;
+  const outcomes: PayoutOutcome[] = [];
+
+  const { data: rows, error } = await db
+    .schema('kunity')
+    .from('withdrawal_payouts')
+    .select('*')
+    .eq('organization_id', organizationId)
+    .eq('status', 'sending')
+    .eq('failure_reason', 'unconfirmed:awaiting_reconciliation')
+    .order('updated_at', { ascending: true })
+    .limit(max);
+
+  if (error || !rows?.length) return outcomes;
+
+  const cutoff = Date.now() - olderThanMs;
+
+  for (const row of rows as PayoutRow[]) {
+    const updatedAt = (row as any).updated_at ? Date.parse((row as any).updated_at) : 0;
+    if (Number.isFinite(updatedAt) && updatedAt > cutoff) {
+      outcomes.push({
+        payoutId: row.id,
+        reference: (row as any).provider_ref ?? null,
+        outcome: 'retry',
+        reversed: false,
+        message: 'Too recent to poll; leaving it in flight.',
+      });
+      continue;
+    }
+
+    // Reconciliation needs NaJiki's reference, not our idempotency key.
+    const reference = (row as any).provider_ref;
+    if (!reference) {
+      outcomes.push({
+        payoutId: row.id,
+        reference: null,
+        outcome: 'retry',
+        reversed: false,
+        message: 'No NaJiki reference recorded; cannot reconcile. Reversal was NOT attempted.',
+      });
+      continue;
+    }
+
+    const state = await statusFetcher(reference);
+
+    if (state.status === 'success') {
+      await db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          status: 'sent',
+          provider_ref: state.providerPayoutId || reference,
+          sent_at: new Date().toISOString(),
+          failure_reason: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id);
+
+      outcomes.push({
+        payoutId: row.id,
+        reference: state.reference,
+        outcome: 'sent',
+        reversed: false,
+        message: 'Reconciled: NaJiki confirmed the payout succeeded.',
+      });
+      continue;
+    }
+
+    if (state.status === 'failed') {
+      const { error: revErr, data: reversal } = await db.schema('kunity').rpc('reverse_failed_payout', {
+        p_payout_id: row.id,
+        p_reason: (state.failureReason || 'NaJiki reports the payout failed').slice(0, 200),
+        p_provider: 'najiki',
+        p_provider_ref: state.providerPayoutId || reference,
+      });
+      const reversed = !revErr && reversal?.reversed === true;
+
+      outcomes.push({
+        payoutId: row.id,
+        reference: state.reference,
+        outcome: reversed ? 'failed' : 'retry',
+        reversed,
+        message: reversed
+          ? `Reconciled: payout failed, member's debit reversed (${state.failureReason || 'no reason given'})`
+          : `Reconciled as failed but the reversal FAILED: ${revErr?.message ?? 'unknown'}. Manual correction required.`,
+      });
+      continue;
+    }
+
+    // Still pending/processing, or NaJiki could not be reached. Park it again.
+    outcomes.push({
+      payoutId: row.id,
+      reference: state.reference,
+      outcome: 'retry',
+      reversed: false,
+      message: `Still unconfirmed (${state.status}${state.error ? `: ${state.error}` : ''}); will poll again.`,
+    });
   }
 
   return outcomes;

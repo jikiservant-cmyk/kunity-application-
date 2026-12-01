@@ -250,6 +250,47 @@ export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
     raw: body,
   };
 
+  // ---- Idempotency replay -------------------------------------------------
+  //
+  // NaJiki answers a repeated idempotencyKey with 409 + a `code`, and the two
+  // codes mean OPPOSITE things. Treating both as "rejected" is a double-payment
+  // bug: the dispatcher reverses the member's debit on a rejection, and for an
+  // already-paid withdrawal that hands the money back for money that has
+  // already left. So the replay is resolved to its true state here, before the
+  // caller ever sees it as a failure.
+  const code = typeof body.code === 'string' ? body.code : null;
+  const isDuplicate = body.duplicate === true || code === 'PAYOUT_IDEMPOTENCY_AMBIGUOUS' || code === 'PAYOUT_IDEMPOTENCY_SPENT';
+
+  if (isDuplicate) {
+    result.duplicate = true;
+    result.duplicateCode = code;
+
+    if (code === 'PAYOUT_IDEMPOTENCY_SPENT' || status === 'failed') {
+      // The earlier attempt definitively failed and was already reversed on
+      // NaJiki's side. Terminal: do NOT reverse again here (the reversal RPC is
+      // idempotent, so it is safe, but the row must end up 'failed' with its
+      // reason, not 'pending' forever).
+      result.ok = false;
+      result.ambiguous = false;
+      result.status = 'failed';
+      result.failureReason = (body.failureReason as string) ?? null;
+      result.error = `NaJiki reports this payout key is spent (the earlier attempt failed and was reversed): ${
+        result.failureReason || 'no reason given'
+      }`;
+      return result;
+    }
+
+    // AMBIGUOUS (or success): the first attempt may already have paid the
+    // member. Terminal for this key — reconciling is safe, sending is not.
+    result.ok = false;
+    result.ambiguous = true;
+    result.status = (['pending', 'processing'].includes(status) ? status : 'pending') as PayoutStatus;
+    result.error =
+      'NaJiki reports this withdrawal is already in flight with an unconfirmed outcome. ' +
+      'It must be reconciled against NaJiki, never sent again.';
+    return result;
+  }
+
   if (!result.ok) {
     result.error =
       (body.error as string) ||
@@ -296,5 +337,78 @@ function buildPayoutResult(seed: Partial<PayoutResult>): PayoutResult {
     httpStatus: 0,
     raw: null,
     ...seed,
+  };
+}
+
+/**
+ * Fetch the authoritative state of a payout we already sent.
+ *
+ * WHY THIS IS NEEDED
+ *
+ *   An ambiguous send parks the queue row in status 'sending' with
+ *   'unconfirmed:awaiting_reconciliation'. Nothing else can move it: NaJiki
+ *   emits no payout webhook (unlike payments), and the row is deliberately not
+ *   claimable, because re-sending is how a member gets paid twice. Without a
+ *   poll, "awaiting reconciliation" means "stuck forever, and the member's money
+ *   sits in limbo".
+ *
+ *   NaJiki's GET /api/payouts/:reference resolves any non-terminal payout
+ *   against the provider before answering (reconcileSinglePayoutById), so one
+ *   call returns either a terminal state or a genuinely-still-in-flight one.
+ *
+ * `reference` is NaJiki's own reference (NJK-…), never our idempotency key —
+ * the endpoint looks the row up by reference and 404s on anything else.
+ */
+export async function fetchPayoutStatus(reference: string): Promise<PayoutResult> {
+  const base = buildPayoutResult({ status: 'unknown', httpStatus: 0 });
+
+  const apiUrl = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
+  const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
+  if (!apiUrl || !apiKey) {
+    return { ...base, error: 'NAJIKI_API_URL / NAJIKI_API_KEY are not configured; cannot reconcile' };
+  }
+  if (!reference) {
+    return { ...base, error: 'A NaJiki payout reference is required to reconcile' };
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${apiUrl}/api/payouts/${encodeURIComponent(reference)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error: unknown) {
+    // A reconciliation read is safe to repeat, so a transport failure is NOT
+    // ambiguous here — it simply tells us nothing yet.
+    const message = error instanceof Error ? error.message : String(error);
+    return { ...base, error: `NaJiki payout status request failed: ${message}` };
+  }
+
+  const text = await response.text();
+  let body: Record<string, unknown> = {};
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    return { ...base, httpStatus: response.status, error: `NaJiki returned non-JSON payout status (HTTP ${response.status})` };
+  }
+
+  const status = String(body.status ?? '').toLowerCase();
+  return {
+    ok: response.ok && status === 'success',
+    ambiguous: body.ambiguous === true,
+    status: (['pending', 'processing', 'success', 'failed'].includes(status)
+      ? (status as PayoutStatus)
+      : 'unknown'),
+    payoutId: (body.payoutId as string) ?? null,
+    reference: (body.reference as string) ?? reference,
+    providerPayoutId: (body.providerPayoutId as string) ?? null,
+    amount: Number(body.amount ?? 0),
+    currency: String(body.currency ?? 'UGX'),
+    failureReason: (body.failureReason as string) ?? null,
+    fundingStatus: (body.fundingStatus as string) ?? null,
+    httpStatus: response.status,
+    raw: body,
+    ...(response.ok ? {} : { error: (body.error as string) || `HTTP ${response.status}` }),
   };
 }

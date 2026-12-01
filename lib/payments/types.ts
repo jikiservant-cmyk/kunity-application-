@@ -44,6 +44,19 @@ export interface PayoutResult {
   httpStatus: number;
   raw: unknown;
   error?: string;
+  /**
+   * NaJiki-reported duplicate: this idempotencyKey has been seen before and is
+   * being resolved to its existing payout instead of sending new money.
+   *
+   * `code` is NaJiki's own discriminator, and the two values mean opposite
+   * things to us:
+   *   PAYOUT_IDEMPOTENCY_AMBIGUOUS — the earlier attempt may already have paid
+   *     the member. TERMINAL: reconcile, never send again.
+   *   PAYOUT_IDEMPOTENCY_SPENT — the earlier attempt definitively failed and its
+   *     debit was reversed. A genuine retry needs a NEW key; this one is spent.
+   */
+  duplicate?: boolean;
+  duplicateCode?: string | null;
 }
 
 export interface PaymentProvider {

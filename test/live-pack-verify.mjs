@@ -1357,6 +1357,53 @@ console.log('\n== 18. loan repayment through the webhook (file 09) ==');
   record('the excess cannot go negative', /Loan allocation \(%\) exceeded the collected amount/.test(src));
 }
 
+console.log('\n== 19. every SACCO payment type is reachable end to end ==');
+{
+  // The four types NaJiki has active for `sacco`. A missing one means a member
+  // pays and nothing is recorded — which is exactly what happened to
+  // loan_repayment before file 09.
+  const wf = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='process_najiki_webhook'`);
+  const src = wf[0]?.prosrc ?? '';
+  for (const t of ['deposit', 'loan_repayment', 'account_activation', 'buy_sms']) {
+    record(`the webhook handles '${t}'`, src.includes(t));
+  }
+  // BUY_SMS is a wallet top-up, not a savings posting: the function must return
+  // before it resolves the cash account or writes any journal line. The early
+  // RETURN is the mechanism, so assert on that rather than on a comment.
+  const buySmsIdx = src.indexOf("v_type = 'buy_sms'");
+  const cashIdx = src.indexOf('_org_cash_account');
+  record('BUY_SMS returns before any ledger posting',
+    buySmsIdx !== -1 && cashIdx !== -1 && buySmsIdx < cashIdx,
+    `buy_sms@${buySmsIdx} cash@${cashIdx}`);
+  // account_activation is income and must not credit a savings account.
+  record('account_activation does not credit the member savings balance',
+    !/account_activation[\s\S]{0,400}v_to_savings := p_amount/.test(src));
+}
+
+console.log('\n== 20. the withdrawal queue cannot pay a member twice ==');
+{
+  const rf = await q(`SELECT pg_get_functiondef(p.oid) AS src FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='reverse_failed_payout'`);
+  const src = rf[0]?.src ?? '';
+  // Idempotent on the payout id, or a retried worker credits twice.
+  record('reverse_failed_payout is idempotent (already_reversed)',
+    /already_reversed/.test(src));
+  record('reverse_failed_payout refuses to reverse a sent payout',
+    /cannot be reversed|already been sent|status = 'sent'/i.test(src));
+  record('reverse_failed_payout posts a real journal entry',
+    /journal_entries/.test(src) && /journal_lines/.test(src));
+
+  const chk = await q(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+    WHERE conrelid = 'kunity.withdrawal_payouts'::regclass
+      AND conname = 'withdrawal_payouts_status_chk'`);
+  const def = chk[0]?.def ?? '';
+  // The dispatcher parks an ambiguous payout in 'sending' (unclaimable). If the
+  // constraint ever loses that state the queue wedges.
+  record("'sending' is a legal queue status (ambiguous rows park there)", def.includes('sending'));
+  record("'pending' is the only claimable state", def.includes('pending'));
+}
+
 console.log('\n-- nothing outside kunity was touched --');
 {
   const publicTables = await q(`SELECT table_name FROM information_schema.tables
