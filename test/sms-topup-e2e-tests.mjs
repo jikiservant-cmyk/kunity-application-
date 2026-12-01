@@ -195,7 +195,7 @@ console.log('Purchase: request payment');
   assert.equal(call0.externalEntityId, TENANT);
   assert.equal(call0.amount, 10000, 'price comes from the DB rate, not the client');
   assert.equal(call0.currency, 'UGX');
-  assert.equal(call0.phoneNumber, '+256772123456');
+  assert.equal(call0.phoneNumber, '256772123456');
   assert.match(call0.idempotencyKey, /^PAY-SMS-/);
   assert.equal(call0.metadata.reference, call0.idempotencyKey, 'NaJiki must echo the pre-written local reference in callback metadata');
   assert.equal(call0.metadata.paymentTypeCode, 'BUY_SMS');

@@ -65,7 +65,7 @@ await check('Kunity sends the exact NaJiki create-payment contract', async () =>
   assert.equal(sent.tenantCode, TENANT_CODE, 'NaJiki resolves tenants by code, not by uuid');
   assert.equal(sent.amount, 10000, '200 credits at the DB rate of UGX 50 is UGX 10,000, server-side');
   assert.equal(sent.currency, 'UGX');
-  assert.equal(sent.phoneNumber, '+256772123456');
+  assert.equal(sent.phoneNumber, '256772123456');
   assert.ok(sent.idempotencyKey.length >= 8);
   assert.equal(sent.metadata.paymentTypeCode, 'BUY_SMS', 'NaJiki echoes only metadata, never a top-level paymentType');
   assert.equal(sent.metadata.reference, sent.idempotencyKey);

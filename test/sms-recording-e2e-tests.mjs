@@ -15,6 +15,7 @@ const state = {
   debits: [],            // debit_sms_wallet calls
   refunds: [],           // refund_sms_wallet calls
   najikiRequests: [],    // what NaJiki received
+  tenantCode: 'sacco-a', // '' simulates a SACCO with no NaJiki tenant mapping
 };
 
 const server = http.createServer(async (req, res) => {
@@ -36,10 +37,22 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Supabase REST
+  // NaJiki tenant-code resolution (lib/payments/tenant-code.ts) checks these two
+  // BEFORE public.tenants. absent rows are what a SACCO with no override looks like.
+  if (url.pathname === '/rest/v1/org_settings') {
+    return json(200, wantsObject ? null : []);
+  }
+  if (url.pathname === '/rest/v1/organizations') {
+    return json(200, wantsObject ? null : []);
+  }
   if (url.pathname === '/rest/v1/tenants') {
     const sel = url.searchParams.get('select');
     if (sel === 'application_id') return json(200, wantsObject ? { application_id: 'app-1' } : [{ application_id: 'app-1' }]);
     if (sel === 'code') return json(200, wantsObject ? { code: 'sacco-a' } : [{ code: 'sacco-a' }]);
+    if (sel === 'code,is_active') {
+      if (!state.tenantCode) return json(200, wantsObject ? null : []);
+      return json(200, wantsObject ? { code: state.tenantCode, is_active: true } : [{ code: state.tenantCode, is_active: true }]);
+    }
     if (sel === 'id,application_id') return json(200, [{ id: 't-1' }]);
   }
   if (req.method === 'GET' && url.pathname === '/rest/v1/wallets') {
@@ -155,6 +168,19 @@ await check('NaJiki contract: idempotency key in header and body, no sender over
   assert.equal(req.body.idempotencyKey, 'welcome-contract-key-1');
   assert.equal('from' in req.body, false, 'sender must not be overridden with the application code');
   assert.equal(req.body.to, '+256772123456');
+});
+
+await check('unresolvable NaJiki tenant: refused BEFORE any debit (no silent charge)', async () => {
+  state.inserts = []; state.debits = []; state.refunds = []; state.najikiRequests = []; state.balance = 5000; state.najikiMode = 'ok';
+  state.tenantCode = '';   // the SACCO has no NaJiki tenant mapping
+  const r = await send();
+  state.tenantCode = 'sacco-a';
+  assert.equal(r.success, false);
+  assert.match(r.error, /Gateway configuration missing/);
+  // The whole point: the wallet must not be touched when nothing can be sent.
+  assert.equal(state.debits.length, 0, 'no debit may occur when dispatch is impossible');
+  assert.equal(state.balance, 5000, 'balance untouched');
+  assert.equal(state.najikiRequests.length, 0, 'nothing dispatched');
 });
 
 server.close();
