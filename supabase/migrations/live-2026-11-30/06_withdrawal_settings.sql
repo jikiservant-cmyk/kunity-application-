@@ -259,22 +259,10 @@ BEGIN
     RAISE EXCEPTION 'Member, organization and account are required' USING ERRCODE = '22023';
   END IF;
 
-  v_replay := kunity._money_claim_idempotency(
-    p_organization_id, p_member_id, 'withdraw', p_idempotency_key
-  );
-  IF v_replay IS NOT NULL THEN
-    RETURN v_replay;
-  END IF;
-
-  -- ---- SACCO master switch ------------------------------------------------
-  -- Checked BEFORE any lock or money read. Default is FALSE: a SACCO that has
-  -- not deliberately enabled withdrawals does not offer them.
-  IF NOT kunity._setting_bool(p_organization_id, 'withdraw.enabled', false) THEN
-    RAISE EXCEPTION 'Withdrawals are not enabled for this SACCO'
-      USING ERRCODE = '22023';
-  END IF;
-
   -- ---- member ------------------------------------------------------------
+  -- Identity is established BEFORE the idempotency claim and BEFORE any
+  -- per-SACCO policy is read, so an invalid member or organization cannot learn
+  -- whether withdrawals are enabled for that SACCO.
   SELECT m.id, m.status, m.profile_id
   INTO v_member
   FROM kunity.members m
@@ -290,6 +278,21 @@ BEGIN
   IF v_member.status IS DISTINCT FROM 'active' THEN
     RAISE EXCEPTION 'Membership is not active (status: %)', v_member.status
       USING ERRCODE = '42501';
+  END IF;
+
+  v_replay := kunity._money_claim_idempotency(
+    p_organization_id, p_member_id, 'withdraw', p_idempotency_key
+  );
+  IF v_replay IS NOT NULL THEN
+    RETURN v_replay;
+  END IF;
+
+  -- ---- SACCO master switch ------------------------------------------------
+  -- Default is FALSE: a SACCO that has not deliberately enabled withdrawals
+  -- does not offer them.
+  IF NOT kunity._setting_bool(p_organization_id, 'withdraw.enabled', false) THEN
+    RAISE EXCEPTION 'Withdrawals are not enabled for this SACCO'
+      USING ERRCODE = '22023';
   END IF;
 
   -- FK-safe: journal_entries.created_by references kunity.profiles, which is
@@ -322,6 +325,23 @@ BEGIN
   -- exactly one active savings link we honour it. If they have none, or several
   -- with conflicting settings, we fall back to the SACCO switch alone and let
   -- the limits below decide, rather than guessing which product governs.
+  -- A FROZEN savings link must not be usable to withdraw. Live data has
+  -- member_savings.status in ('active','frozen'), so filtering on 'active'
+  -- alone would quietly skip a frozen link and let the withdrawal proceed.
+  IF EXISTS (
+    SELECT 1 FROM kunity.member_savings ms
+    WHERE ms.account_id = p_account_id
+      AND ms.member_id = p_member_id
+      AND ms.organization_id = p_organization_id
+      AND ms.deleted_at IS NULL
+      AND ms.status = 'frozen'
+  ) THEN
+    RAISE EXCEPTION 'This savings account is frozen; withdrawals are not allowed'
+      USING ERRCODE = '22023';
+  END IF;
+
+  -- Product opt-in. Checked for every live savings link on this account; a
+  -- single product that forbids withdrawals blocks the withdrawal.
   FOR v_product IN
     SELECT sp.allows_withdrawals
     FROM kunity.member_savings ms
@@ -329,7 +349,7 @@ BEGIN
     WHERE ms.member_id = p_member_id
       AND ms.organization_id = p_organization_id
       AND ms.deleted_at IS NULL
-      AND ms.status = 'active'
+      AND ms.status <> 'closed'
       AND sp.organization_id = p_organization_id
       AND sp.deleted_at IS NULL
   LOOP

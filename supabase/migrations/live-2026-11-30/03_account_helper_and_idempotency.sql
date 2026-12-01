@@ -175,6 +175,20 @@ BEGIN
     END IF;
   END IF;
 
+  -- The claim row carries a foreign key to kunity.members and to
+  -- kunity.organizations. A caller that passes a member or organization id that
+  -- does not exist would otherwise surface a raw FK violation (23503) naming
+  -- "money_idempotency_keys_member_fkey", which the API maps to a 500. Refuse it
+  -- as an authorization failure instead: the caller has no business knowing
+  -- which ids exist.
+  IF NOT EXISTS (SELECT 1 FROM kunity.members m WHERE m.id = p_member_id) THEN
+    RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM kunity.organizations o WHERE o.id = p_organization_id) THEN
+    RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
+  END IF;
+
   INSERT INTO kunity.money_idempotency_keys (
     organization_id, member_id, scope, idem_key, status
   ) VALUES (

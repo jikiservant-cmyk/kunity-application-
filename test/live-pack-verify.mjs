@@ -308,6 +308,37 @@ console.log('\n-- per-SACCO withdrawal switch --');
 
   record('no wallet was ever created with a negative balance', (await q(
     `SELECT 1 FROM kunity.sacco_wallets WHERE balance < 0`)).length === 0);
+
+  // ---- frozen savings link ------------------------------------------------
+  // Live member_savings.status includes 'frozen'. Filtering only on 'active'
+  // would skip a frozen link and let the withdrawal through.
+  await db.exec(`UPDATE kunity.member_savings SET status = 'frozen'
+    WHERE member_id = '22222222-0000-0000-0000-0000000000c7'`);
+  const F = (amount, key) => WD({ member: '22222222-0000-0000-0000-0000000000c7', account: '44444444-0000-0000-0000-0000000000d7', amount, key });
+  const frozen = await F(1000, 'frozen-0001');
+  record('a FROZEN savings account refuses withdrawals', !frozen.ok, frozen.err || '');
+  record('and says the account is frozen', /frozen/i.test(frozen.err || ''), frozen.err || '');
+  await db.exec(`UPDATE kunity.member_savings SET status = 'active'
+    WHERE member_id = '22222222-0000-0000-0000-0000000000c7'`);
+
+  const thawed = await F(1000, 'frozen-0002');
+  record('unfreezing restores withdrawals', thawed.ok, thawed.err || '');
+
+  // ---- no float wallet must refuse, not invent a negative one ------------
+  await db.exec(`UPDATE kunity.org_settings SET value = 'false'
+      WHERE organization_id='${ORG}' AND key='withdraw.enabled'`);
+  await db.exec(`UPDATE kunity.org_settings SET value = 'true'
+      WHERE organization_id='${ORG}' AND key='withdraw.enabled'`);
+  const beforeWallets = await q(`SELECT count(*)::int n FROM kunity.sacco_wallets`);
+  await db.exec(`DELETE FROM kunity.sacco_wallets WHERE organization_id = '${ORG}'`);
+  const noWallet = await F(1000, 'nowallet-0001');
+  record('a SACCO with no float wallet refuses the withdrawal', !noWallet.ok, noWallet.err || '');
+  record('and no negative wallet was created', (await q(
+    `SELECT 1 FROM kunity.sacco_wallets WHERE organization_id='${ORG}'`)).length === 0);
+  await db.exec(`INSERT INTO kunity.sacco_wallets (id, organization_id, balance, last_updated, app_type)
+    VALUES (gen_random_uuid(),'${ORG}',1000000,NOW(),'sacco')`);
+  record('wallet table back to its original width',
+    (await q(`SELECT count(*)::int n FROM kunity.sacco_wallets`))[0].n === beforeWallets[0].n);
 }
 
 console.log('\n-- loan lifecycle --');
