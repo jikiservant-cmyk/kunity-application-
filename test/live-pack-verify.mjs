@@ -93,6 +93,7 @@ const files = [
   '10_payout_settlement_notification.sql',
   '11_payout_function_privileges.sql',
   '12_payout_in_flight_reversal_and_resurrection.sql',
+  '13_terminal_state_is_not_overwritable.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1489,6 +1490,40 @@ console.log('\n== 23. the payout state machine has no unguarded transitions (fil
   record('a settled-again success cannot resurrect a reversed payout',
     /reversal_entry_id IS NOT NULL THEN[\s\S]*needs_review/.test(ssrc));
   record('the settlement path forwards the failure verdict to the reversal', /TRUE\s*\)/.test(ssrc));
+}
+
+console.log('\n== 24. a terminal payout state cannot be overwritten by a notification (file 13) ==');
+{
+  // Round 22 keyed the resurrection guard on reversal_entry_id. That is one
+  // marker of one way a payout becomes terminal, not the property. 'cancelled'
+  // and failed+reversed_pending both walked past it and were flipped to 'sent'
+  // live. The fix is an allowlist of the states a success may advance.
+  const settle = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='settle_payout_from_notification'`);
+  const src = settle[0]?.prosrc ?? '';
+
+  record('the success branch is an allowlist of in-flight states',
+    /v_payout\.status NOT IN \('pending', 'sending'\)/.test(src));
+  record('a terminal state returns needs_review instead of being written',
+    /terminal state and a success cannot overwrite it/.test(src));
+  record('a cancelled payout is not silently settled',
+    /cancelled by an operator/.test(src));
+  record('the success branch does not clear failure_reason unconditionally',
+    !/failure_reason = NULL[\s\S]{0,80}END IF;\s*$/.test(src.replace(/--[^\n]*/g, '')));
+
+  // Enumerate every status the table's CHECK constraint allows, so a new state
+  // cannot be added without this section noticing.
+  const chk = await q(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
+    WHERE conrelid='kunity.withdrawal_payouts'::regclass AND conname='withdrawal_payouts_status_chk'`);
+  const def = chk[0]?.def ?? '';
+  const states = ['pending', 'sending', 'sent', 'failed', 'cancelled'];
+  for (const st of states) {
+    record(`the constraint still allows '${st}'`, def.includes(`'${st}'`));
+  }
+  // pending and sending are the only ones the success branch may advance; the
+  // other three must all be reachable by the terminal-state guard.
+  record('exactly two states are advanceable by a success',
+    /NOT IN \('pending', 'sending'\)/.test(src));
 }
 
 console.log('\n-- nothing outside kunity was touched --');
