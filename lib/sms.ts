@@ -4,6 +4,7 @@ import { interpolateTemplate } from './sms-templates';
 import { normalizeUgandanPhone } from './validators';
 import { smsSegments } from './sms-segments';
 import { normalizeNajikiBaseUrl } from './najiki-url';
+import { resolveNajikiTenantCode } from './payments/tenant-code';
 
 export interface SmsResult {
   success: boolean;
@@ -229,11 +230,17 @@ export async function sendSms({
     // logical send is recognised there as well as by the wallet debit.
     const najikiIdempotencyKey = idempotencyKey || resolvedIdempotencyKey;
     
-    let tenantCode = process.env.NAJIKI_TENANT_CODE;
+    // One resolver for every NaJiki tenant lookup (lib/payments/tenant-code.ts).
+    // This used to read public.tenants.code directly with a global env fallback,
+    // which cannot express two SACCOs having two different tenants and silently
+    // used the same wallet for both.
+    let tenantCode: string | undefined;
     try {
-      const { data: tenantData } = await supabaseAdmin.schema('public').from('tenants').select('code').eq('id', tenantId).maybeSingle();
-      if (tenantData && tenantData.code) {
-        tenantCode = tenantData.code;
+      const resolution = await resolveNajikiTenantCode(supabaseAdmin, tenantId);
+      if (resolution.ok && resolution.tenantCode) {
+        tenantCode = resolution.tenantCode;
+      } else {
+        console.error('[SMS Service] Could not resolve a NaJiki tenant code:', resolution.error);
       }
     } catch (e) {
       console.error('[SMS Service] Failed to fetch tenant code:', e);

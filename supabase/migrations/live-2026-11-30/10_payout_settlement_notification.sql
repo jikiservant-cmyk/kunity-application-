@@ -105,10 +105,21 @@ BEGIN
 
   -- ---------------------------------------------------------------- success --
   IF p_succeeded THEN
-    -- Already sent: nothing to do. Do not clear failure_reason if it holds a
-    -- reconciliation marker from an earlier ambiguous attempt — reaching a
-    -- confirmed success is exactly what that marker was waiting for, so it is
-    -- cleared.
+    -- A REPLAY of a success must do nothing. Two reasons, and the second is a
+    -- constraint bug that was live before this guard:
+    --   1. re-stamping sent_at moves the timestamp of when the member was paid;
+    --   2. if provider_ref were somehow absent, writing status='sent' violates
+    --      withdrawal_payouts_sent_chk (sent => provider_ref NOT NULL) and the
+    --      whole call aborts with a raw constraint error instead of no-op'ing.
+    IF v_payout.status = 'sent' THEN
+      RETURN jsonb_build_object(
+        'success', true,
+        'payout_id', v_payout.id,
+        'status', 'sent',
+        'already_settled', true
+      );
+    END IF;
+
     UPDATE kunity.withdrawal_payouts
        SET status         = 'sent',
            provider       = COALESCE(provider, 'najiki'),

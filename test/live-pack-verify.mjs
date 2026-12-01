@@ -1423,6 +1423,10 @@ console.log('\n== 21. a payout notification settles the queue (file 10) ==');
     /refusing to reverse a paid withdrawal/.test(src));
   record('an unknown payout is reported, not raised (a retry will not fix it)',
     /No matching withdrawal payout/.test(src));
+  // A replayed success must no-op. Otherwise it re-stamps sent_at, and if
+  // provider_ref is absent it violates withdrawal_payouts_sent_chk.
+  record('a replayed success is treated as settled and does nothing',
+    /v_payout.status = 'sent'/.test(src) && /already_settled', true/.test(src));
 }
 
 console.log('\n-- nothing outside kunity was touched --');
