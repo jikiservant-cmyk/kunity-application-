@@ -91,10 +91,85 @@ reconcile (apply again)    -> corrected=0   (idempotent)
   `sacco_wallets.balance`. A member is credited in the ledger whose
   `cached_balance` never moves, and `sacco_wallets` is updated with no
   `deleted_at` filter. Not fixed in this round; it is a deposit-path change.
-- **Live drift is real and was left alone.** `v_balance_drift` reports 21,000
-  across 4 member wallets (12,000 + 6,000 + 2,000 − 1,000). Correcting it is a
+- **Live drift is real and was left alone.** `v_balance_drift` reports 4 member
+  wallets: net **+19,000** (12,000 + 6,000 + 2,000 − 1,000), total absolute
+  21,000. An earlier draft of this note said "21,000 across 4 wallets"; that
+  conflated the signed total with the absolute total. Correcting it is a
   decision, not a cleanup: `reconcile_money_balances(…, true)` is available and
   audited. It has not been run against live.
-- **Nightly scheduling** of the drift view is not set up. The function and the
-  view exist; whatever runs them (cron/pg_cron/worker) does not.
+- **Nightly scheduling** of the drift view is not set up. `pg_cron` IS installed
+  and already runs five `church.*` jobs, so scheduling it is a one-line insert —
+  but nothing currently runs the reconciliation.
 - **The loan pass** (six RPCs in `05_loan_lifecycle.sql`) is still pending.
+
+---
+
+## 5. Reverification pass (same day, from scratch)
+
+Nothing above was taken on trust. Every claim was re-probed against live.
+
+**Code/deployment parity.** All 11 money functions were compared against the
+files using a whitespace- and comment-insensitive md5 of `prosrc`, normalising
+both sides identically. **11/11 match, and the lengths match too.** Two earlier
+apparent mismatches were my own normalisation bug (`prosrc` carries leading and
+trailing newlines), not drift.
+
+| function | live = file |
+|---|---|
+| `_profile_or_null`, `_money_audit`, `_money_complete_idempotency` | ✅ |
+| `_org_system_account`, `_money_claim_idempotency` | ✅ |
+| `_setting_bool`, `_setting_limit_num`, `_setting_limit_int`, `_day_start_local` | ✅ |
+| `member_withdraw_atomic` | ✅ |
+| `reconcile_money_balances` | ✅ |
+
+**Re-probed and re-confirmed live (rolled back):**
+
+```
+NaN / Infinity                  -> 22023 finite number
+limit '5OO000'                  -> not a number
+limit '-5'                      -> negative
+max_per_day = 0                 -> withdrawals disabled
+250-char key                    -> 22023
+100 withdrawal                  -> 12000 -> 11900 (delta exactly 100)
+result                          -> no float_after, payout_id present
+reference                       -> WD-… 35 chars, does not contain the client key
+payout row                      -> pending / 100 / phone captured
+audit                           -> float_after + actor_raw both present
+replay                          -> replayed=true, no float, balance unchanged
+float 500 vs 900 request        -> refused, member balance and float both untouched
+```
+
+**Structural facts re-derived, not remembered:**
+- FKs to `kunity.members`: **11 child references across 10 tables** (the 11th is
+  `withdrawal_payouts`, which this pack added). My earlier "10 tables" was right
+  as of before file 07, and stale after it.
+- Non-internal triggers on `journal_lines` / `accounts` / `sacco_wallets` /
+  `journal_entries` / `withdrawal_payouts`: **none**. So nothing double-applies a
+  balance — and nothing maintains one either.
+- `org_settings` PK `(organization_id, key)`: **confirmed**.
+- `withdrawal_payouts`: 4 CHECK, 5 FK, 1 PK, 2 UNIQUE — all as written.
+- `money_idempotency_keys` and `withdrawal_payouts`: `service_role=arw`, RLS
+  enabled **and forced**. All three views: `security_invoker=true`, `service_role=r`,
+  `anon` and `authenticated` denied.
+
+**Live row counts after all probing:** payouts 0, idempotency keys 0, audit 0,
+journal entries 4. Nothing leaked into the database — every probe rolled back.
+
+### Where I have to be precise about limits
+
+1. **The cross-session deadlock fix is reasoned, not observed.** `FOR NO KEY UPDATE`
+   vs `FOR UPDATE` cannot be distinguished from a single session — a session never
+   blocks on a lock it already holds. `dblink`/`postgres_fdw` are not installed, so
+   I could not open a second backend inside one transaction. What *is* proven: 11
+   FK references to `members` exist and use `KEY SHARE` on insert, and `KEY SHARE`
+   does not conflict with `NO KEY UPDATE`. That is the mechanism; it was not
+   reproduced as an actual blocked session.
+2. **The old 4-arg wrapper still calls the stale body.** `04_withdrawal.sql` is its
+   only definition and nothing redefines it — file 06 supersedes the 8-arg
+   function, not the wrapper. The wrapper is dropped in `rollback-04`, so its
+   lifetime is tied to the withdrawal pack. Not a live defect; worth knowing.
+3. **The webhook defect is now measured, not inferred.** Depositing 1,000 live:
+   member `cached_balance` 1,000 → 1,000 (no move), `sacco_wallets` 9,000 →
+   10,000 (moved), ledger has 2 lines with the member credited 1,000 and
+   `SYS-WALLET-01` debited 1,000, and `SYS-WALLET-01.cached_balance` stays 0.
+   Each deposit widens the drift by exactly its amount.
