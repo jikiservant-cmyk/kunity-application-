@@ -73,6 +73,7 @@ DECLARE
   v_loan_id       uuid;
   v_open_count    integer;
   v_result        jsonb;
+  v_actor         uuid;
 BEGIN
   IF p_idempotency_key IS NULL THEN
     RAISE EXCEPTION 'An idempotency key is required for a loan application'
@@ -112,6 +113,9 @@ BEGIN
     RAISE EXCEPTION 'Membership is not active (status: %)', v_member_status
       USING ERRCODE = '42501';
   END IF;
+
+  -- FK-safe: kunity.profiles is empty live; never write a dangling created_by.
+  v_actor := kunity._profile_or_null(v_member_profile);
 
   SELECT lp.* INTO v_product
   FROM kunity.loan_products lp
@@ -154,7 +158,7 @@ BEGIN
     status, created_by, loan_product_id, application_date
   ) VALUES (
     p_organization_id, p_member_id, p_amount, v_product.interest_rate, v_product.term_months,
-    'pending', v_member_profile, v_product.id, CURRENT_DATE
+    'pending', v_actor, v_product.id, CURRENT_DATE
   )
   RETURNING id INTO v_loan_id;
 
@@ -241,7 +245,13 @@ AS $fn$
 DECLARE
   v_loan   kunity.loans%ROWTYPE;
   v_result jsonb;
+  v_actor  uuid;
 BEGIN
+  -- FK-safe: loans.approved_by and audit_events.actor_id both reference
+  -- kunity.profiles, which has no rows live. Collapse to NULL (both columns
+  -- are nullable) instead of aborting the approval with 23503.
+  v_actor := kunity._profile_or_null(p_actor_id);
+
   SELECT * INTO v_loan
   FROM kunity.loans
   WHERE id = p_loan_id AND organization_id = p_organization_id AND deleted_at IS NULL
@@ -258,7 +268,7 @@ BEGIN
 
   UPDATE kunity.loans
   SET status = 'approved', approval_date = CURRENT_DATE,
-      approved_by = p_actor_id, updated_at = NOW()
+      approved_by = v_actor, updated_at = NOW()
   WHERE id = p_loan_id;
 
   v_result := jsonb_build_object(
@@ -267,7 +277,7 @@ BEGIN
   );
 
   PERFORM kunity._money_audit(
-    p_organization_id, p_actor_id, 'loan.approved', 'loan', p_loan_id,
+    p_organization_id, v_actor, 'loan.approved', 'loan', p_loan_id,
     'Loan approved for ' || v_loan.principal::text || ' UGX', v_result, p_ip_address, p_user_agent
   );
 
@@ -392,6 +402,7 @@ DECLARE
   v_periods     INTEGER;
   v_start       DATE;
   v_result      JSONB;
+  v_actor       UUID;
 BEGIN
   IF p_idempotency_key IS NULL THEN
     RAISE EXCEPTION 'An idempotency key is required for a loan disbursement'
@@ -409,6 +420,10 @@ BEGIN
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
   END IF;
+
+  -- FK-safe: journal_entries.created_by, loans.disbursed_by and
+  -- audit_events.actor_id all reference kunity.profiles, which is empty live.
+  v_actor := kunity._profile_or_null(p_actor_id);
 
   SELECT * INTO v_loan
   FROM kunity.loans
@@ -493,7 +508,7 @@ BEGIN
     p_organization_id,
     'LD-' || left(gen_random_uuid()::text, 8),
     'Loan disbursement (loan ' || left(p_loan_id::text, 8) || ')',
-    'loan_disbursement', p_actor_id, NOW(), NOW()
+    'loan_disbursement', v_actor, NOW(), NOW()
   )
   RETURNING id INTO v_entry_id;
 
@@ -514,7 +529,7 @@ BEGIN
   UPDATE kunity.loans
   SET status = 'disbursed',
       disbursement_date = v_start,
-      disbursed_by = p_actor_id,
+      disbursed_by = v_actor,
       expected_end_date = (v_start + (v_loan.term_months || ' month')::interval)::date,
       updated_at = NOW()
   WHERE id = p_loan_id;
@@ -528,7 +543,7 @@ BEGIN
   );
 
   PERFORM kunity._money_audit(
-    p_organization_id, p_actor_id, 'money.loan_disbursement', 'loan', p_loan_id,
+    p_organization_id, v_actor, 'money.loan_disbursement', 'loan', p_loan_id,
     'Loan disbursed: ' || p_disbursement_amount::text || ' UGX to account ' || left(v_account.id::text, 8),
     v_result, p_ip_address, p_user_agent
   );
@@ -624,7 +639,7 @@ BEGIN
       USING ERRCODE = '42501';
   END IF;
 
-  v_actor := COALESCE(p_actor_id, v_member.profile_id);
+  v_actor := kunity._profile_or_null(COALESCE(p_actor_id, v_member.profile_id));
 
   SELECT a.id, a.cached_balance, a.is_active
   INTO v_account

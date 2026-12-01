@@ -22,4 +22,7 @@ DROP FUNCTION IF EXISTS kunity._money_complete_idempotency(UUID, TEXT, TEXT, JSO
 DROP FUNCTION IF EXISTS kunity._money_claim_idempotency(UUID, UUID, TEXT, TEXT);
 DROP FUNCTION IF EXISTS kunity._org_system_account(UUID, TEXT, TEXT, kunity.account_category, TEXT);
 
+-- Added during live apply (23503 guard). No live object referenced it before.
+DROP FUNCTION IF EXISTS kunity._profile_or_null(UUID);
+
 COMMIT;

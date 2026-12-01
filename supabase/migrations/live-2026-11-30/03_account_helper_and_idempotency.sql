@@ -15,10 +15,37 @@
 --   accounts.account_category is kunity.account_category. A TEXT parameter
 --   compared against it raises 42883. The fix is to type the parameter.
 --
+-- CORRECTION FOUND DURING LIVE APPLY (23503):
+--   kunity.profiles has ZERO rows live, but many columns carry an FK to it:
+--     journal_entries.created_by -> kunity.profiles(id)
+--     audit_events.actor_id     -> kunity.profiles(id)
+--     loans.created_by / approved_by / disbursed_by -> kunity.profiles(id)
+--   Member profile_id values are the member's own id (the
+--   sync_member_id_to_admin_profile trigger forces profile_id = id); 16 of 18
+--   members exist in auth.users, and no trigger mirrors auth.users into
+--   kunity.profiles. Writing a raw profile_id therefore aborts every money
+--   movement with 23503. _profile_or_null() below coerces any candidate actor
+--   to a profile that actually exists, or NULL (all these columns are nullable).
+--
 -- ROLLBACK: rollback-03.sql
 -- ============================================================================
 
 BEGIN;
+
+-- ---------------------------------------------------------------------------
+-- 0. FK-safe actor resolver. Returns the id only if kunity.profiles has it.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION kunity._profile_or_null(p_candidate UUID)
+RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, kunity, pg_temp
+AS $fn$
+  SELECT p.id FROM kunity.profiles p WHERE p.id = p_candidate;
+$fn$;
+
+REVOKE ALL ON FUNCTION kunity._profile_or_null(UUID) FROM PUBLIC, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- 1. _org_system_account, enum-typed.
@@ -221,7 +248,7 @@ BEGIN
     organization_id, actor_id, event_type, entity_type, entity_id,
     description, metadata, ip_address, user_agent
   ) VALUES (
-    p_organization_id, p_actor_id, p_event_type, p_entity_type, p_entity_id,
+    p_organization_id, kunity._profile_or_null(p_actor_id), p_event_type, p_entity_type, p_entity_id,
     p_description, p_metadata, p_ip_address, p_user_agent
   );
 END;

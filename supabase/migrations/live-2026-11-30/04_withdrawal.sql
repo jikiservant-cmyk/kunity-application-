@@ -99,7 +99,9 @@ BEGIN
       USING ERRCODE = '42501';
   END IF;
 
-  v_actor := COALESCE(p_actor_id, v_member.profile_id);
+  -- FK-safe: journal_entries.created_by references kunity.profiles, which is
+  -- empty live. _profile_or_null() yields NULL instead of a dangling id.
+  v_actor := kunity._profile_or_null(COALESCE(p_actor_id, v_member.profile_id));
 
   -- ---- account -----------------------------------------------------------
   SELECT a.id, a.cached_balance, a.is_active, a.currency

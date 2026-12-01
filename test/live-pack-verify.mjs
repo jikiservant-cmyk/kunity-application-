@@ -340,6 +340,73 @@ console.log('\n-- privilege surface --');
   })());
 }
 
+console.log('\n-- regression: live has an EMPTY kunity.profiles (23503 guard) --');
+{
+  // Reproduced from live on 2026-12-01. Every money path that writes created_by,
+  // audit_events.actor_id, approved_by or disbursed_by hit 23503 because
+  // kunity.profiles has zero rows live while member.profile_id is populated.
+  // The section above seeds a profile and leaves member.profile_id NULL, so it
+  // could never have caught this. Here we reproduce the live shape exactly.
+  // Order matters: journal_lines references both loans and journal_entries.
+  await db.exec(`DELETE FROM kunity.loan_repayments; DELETE FROM kunity.loan_installments;
+                 DELETE FROM kunity.journal_lines; DELETE FROM kunity.loans;
+                 DELETE FROM kunity.journal_entries;
+                 DELETE FROM kunity.audit_events; DELETE FROM kunity.money_idempotency_keys;
+                 DELETE FROM kunity.profiles;`);
+  await db.exec(`UPDATE kunity.members SET profile_id = id WHERE id IN ('${MEM}','${MEM2}')`);
+
+  const dangling = await one(
+    `SELECT count(*)::int n FROM kunity.members m
+     LEFT JOIN kunity.profiles p ON p.id = m.profile_id
+     WHERE m.deleted_at IS NULL AND p.id IS NULL`);
+  record('fixture now mirrors live (member.profile_id dangling)', dangling.n === 2);
+
+  const w = await WD({ amount: 1000, key: 'noprof-wd-0001' });
+  record('withdrawal succeeds with an empty profiles table', w.ok && w.value?.r?.success === true, w.err || '');
+
+  const jd = await one(`SELECT created_by FROM kunity.journal_entries ORDER BY created_at DESC LIMIT 1`);
+  record('journal_entries.created_by is NULL, not a dangling id', jd.created_by === null, String(jd.created_by));
+
+  const av = await one(`SELECT actor_id FROM kunity.audit_events ORDER BY created_at DESC LIMIT 1`);
+  record('audit_events.actor_id is NULL, not a dangling id', av.actor_id === null, String(av.actor_id));
+
+  const ap = await attempt(
+    `SELECT kunity.member_apply_loan_for_product($1::uuid,$2::uuid,$3::uuid,$4::numeric,$5::text) r`,
+    [MEM, ORG, PROD_LN, 50000, 'noprof-apply-0001']);
+  record('loan application succeeds with an empty profiles table', ap.ok, ap.err || '');
+  const loanId = ap.value?.r?.loan_id;
+  const lc = loanId ? await one(`SELECT created_by, approved_by FROM kunity.loans WHERE id=$1`, [loanId]) : {};
+  record('loans.created_by is NULL, not a dangling id', lc.created_by === null, String(lc.created_by));
+
+  const appr = await attempt(`SELECT kunity.admin_approve_loan($1::uuid,$2::uuid,$3::uuid,NULL::inet,NULL::text) r`,
+    [loanId, ORG, PROF]);
+  record('admin approval succeeds even when the actor is not a profile', appr.ok, appr.err || '');
+  const apc = await one(`SELECT approved_by FROM kunity.loans WHERE id=$1`, [loanId]);
+  record('loans.approved_by is NULL, not a dangling id', apc.approved_by === null, String(apc.approved_by));
+
+  const dis = await attempt(
+    `SELECT kunity.disburse_loan_atomic($1::uuid,$2::uuid,$3::uuid,$4::numeric,$5::text,$6::uuid,NULL::inet,NULL::text) r`,
+    [loanId, ORG, MEM, 50000, 'noprof-disb-0001', PROF]);
+  record('disbursement succeeds with an empty profiles table', dis.ok, dis.err || '');
+  const dl = await one(`SELECT disbursed_by FROM kunity.loans WHERE id=$1`, [loanId]);
+  record('loans.disbursed_by is NULL, not a dangling id', dl.disbursed_by === null, String(dl.disbursed_by));
+
+  const rp = await attempt(
+    `SELECT kunity.member_repay_loan_atomic($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::numeric,$6::text,$7::uuid,NULL::inet,NULL::text) r`,
+    [MEM, ORG, ACC, loanId, 5000, 'noprof-repay-01', PROF]);
+  record('repayment succeeds with an empty profiles table', rp.ok, rp.err || '');
+  record('loan_repayments.created_by is NULL, not a dangling id', await (async () => {
+    const r = await one(`SELECT created_by FROM kunity.loan_repayments ORDER BY created_at DESC LIMIT 1`);
+    return r?.created_by === null;
+  })());
+
+  record('_profile_or_null never invents an id', await (async () => {
+    const a = await one(`SELECT kunity._profile_or_null($1::uuid) v`, [MEM]);
+    const b = await one(`SELECT kunity._profile_or_null($1::uuid) v`, [PROF]);
+    return a.v === null && b.v === null;
+  })());
+}
+
 console.log('\n-- nothing outside kunity was touched --');
 {
   const publicTables = await q(`SELECT table_name FROM information_schema.tables
