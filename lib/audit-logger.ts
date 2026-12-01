@@ -49,6 +49,36 @@ import { SupabaseClient } from '@supabase/supabase-js';
  * admin action into an error the caller sees.
  */
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * audit_events.ip_address is PostgreSQL `inet`, not text.
+ *
+ * PostgREST returns 22P02 for anything that does not parse, and this writer must
+ * never lose the row (see "never throws" above), so junk was silently dropping
+ * the audit record of a money-control change. Real proxies emit both shapes
+ * that fail: `[2001:db8::1]:443` and `unknown, 10.0.0.1`. Normalise what can be
+ * normalised, drop what cannot, and never pass a hostname to an `inet`.
+ */
+export function toInetOrNull(raw: string | null | undefined): string | null {
+  const first = String(raw ?? '').split(',')[0].trim();
+  if (!first) return null;
+  // Bracketed IPv6, optional port.
+  const bracketed = /^\[([0-9a-fA-F:.]+)\](?::\d+)?$/.exec(first);
+  if (bracketed) return bracketed[1].includes(':') ? bracketed[1] : null;
+  // IPv4, optional port.
+  if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(first)) return first.split(':')[0];
+  // Bare IPv6 (two or more colons), no port.
+  if ((first.match(/:/g) || []).length >= 2 && /^[0-9a-fA-F:.]+$/.test(first)) return first;
+  return null;
+}
+
+/** audit_events.entity_id is `uuid`. A non-uuid id would lose the whole row. */
+export function toUuidOrNull(value: string | null | undefined): string | null {
+  const v = String(value ?? '').trim();
+  return UUID_RE.test(v) ? v : null;
+}
+
 export interface AuditParams {
   adminId: string;
   tenantId: string | null;
@@ -84,7 +114,7 @@ export async function logAudit(supabaseAdmin: SupabaseClient, params: AuditParam
         actor_id: actorId,
         event_type: params.action,
         entity_type: params.entityType,
-        entity_id: params.entityId ?? null,
+        entity_id: toUuidOrNull(params.entityId),
         description: `${params.action} on ${params.entityType}`,
         metadata: {
           // Old audit_log field names, kept so existing readers still work.
@@ -98,7 +128,7 @@ export async function logAudit(supabaseAdmin: SupabaseClient, params: AuditParam
             actor_attribution_degraded: actorId === null,
           },
         },
-        ip_address: params.ipAddress ?? null,
+        ip_address: toInetOrNull(params.ipAddress),
         user_agent: params.userAgent ?? null,
       });
 

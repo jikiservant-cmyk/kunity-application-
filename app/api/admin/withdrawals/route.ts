@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAndTenant, assertTenantMatch } from '@/lib/admin-auth';
 import { apiLimiter } from '@/lib/rate-limit';
+import { toInetOrNull, toUuidOrNull } from '@/lib/audit-logger';
 import {
   WITHDRAWAL_KEYS,
   WITHDRAWAL_DEFAULTS,
@@ -95,7 +96,7 @@ export async function POST(req: NextRequest) {
     const tenantCheck = assertTenantMatch(adminAuth, targetOrgId);
     if (!tenantCheck.allowed) return NextResponse.json({ error: tenantCheck.error }, { status: 403 });
 
-    const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+    const ip = toInetOrNull(req.headers.get('x-forwarded-for'));
     const ua = req.headers.get('user-agent') || undefined;
 
     // ---------------------------------------------------------------- list --
@@ -156,7 +157,7 @@ export async function POST(req: NextRequest) {
         actor_id: null,           // see updated_by note above
         event_type: 'settings.withdrawals_toggled',
         entity_type: 'organization',
-        entity_id: targetOrgId,
+        entity_id: toUuidOrNull(targetOrgId),
         description: `Withdrawals ${body.enabled ? 'ENABLED' : 'DISABLED'} for this SACCO`,
         metadata: { enabled: body.enabled, source: 'admin_console' },
         ip_address: ip || null,
@@ -198,7 +199,7 @@ export async function POST(req: NextRequest) {
         actor_id: null,
         event_type: 'settings.withdrawal_limits_saved',
         entity_type: 'organization',
-        entity_id: targetOrgId,
+        entity_id: toUuidOrNull(targetOrgId),
         description: `Withdrawal limits set: ${v.value.maxPerTxn} per transaction, ` +
           `${v.value.maxPerDay} per day, ${v.value.maxPerDayCount} per day`,
         metadata: { ...v.value, source: 'admin_console' },

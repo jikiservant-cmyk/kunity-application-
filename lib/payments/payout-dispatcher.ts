@@ -165,10 +165,19 @@ export async function settlePayout(
       p_reason: (result.failureReason || result.error || 'provider rejected the payout').slice(0, 200),
       p_provider: 'najiki',
       p_provider_ref: result.providerPayoutId || result.reference,
-      // We are here because NaJiki gave a HARD failure verdict, so there is no
-      // transfer in the air. That is the one thing that lets a 'sending' row be
-      // reversed. Without this the reversal raises and the member's money is
-      // stranded — the row is 'sending' at the moment the provider rejects it.
+      // p_confirm_not_sent lets the reversal touch a row that is currently
+      // 'sending' (it would otherwise raise, stranding the member's money).
+      //
+      // It is only honest here because mapPayoutStatus returns 'failed' for
+      // exactly one input: result.ambiguous === false AND result.ok === false
+      // AND result.status === 'failed'. Every ambiguous, unknown, pending or
+      // transport-failure result maps to 'pending'/needsReconciliation and is
+      // parked instead. So reaching this line does mean NaJiki gave a hard
+      // failure verdict and there is no transfer in the air.
+      //
+      // Keep it that way: if mapPayoutStatus ever starts mapping an ambiguous
+      // result to 'failed', this flag hands the member their money back for a
+      // payout that has already left, and they are paid twice.
       p_confirm_not_sent: true,
     });
 
@@ -407,8 +416,9 @@ export async function reconcileUnconfirmedPayouts(
         p_reason: (state.failureReason || 'NaJiki reports the payout failed').slice(0, 200),
         p_provider: 'najiki',
         p_provider_ref: state.providerPayoutId || reference,
-        // Reconciliation asked NaJiki directly and got a hard failure verdict.
-        // That is the provider confirming nothing was sent.
+        // Reconciliation asked NaJiki directly and got a hard failure verdict
+        // (state.status === 'failed' is checked immediately above), so nothing
+        // was sent. Never hoist this call out of that branch.
         p_confirm_not_sent: true,
       });
       const reversed = !revErr && reversal?.reversed === true;
