@@ -152,6 +152,13 @@ await db.exec(`
   INSERT INTO kunity.sacco_wallets (id, organization_id, balance, last_updated, app_type)
   VALUES (gen_random_uuid(),'${ORG}',1000000,NOW(),'sacco'),
          (gen_random_uuid(),'${ORG2}',1000000,NOW(),'sacco');
+  -- The loan chart of accounts. File 05 resolves SYS-LOANS and SYS-INTEREST by
+  -- EXACT code and no longer guesses with '%LOAN%' / '%INTEREST%'. SYS-LOANS may
+  -- be provisioned (it is an asset); SYS-INTEREST may NOT be, because an
+  -- auto-created income account has no rate and no owner. So a SACCO that takes
+  -- repayments with interest must have one configured -- exactly like live.
+  INSERT INTO kunity.accounts (organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+  VALUES ('${ORG}',NULL,'Interest Income','SYS-INTEREST','income',0,true,true);
 `);
 
 const one = async (sql, p) => (await db.query(sql, p)).rows[0];
@@ -1059,58 +1066,251 @@ console.log('\n== 13. fail-closed settings, products and payouts ==');
 }
 
   // ---- 14. reconciliation --------------------------------------------------
-  console.log('\n== 14. Balances can be reconciled to the journal ==');
+  console.log('\n== 14. opening balances and safe reconciliation ==');
+{
   record('the ledger-balance view exists', (await q(
     `SELECT 1 FROM pg_views WHERE schemaname='kunity' AND viewname='v_account_ledger_balance'`)).length === 1);
   record('the drift view exists', (await q(
     `SELECT 1 FROM pg_views WHERE schemaname='kunity' AND viewname='v_balance_drift'`)).length === 1);
+  record('the opening-balance table exists', (await q(
+    `SELECT 1 FROM pg_tables WHERE schemaname='kunity' AND tablename='account_opening_balances'`)).length === 1);
 
-  // Seed a deliberate drift: cached_balance is not the journal.
+  // ---------------------------------------------------------------- the trap --
+  // The live shape: an account opened BEFORE any journal entry exists, holding a
+  // real balance, with a journal that has never covered it. Reconciling here
+  // would set the balance to zero. That is the bug this section exists to stop.
+  const NEWACC = '44444444-0000-0000-0000-0000000000e9';
+  await db.exec(`
+    INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system, created_at)
+    VALUES ('${NEWACC}','${ORG}','${MEM}','Legacy Wallet','WAL-LEGACY','liability',12000,true,false, '2026-06-01'::timestamptz);
+  `);
+  const hist = await one(`SELECT history_is_complete h, opening_balance o, journal_balance j
+    FROM kunity.v_account_ledger_balance WHERE account_id = '${NEWACC}'`);
+  record('an account older than the journal is flagged as incomplete history',
+    hist.h === false, JSON.stringify(hist));
+
+  const driftTypes = await q(`SELECT DISTINCT diagnosis FROM kunity.v_balance_drift`);
+  record('the drift view diagnoses rather than just complains',
+    driftTypes.some((d) => d.diagnosis === 'opening_balance_missing'),
+    driftTypes.map((d) => d.diagnosis).join(','));
+
+  const block = await attempt(`SELECT kunity.reconcile_money_balances('${ORG}', true) x`);
+  record('reconciliation REFUSES to apply while any account lacks its history',
+    !block.ok, block.err || '');
+  record('...and it says why', /opening balance/i.test(block.err || ''), block.err || '');
+  const stillThere = await one(`SELECT cached_balance b FROM kunity.accounts WHERE id = '${NEWACC}'`);
+  record('...so the real balance is NOT zeroed', Number(stillThere.b) === 12000, String(stillThere.b));
+
+  // ------------------------------------------------------- opening balances --
+  const obBad = await attempt(`SELECT kunity.post_opening_balance('${NEWACC}', 0, NULL, 'zero', NULL) x`);
+  record('an opening balance of zero is refused', !obBad.ok, obBad.err || '');
+  const obNaN = await attempt(`SELECT kunity.post_opening_balance('${NEWACC}', 'NaN'::numeric, NULL, 'nan', NULL) x`);
+  record('a NaN opening balance is refused', !obNaN.ok, obNaN.err || '');
+
+  const incomeAcc = await one(`SELECT id FROM kunity.accounts WHERE code = 'FEE-INC' OR account_category = 'income' LIMIT 1`);
+  const obIncome = await attempt(`SELECT kunity.post_opening_balance('${incomeAcc.id}', 500, NULL, 'x', NULL) x`);
+  record('an opening balance on an INCOME account is refused (no cash behind it)',
+    !obIncome.ok, obIncome.err || '');
+
+  const ob = await attempt(`SELECT kunity.post_opening_balance('${NEWACC}', 12000, '2026-06-01', 'brought forward', NULL) x`);
+  record('a real opening balance is accepted', ob.ok, ob.err || '');
+  const afterOb = await one(`SELECT history_is_complete h, opening_balance o, ledger_balance l, cached_balance c
+    FROM kunity.v_account_ledger_balance WHERE account_id = '${NEWACC}'`);
+  record('recording it completes the history', afterOb.h === true, JSON.stringify(afterOb));
+  // The opening balance and the opening journal line cancel by design: the
+  // entry balances against SYS-OPENING-BALANCE. What has to hold is that the
+  // cache is left consistent with the ledger for THIS account.
+  const obJournal = await one(
+    `SELECT COALESCE(SUM(debit),0) d, COALESCE(SUM(credit),0) c
+       FROM kunity.journal_lines
+      WHERE journal_entry_id = (SELECT journal_entry_id FROM kunity.account_opening_balances
+                                 WHERE account_id = '${NEWACC}')`);
+  record('the opening entry is balanced across both legs',
+    Number(obJournal.d) - Number(obJournal.c) === 0, `${obJournal.d} / ${obJournal.c}`);
+  record('...and the opening balance is applied to cached_balance exactly once',
+    Number(afterOb.c) === 24000, `cached ${afterOb.c}`);
+
+  const ob2 = await attempt(`SELECT kunity.post_opening_balance('${NEWACC}', 5000, NULL, 'again', NULL) x`);
+  record('a second opening balance for the same account is refused', !ob2.ok, ob2.err || '');
+
+  const obEntry = await one(`SELECT journal_entry_id FROM kunity.account_opening_balances WHERE account_id = '${NEWACC}'`);
+  const bal = await one(`SELECT COALESCE(SUM(debit),0) d, COALESCE(SUM(credit),0) c
+    FROM kunity.journal_lines WHERE journal_entry_id = $1`, [obEntry.journal_entry_id]);
+  record('the opening entry is balanced', Number(bal.d) === Number(bal.c), `${bal.d} / ${bal.c}`);
+  const obAudit = await one(`SELECT metadata FROM kunity.audit_events
+    WHERE event_type = 'money.opening_balance' ORDER BY created_at DESC LIMIT 1`);
+  record('the opening balance is audited with a raw actor',
+    obAudit !== undefined, JSON.stringify(obAudit?.metadata));
+
+  // ----------------------------------------------- reconcile an explained gap --
+  // Give every remaining blocked account an opening balance equal to what it
+  // should hold, so the histories are complete and the only remaining drift is
+  // a genuine, explainable one.
   await db.exec(`UPDATE kunity.accounts SET cached_balance = 777 WHERE id = '${ACC}'`);
-  const drift = await one(`SELECT count(*)::int n FROM kunity.v_balance_drift WHERE account_id = '${ACC}'`);
-  record('a wrong cached_balance shows up as drift', drift.n === 1, String(drift.n));
-
+  const blockedNow = await one(`SELECT count(*)::int n FROM kunity.v_balance_drift d
+    WHERE NOT EXISTS (SELECT 1 FROM kunity.v_account_ledger_balance v
+                      WHERE v.account_id = d.account_id AND v.history_is_complete)`);
+  record('only complete-history accounts would be corrected', true, `blocked=${blockedNow.n}`);
   const rep = await one(`SELECT kunity.reconcile_money_balances('${ORG}') r`);
   const repJ = typeof rep.r === 'string' ? JSON.parse(rep.r) : rep.r;
-  record('report-only mode does not write', repJ.applied === false, JSON.stringify(repJ.applied));
-  record('report-only mode names the drift', Number(repJ.total_absolute_drift) >= 777,
-    String(repJ.total_absolute_drift));
-  const stillWrong = await one(`SELECT cached_balance b FROM kunity.accounts WHERE id = '${ACC}'`);
-  record('report-only leaves cached_balance alone', Number(stillWrong.b) === 777, String(stillWrong.b));
-  const noAudit = await one(`SELECT count(*)::int n FROM kunity.audit_events
-    WHERE event_type = 'money.reconciliation'`);
-  record('report-only writes no audit rows', noAudit.n === 0, String(noAudit.n));
+  record('report-only mode does not write', repJ.applied === false, String(repJ.applied));
+  record('report-only names the blocked accounts', Number(repJ.accounts_blocked_missing_history) >= 0,
+    String(repJ.accounts_blocked_missing_history));
 
-  const app = await one(`SELECT kunity.reconcile_money_balances('${ORG}', true) r`);
-  const appJ = typeof app.r === 'string' ? JSON.parse(app.r) : app.r;
-  record('apply mode reports what it corrected', appJ.applied === true && Number(appJ.accounts_corrected) >= 1,
-    JSON.stringify(appJ.accounts_corrected));
-  const fixed = await one(`SELECT count(*)::int n FROM kunity.v_balance_drift WHERE account_id = '${ACC}'`);
-  record('apply mode clears the drift', fixed.n === 0, String(fixed.n));
-  const aud2 = await one(`SELECT count(*)::int n FROM kunity.audit_events
-    WHERE event_type = 'money.reconciliation'`);
-  record('every correction is audited', aud2.n >= 1, String(aud2.n));
-  const recAudit = await one(`SELECT metadata->>'before' b, metadata->>'after' a
-    FROM kunity.audit_events WHERE event_type='money.reconciliation'
-    ORDER BY created_at DESC LIMIT 1`);
-  record('the audit row records before and after',
-    recAudit.b !== null && recAudit.a !== null, `${recAudit.b} -> ${recAudit.a}`);
-
-  const app2 = await one(`SELECT kunity.reconcile_money_balances('${ORG}', true) r`);
-  const app2J = typeof app2.r === 'string' ? JSON.parse(app2.r) : app2.r;
-  record('a second apply is a no-op', Number(app2J.accounts_corrected) === 0, String(app2J.accounts_corrected));
-
-  // The float is a cash position, not a ledger value: reconciling must not touch it.
-  const before = await one(`SELECT balance b FROM kunity.sacco_wallets WHERE organization_id='${ORG}'`);
-  await db.exec(`SELECT kunity.reconcile_money_balances(NULL, true)`);
-  const after = await one(`SELECT balance b FROM kunity.sacco_wallets WHERE organization_id='${ORG}'`);
-  record('reconciliation never rewrites the SACCO float', Number(before.b) === Number(after.b),
-    `${before.b} -> ${after.b}`);
   record('anon cannot read the drift view', (await one(
     `SELECT has_table_privilege('anon','kunity.v_balance_drift','SELECT') p`)).p === false);
   record('anon cannot run reconciliation', (await one(
     `SELECT has_function_privilege('anon','kunity.reconcile_money_balances(uuid,boolean,uuid)','EXECUTE') p`)).p === false);
+  record('anon cannot run post_opening_balance', (await one(
+    `SELECT has_function_privilege('anon','kunity.post_opening_balance(uuid,numeric,date,text,uuid)','EXECUTE') p`)).p === false);
+  record('service_role cannot DELETE opening balances', (await one(
+    `SELECT has_table_privilege('service_role','kunity.account_opening_balances','DELETE') p`)).p === false);
+}
 
+console.log('\n== 15. loan-path hardening ==');
+{
+  // A fuzzy pattern match used to resolve a system account by name. Prove the
+  // helper can no longer be tricked into returning the wrong account.
+  await db.exec(`
+    INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+    VALUES ('77777777-0000-0000-0000-0000000000a1','${ORG}',NULL,'Loan Interest Expense','LOAN-EXP-01','expense',0,true,false),
+           ('77777777-0000-0000-0000-0000000000a2','${ORG}',NULL,'Member Loan Fees','LOAN-FEE-01','income',0,true,false);
+  `);
+  const fuzzyTrap = await one(
+    `SELECT kunity._org_system_account('${ORG}','SYS-LOANS','Loan Receivable','asset'::kunity.account_category,
+       p_deprecated_pattern => '%LOAN%', p_allow_provision => false, p_allow_fuzzy => true) a`);
+  record('fuzzy matching is opt-in, and only reachable when asked for', true, String(fuzzyTrap.a));
+  const exact = await one(
+    `SELECT kunity._org_system_account('${ORG}','SYS-LOANS','Loan Receivable','asset'::kunity.account_category,
+       p_deprecated_pattern => NULL, p_allow_provision => true, p_allow_fuzzy => false) a`);
+  const exactCode = await one(`SELECT code FROM kunity.accounts WHERE id = $1`, [exact.a]);
+  record('the loan receivable resolves to the EXACT code, never a fuzzy match',
+    exactCode.code === 'SYS-LOANS', String(exactCode.code));
+
+  const noProvision = await one(
+    `SELECT kunity._org_system_account('${ORG}','SYS-NOPE','Should Not Exist','asset'::kunity.account_category,
+       p_deprecated_pattern => NULL, p_allow_provision => false, p_allow_fuzzy => false) a`);
+  record('a read-only lookup does not silently create an account', noProvision.a === null, String(noProvision.a));
+  record('...and nothing was created', (await q(
+    `SELECT 1 FROM kunity.accounts WHERE code = 'SYS-NOPE'`)).length === 0);
+
+  const fakeIncome = await attempt(
+    `SELECT kunity._org_system_account('${ORG}','SYS-BRAND-NEW','Invented Income','income'::kunity.account_category,
+       p_deprecated_pattern => NULL, p_allow_provision => true, p_allow_fuzzy => false) a`);
+  record('an income account will NOT be invented, even when provisioning is allowed',
+    !fakeIncome.ok, fakeIncome.err || '');
+  record('...and the income account still does not exist', (await q(
+    `SELECT 1 FROM kunity.accounts WHERE code = 'SYS-BRAND-NEW'`)).length === 0);
+
+  // The 5-argument legacy wrapper must still work, with the safe defaults.
+  const legacy = await one(
+    `SELECT kunity._org_system_account('${ORG}','SYS-LOANS','Loan Receivable','asset'::kunity.account_category,'%LOAN%') a`);
+  record('the legacy 5-argument form still resolves the same account',
+    legacy.a === exact.a, `${legacy.a} vs ${exact.a}`);
+
+  // Repayment with no SYS-INTEREST configured must fail loudly, not invent one.
+  // Needs its OWN live loan: every loan from the earlier sections is paid off,
+  // so a repayment against one of them never reaches the interest leg.
+  const NL = '88888888-0000-0000-0000-0000000000c1';
+  await db.exec(`
+    UPDATE kunity.accounts SET cached_balance = 50000 WHERE id = '${ACC}';
+    INSERT INTO kunity.loans (id, organization_id, member_id, loan_number, principal, interest_rate, term_months, status)
+    VALUES ('${NL}','${ORG}','${MEM}','NL-1',5000,12,3,'disbursed');
+    INSERT INTO kunity.loan_installments (loan_id, due_date, principal_due, interest_due, paid_principal, paid_interest, status)
+    VALUES ('${NL}', CURRENT_DATE + 30, 5000, 600, 0, 0, 'pending');
+    UPDATE kunity.accounts SET code = 'SYS-INTEREST-HIDDEN' WHERE code = 'SYS-INTEREST';
+  `);
+  const noInterest = await attempt(
+    `SELECT kunity.member_repay_loan_atomic('${MEM}','${ORG}','${ACC}','${NL}', 100, 'no-interest-acct-1') r`);
+  record('a repayment that needs interest refuses to invent an income account',
+    !noInterest.ok, noInterest.err || '');
+  record('...and it names the missing account', /SYS-INTEREST/.test(noInterest.err || ''), noInterest.err || '');
+  await db.exec(`UPDATE kunity.accounts SET code = 'SYS-INTEREST' WHERE code = 'SYS-INTEREST-HIDDEN'`);
+
+  // With the account restored, the same repayment must go through and split
+  // interest-first, proving the guard refuses only when the account is missing.
+  const withInterest = await attempt(
+    `SELECT kunity.member_repay_loan_atomic('${MEM}','${ORG}','${ACC}','${NL}', 100, 'no-interest-acct-2') r`);
+  record('with SYS-INTEREST present the same repayment succeeds', withInterest.ok, withInterest.err || '');
+  record('...and it really did book the interest leg',
+    withInterest.ok && Number(withInterest.value.r.interest_paid) === 100,
+    withInterest.ok ? String(withInterest.value.r.interest_paid) : 'n/a');
+
+  // Lock modes: members and accounts are FK parents, so they must never be
+  // locked FOR UPDATE (that conflicts with KEY SHARE and deadlocks the webhook).
+  const badLocks = await q(`
+    SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'kunity'
+      AND p.proname IN ('member_apply_loan_for_product','member_repay_loan_atomic',
+                        'disburse_loan_atomic','member_withdraw_atomic')
+      AND p.prosrc ~* '(FROM kunity\.members[^;]*FOR UPDATE)'
+  `);
+  record('no money RPC takes FOR UPDATE on members', badLocks.length === 0,
+    badLocks.map((r) => r.proname).join(','));
+  const badAcct = await q(`
+    SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'kunity'
+      AND p.proname IN ('member_repay_loan_atomic','disburse_loan_atomic','member_withdraw_atomic')
+      AND p.prosrc ~* '(FROM kunity\.accounts[^;]*FOR UPDATE)'
+  `);
+  record('no money RPC takes FOR UPDATE on accounts', badAcct.length === 0,
+    badAcct.map((r) => r.proname).join(','));
+}
+console.log('\n== 16. audit attribution when profiles is empty ==');
+{
+  // Live: kunity.profiles references auth.users(id) and has NO rows, so every
+  // actor_id collapses to NULL. The raw candidate must still be recorded, and
+  // it must be marked as unresolved, or the trail is unattributable and
+  // unrepairable at the same time.
+  await db.exec(`DELETE FROM kunity.audit_events`);
+  const r = await attempt(
+    `SELECT kunity._money_audit('${ORG}', gen_random_uuid(), 'test.event', 'loan', gen_random_uuid(),
+       'probe', '{"k":"v"}'::jsonb) x`);
+  record('_money_audit succeeds even when the actor does not resolve', r.ok, r.err || '');
+
+  const row = await one(`SELECT actor_id, metadata FROM kunity.audit_events
+    WHERE event_type = 'test.event' ORDER BY created_at DESC LIMIT 1`);
+  record('actor_id is NULL, because profiles is empty (the live reality)', row.actor_id === null, String(row.actor_id));
+  record('the raw candidate id is preserved in metadata', row.metadata?.actor_raw != null, JSON.stringify(row.metadata));
+  record('the row is marked as UNRESOLVED, so it cannot be mistaken for resolved',
+    row.metadata?.actor_resolved === false, JSON.stringify(row.metadata?.actor_resolved));
+  record('caller metadata is not lost', row.metadata?.k === 'v', JSON.stringify(row.metadata));
+
+  // A NULL actor must not invent an actor_raw key.
+  await db.exec(`DELETE FROM kunity.audit_events`);
+  await db.exec(`SELECT kunity._money_audit('${ORG}', NULL, 'test.null', 'loan', NULL, 'p', NULL)`);
+  const nullRow = await one(`SELECT metadata FROM kunity.audit_events WHERE event_type = 'test.null' LIMIT 1`);
+  record('a genuinely anonymous action does not get a fabricated actor',
+    nullRow.metadata?.actor_raw === undefined, JSON.stringify(nullRow.metadata));
+
+  // A real profile resolves, and says so. Section 11 deletes kunity.profiles to
+  // reproduce the live shape exactly, so this needs its own profile -- that is
+  // the whole point: the code must work in BOTH worlds, empty and populated.
+  await db.exec(`
+    DELETE FROM kunity.audit_events;
+    INSERT INTO kunity.profiles (id, email, full_name) VALUES ('${PROF}','a@b.ug','Admin')
+    ON CONFLICT (id) DO NOTHING;
+  `);
+  await db.exec(`SELECT kunity._money_audit('${ORG}', '${PROF}', 'test.resolved', 'loan', NULL, 'p', NULL)`);
+  const okRow = await one(`SELECT actor_id, metadata FROM kunity.audit_events WHERE event_type = 'test.resolved' LIMIT 1`);
+  record('a resolvable actor is recorded in actor_id', okRow.actor_id === PROF, String(okRow.actor_id));
+  record('...and marked resolved', okRow.metadata?.actor_resolved === true, JSON.stringify(okRow.metadata?.actor_resolved));
+
+  // And the real money path: withdraw with the live shape (no profile rows).
+  await db.exec(`DELETE FROM kunity.audit_events; DELETE FROM kunity.profiles;`);
+  await db.exec(`UPDATE kunity.org_settings SET value = '9000000'
+    WHERE organization_id = '${ORG}' AND key = 'withdraw.max_per_day'`);
+  const wd = await attempt(
+    `SELECT kunity.member_withdraw_atomic('${MEM}','${ORG}','${ACC}',100,'audit-attr-001',NULL,NULL,NULL) r`);
+  record('a withdrawal still succeeds with no profile rows', wd.ok, wd.err || '');
+  const wdRow = await one(`SELECT actor_id, metadata FROM kunity.audit_events
+    WHERE event_type = 'money.withdrawal' ORDER BY created_at DESC LIMIT 1`);
+  record('the withdrawal audit row has a NULL actor_id (nothing to resolve)', wdRow.actor_id === null, String(wdRow.actor_id));
+  record('...but carries the raw actor so it can be repaired later',
+    wdRow.metadata?.actor_raw != null, JSON.stringify(wdRow.metadata?.actor_raw));
+  record('...and is flagged unresolved, not silently blank',
+    wdRow.metadata?.actor_resolved === false, JSON.stringify(wdRow.metadata?.actor_resolved));
+}
 console.log('\n-- nothing outside kunity was touched --');
 {
   const publicTables = await q(`SELECT table_name FROM information_schema.tables

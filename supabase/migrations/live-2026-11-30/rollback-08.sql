@@ -1,22 +1,31 @@
 -- ============================================================================
--- Rollback for 08_balance_reconciliation.sql
+-- Rollback for 08_balance_reconciliation.sql (opening balances + safe reconcile)
 --
--- Drops the reconciliation function and the three views. It does NOT undo any
--- balance that reconcile_money_balances(p_apply => true) already corrected:
--- those corrections were audited individually in kunity.audit_events
--- (event_type = 'money.reconciliation', metadata.before / metadata.after), and
--- that audit trail is what you restore from if a correction was wrong.
+-- Removes the reconciliation function, the three views, and the opening-balance
+-- table.
 --
--- Nothing else in the pack depends on these objects, so this file can be run on
--- its own without taking the withdrawal path down.
+-- WARNING: dropping kunity.account_opening_balances destroys the record of which
+-- balances were brought forward. The journal entries it created are NOT touched
+-- by this file (they live in journal_entries / journal_lines against
+-- SYS-OPENING-BALANCE), so the money side survives -- but the provenance --
+-- who declared the opening balance, when, and why -- does not. Export the table
+-- first:
+--
+--   SELECT * FROM kunity.account_opening_balances;
+--
+-- Nothing else in the pack depends on these objects; the withdrawal path stays
+-- up if this is run on its own.
 -- ============================================================================
 
 BEGIN;
 
 DROP FUNCTION IF EXISTS kunity.reconcile_money_balances(UUID, BOOLEAN, UUID);
+DROP FUNCTION IF EXISTS kunity.post_opening_balance(UUID, NUMERIC, DATE, TEXT, UUID);
 
-DROP VIEW IF EXISTS kunity.v_float_position;
 DROP VIEW IF EXISTS kunity.v_balance_drift;
 DROP VIEW IF EXISTS kunity.v_account_ledger_balance;
+DROP VIEW IF EXISTS kunity.v_float_position;
+
+DROP TABLE IF EXISTS kunity.account_opening_balances;
 
 COMMIT;

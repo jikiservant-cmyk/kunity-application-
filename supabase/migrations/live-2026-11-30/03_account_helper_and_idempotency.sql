@@ -55,7 +55,13 @@ CREATE OR REPLACE FUNCTION kunity._org_system_account(
   p_code            TEXT,
   p_name            TEXT,
   p_category        kunity.account_category,
-  p_pattern         TEXT
+  -- No defaults on the extended form, deliberately. With defaults, a 5-argument
+  -- call matches BOTH this function and the legacy wrapper below, and Postgres
+  -- refuses it as ambiguous (42725). Making all seven required keeps every
+  -- arity resolvable, and forces each caller to state what it is opting into.
+  p_deprecated_pattern TEXT,
+  p_allow_provision    BOOLEAN,
+  p_allow_fuzzy        BOOLEAN
 )
 RETURNS UUID
 LANGUAGE plpgsql
@@ -82,20 +88,37 @@ BEGIN
     RETURN v_id;
   END IF;
 
-  -- 2. Fuzzy match within the right category.
-  IF p_pattern IS NOT NULL AND p_pattern <> '' THEN
+  -- 2. Fuzzy match -- OFF BY DEFAULT, and opt-in per call site.
+  --
+  --    This used to run for every caller. In a money path a pattern match is how
+  --    cash silently posts to the wrong account: '%INTEREST%' would happily
+  --    return an account called "Interest Payable", and '%LOAN%' could return a
+  --    member-facing "Loan Interest" expense account. The loan RPCs now pass
+  --    p_allow_fuzzy := false and rely on exact codes only. A missing system
+  --    account is an operator problem and should surface as an error, not be
+  --    guessed at.
+  --    p_deprecated_pattern is kept only so the argument list stays stable for
+  --    existing callers; it is ignored unless p_allow_fuzzy is true.
+  IF p_allow_fuzzy IS TRUE AND p_deprecated_pattern IS NOT NULL
+     AND p_deprecated_pattern <> '' THEN
     SELECT id INTO v_id
     FROM kunity.accounts
     WHERE organization_id = p_organization_id
       AND member_id IS NULL
       AND account_category = p_category
-      AND (code ILIKE p_pattern OR name ILIKE p_pattern)
+      AND (code ILIKE p_deprecated_pattern OR name ILIKE p_deprecated_pattern)
     ORDER BY is_system DESC, created_at ASC
     LIMIT 1;
 
     IF v_id IS NOT NULL THEN
       RETURN v_id;
     END IF;
+  END IF;
+
+  -- 2b. Provisioning is opt-in too. A read-only "give me the loan receivable
+  --     account" must never CREATE one as a side effect.
+  IF p_allow_provision IS NOT TRUE THEN
+    RETURN NULL;
   END IF;
 
   -- 3. Self-provision.
@@ -118,6 +141,18 @@ BEGIN
     RETURN v_id;
   END IF;
 
+  -- REFUSE to invent an income or equity account. A provisioned income account
+  -- has no rate, no schedule and no owner: posting interest into a brand-new
+  -- zero-configuration account silently changes where revenue lands, and nobody
+  -- can reconcile it later. Only balance-sheet holding accounts (asset,
+  -- liability) may be provisioned.
+  IF p_category NOT IN ('asset', 'liability') THEN
+    RAISE EXCEPTION
+      'System account % (%) does not exist and cannot be auto-created in category %; create it in the chart of accounts first',
+      p_code, p_name, p_category
+      USING ERRCODE = '22023';
+  END IF;
+
   INSERT INTO kunity.accounts (
     organization_id, member_id, name, code, account_category,
     currency, cached_balance, is_active, is_system, created_at
@@ -131,7 +166,33 @@ BEGIN
 END;
 $fn$;
 
+-- The 5-argument form is kept as a delegating wrapper so a caller that has not
+-- been redeployed does not break on a missing function. It gets the SAFE
+-- defaults: exact code only (the pattern argument is ignored), provisioning on
+-- for asset/liability, fuzzy off. It cannot reach the old fuzzy behaviour at all.
+CREATE OR REPLACE FUNCTION kunity._org_system_account(
+  p_organization_id    UUID,
+  p_code               TEXT,
+  p_name               TEXT,
+  p_category           kunity.account_category,
+  p_pattern            TEXT
+)
+RETURNS UUID
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = pg_catalog, kunity, pg_temp
+AS $fn$
+  SELECT kunity._org_system_account(
+    p_organization_id, p_code, p_name, p_category,
+    p_deprecated_pattern => p_pattern,
+    p_allow_provision    => true,
+    p_allow_fuzzy        => false
+  );
+$fn$;
+
 REVOKE ALL ON FUNCTION kunity._org_system_account(UUID, TEXT, TEXT, kunity.account_category, TEXT)
+  FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION kunity._org_system_account(UUID, TEXT, TEXT, kunity.account_category, TEXT, BOOLEAN, BOOLEAN)
   FROM PUBLIC, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
@@ -303,13 +364,35 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, kunity, pg_temp
 AS $fn$
+DECLARE
+  v_actor UUID;
+  v_meta  JSONB;
 BEGIN
+  v_actor := kunity._profile_or_null(p_actor_id);
+
+  -- kunity.profiles references auth.users(id) and is EMPTY live, so actor_id
+  -- collapses to NULL on every row and the audit trail cannot say who moved the
+  -- money. The raw candidate id is therefore recorded inside metadata as
+  -- actor_raw, on every single audit row, whether or not it resolved. That is
+  -- what lets the trail be repaired once profiles is populated: the truth was
+  -- always kept, it just was not in a column.
+  v_meta := COALESCE(p_metadata, '{}'::jsonb);
+  IF p_actor_id IS NOT NULL AND NOT (v_meta ? 'actor_raw') THEN
+    v_meta := v_meta || jsonb_build_object(
+      'actor_raw',       p_actor_id,
+      'actor_resolved',  (v_actor IS NOT NULL)
+    );
+  END IF;
+  IF v_meta ? 'actor_raw' AND NOT (v_meta ? 'actor_resolved') THEN
+    v_meta := v_meta || jsonb_build_object('actor_resolved', (v_actor IS NOT NULL));
+  END IF;
+
   INSERT INTO kunity.audit_events (
     organization_id, actor_id, event_type, entity_type, entity_id,
     description, metadata, ip_address, user_agent
   ) VALUES (
-    p_organization_id, kunity._profile_or_null(p_actor_id), p_event_type, p_entity_type, p_entity_id,
-    p_description, p_metadata, p_ip_address, p_user_agent
+    p_organization_id, v_actor, p_event_type, p_entity_type, p_entity_id,
+    p_description, v_meta, p_ip_address, p_user_agent
   );
 END;
 $fn$;

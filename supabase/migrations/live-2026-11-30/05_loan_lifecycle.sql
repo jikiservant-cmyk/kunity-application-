@@ -98,13 +98,17 @@ BEGIN
     RETURN v_replay;
   END IF;
 
+  -- FOR NO KEY UPDATE, never FOR UPDATE. Eleven FK references point at
+  -- kunity.members and every insert into any of them takes a KEY SHARE lock,
+  -- which conflicts with FOR UPDATE. Holding FOR UPDATE here would block the
+  -- deposit webhook and deadlock against a concurrent withdrawal.
   SELECT m.status, m.profile_id
   INTO v_member_status, v_member_profile
   FROM kunity.members m
   WHERE m.id = p_member_id
     AND m.organization_id = p_organization_id
     AND m.deleted_at IS NULL
-  FOR UPDATE;
+  FOR NO KEY UPDATE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
@@ -323,14 +327,25 @@ DECLARE
   v_p_so_far       numeric := 0;
   v_i_so_far       numeric := 0;
 BEGIN
+  -- Validation FIRST, then the duplicate check. The duplicate check used to run
+  -- against an empty table and pass, and term_months <= 0 only failed after it,
+  -- so a bad term looked like a duplicate-schedule error. The bug was never
+  -- reachable (disbursement runs both inside one transaction), but the ordering
+  -- is what makes it unreachable by construction rather than by luck.
+  IF p_term_months IS NULL OR p_term_months <= 0 THEN
+    RAISE EXCEPTION 'Loan has no valid term_months; cannot build a repayment schedule'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_principal IS NULL OR p_principal <= 0 THEN
+    RAISE EXCEPTION 'Loan has no valid principal; cannot build a repayment schedule'
+      USING ERRCODE = '22023';
+  END IF;
+
   SELECT COUNT(*) INTO v_existing FROM kunity.loan_installments WHERE loan_id = p_loan_id;
   IF v_existing > 0 THEN
     RAISE EXCEPTION 'A repayment schedule already exists for loan %', p_loan_id
       USING ERRCODE = '23505';
-  END IF;
-
-  IF p_term_months IS NULL OR p_term_months <= 0 THEN
-    RAISE EXCEPTION 'Loan has no valid term_months; cannot build a repayment schedule';
   END IF;
 
   IF p_frequency = 'weekly' THEN
@@ -474,7 +489,7 @@ BEGIN
     AND a.member_id = p_member_id
     AND a.organization_id = p_organization_id
     AND a.deleted_at IS NULL
-  FOR UPDATE;
+  FOR NO KEY UPDATE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Member wallet account not found in this organization';
@@ -484,11 +499,19 @@ BEGIN
     RAISE EXCEPTION 'Member wallet account is not active';
   END IF;
 
+  -- Exact code only. WAS: p_pattern => '%LOAN%', which matches ANY account
+  -- whose code or name contains "loan" -- a member-facing loan-interest expense
+  -- account, a "Loan Fees" income account, anything. The receivable leg is the
+  -- asset side of every disbursement; posting it to the wrong account silently
+  -- corrupts the balance sheet. Provisioning stays on for asset accounts so a
+  -- fresh SACCO is not blocked, but it always creates the exact code SYS-LOANS,
+  -- never a guess.
   v_receivable := kunity._org_system_account(
-    p_organization_id, 'SYS-LOANS', 'Loan Receivable', 'asset', '%LOAN%'
+    p_organization_id, 'SYS-LOANS', 'Loan Receivable', 'asset',
+    p_deprecated_pattern => NULL, p_allow_provision => true, p_allow_fuzzy => false
   );
   IF v_receivable IS NULL THEN
-    RAISE EXCEPTION 'Missing loan receivable account for organization %', p_organization_id;
+    RAISE EXCEPTION 'Missing loan receivable account SYS-LOANS for organization %', p_organization_id;
   END IF;
 
   -- Schedule first: if it fails, the loan is still 'approved' and no money moved.
@@ -500,8 +523,12 @@ BEGIN
 
   v_new_balance := COALESCE(v_account.cached_balance, 0) + p_disbursement_amount;
 
+  -- In-statement arithmetic, not an absolute write. `SET cached_balance =
+  -- v_new_balance` trusts a value read earlier and silently overwrites anything
+  -- another transaction wrote in between. Same defect class as the withdrawal
+  -- float fix.
   UPDATE kunity.accounts
-  SET cached_balance = v_new_balance, updated_at = NOW()
+  SET cached_balance = cached_balance + p_disbursement_amount, updated_at = NOW()
   WHERE id = v_account.id;
 
   INSERT INTO kunity.journal_entries (
@@ -624,14 +651,19 @@ BEGIN
     RETURN v_replay;
   END IF;
 
-  -- Lock order: member -> account -> loan.
+  -- Lock order, and every money RPC must follow it:
+  --   members -> accounts -> loans -> loan_installments
+  -- FOR NO KEY UPDATE on members and accounts because both are FK parents
+  -- (members: 11 refs, accounts: 4 refs). FOR UPDATE conflicted with the
+  -- KEY SHARE those inserts take, which is a deadlock against the deposit
+  -- webhook, not a theoretical risk.
   SELECT m.id, m.status, m.profile_id
   INTO v_member
   FROM kunity.members m
   WHERE m.id = p_member_id
     AND m.organization_id = p_organization_id
     AND m.deleted_at IS NULL
-  FOR UPDATE;
+  FOR NO KEY UPDATE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Member not found in this organization' USING ERRCODE = '42501';
@@ -651,7 +683,7 @@ BEGIN
     AND a.member_id = p_member_id
     AND a.organization_id = p_organization_id
     AND a.deleted_at IS NULL
-  FOR UPDATE;
+  FOR NO KEY UPDATE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Account not found' USING ERRCODE = '42501';
@@ -728,18 +760,27 @@ BEGIN
     WHERE id = v_inst.id;
   END LOOP;
 
+  -- Exact code only -- see disburse_loan_atomic for why '%LOAN%' was removed.
   v_receivable := kunity._org_system_account(
-    p_organization_id, 'SYS-LOANS', 'Loan Receivable', 'asset', '%LOAN%'
+    p_organization_id, 'SYS-LOANS', 'Loan Receivable', 'asset',
+    p_deprecated_pattern => NULL, p_allow_provision => true, p_allow_fuzzy => false
   );
   IF v_receivable IS NULL THEN
-    RAISE EXCEPTION 'Missing loan receivable account for organization %', p_organization_id;
+    RAISE EXCEPTION 'Missing loan receivable account SYS-LOANS for organization %', p_organization_id;
   END IF;
 
   v_new_balance := COALESCE(v_account.cached_balance, 0) - p_amount;
 
+  -- Subtract in the statement and put the guard in the WHERE, so a concurrent
+  -- debit cannot be lost and cannot overdraw. The pre-check above gives the
+  -- friendly message; this is the one that actually holds under concurrency.
   UPDATE kunity.accounts
-  SET cached_balance = v_new_balance, updated_at = NOW()
-  WHERE id = p_account_id;
+  SET cached_balance = cached_balance - p_amount, updated_at = NOW()
+  WHERE id = p_account_id AND cached_balance >= p_amount;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Insufficient funds' USING ERRCODE = '22023';
+  END IF;
 
   INSERT INTO kunity.journal_entries (
     organization_id, reference, description, source_module, created_by, created_at, updated_at
@@ -768,11 +809,18 @@ BEGIN
   END IF;
 
   IF v_to_interest > 0 THEN
+    -- Exact code, and NO provisioning. An auto-created income account has no
+    -- rate and no owner: revenue would land somewhere nobody configured and
+    -- nobody could reconcile. _org_system_account now refuses to create an
+    -- income account at all, so this either finds SYS-INTEREST or fails loudly.
     v_interest_acc := kunity._org_system_account(
-      p_organization_id, 'SYS-INTEREST', 'Interest Income', 'income', '%INTEREST%'
+      p_organization_id, 'SYS-INTEREST', 'Interest Income', 'income',
+      p_deprecated_pattern => NULL, p_allow_provision => false, p_allow_fuzzy => false
     );
     IF v_interest_acc IS NULL THEN
-      RAISE EXCEPTION 'Missing interest income account for organization %', p_organization_id;
+      RAISE EXCEPTION
+        'Missing interest income account SYS-INTEREST for organization %; create it in the chart of accounts before taking repayments with an interest component',
+        p_organization_id USING ERRCODE = '22023';
     END IF;
 
     INSERT INTO kunity.journal_lines (
