@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { dispatchPendingPayouts, reconcileUnconfirmedPayouts } from '@/lib/payments/payout-dispatcher';
-import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
+import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth, raiseAlert } from '@/lib/ops-alerts';
 
 /**
@@ -116,7 +116,17 @@ async function runLoanReminders(db: any): Promise<StageResult> {
 }
 
 async function run(req: NextRequest) {
-  if (!cronAuthorized(req)) {
+  // QStash signs a hash of the raw body, so it must be read before anything
+  // parses it. Reading it twice on a NextRequest requires the text() promise to
+  // be the only body consumer, which it is here.
+  const rawBody = await req.text().catch(() => '');
+  const auth = await verifyCronRequest(req, rawBody);
+  if (!auth.ok) {
+    // Log the real reason (missing key vs forged signature) but never return it:
+    // telling an attacker which check failed tells them what to fix.
+    console.error(
+      `[cron tick] rejected (${auth.reason}); verify mode=${cronAuthMode()}`
+    );
     return NextResponse.json(CRON_UNAUTHORIZED, { status: 401 });
   }
 
@@ -156,6 +166,7 @@ async function run(req: NextRequest) {
     {
       success: allOk,
       checked_at: new Date().toISOString(),
+      authenticated_via: auth.via,
       stages,
     },
     { status: allOk ? 200 : 207 }

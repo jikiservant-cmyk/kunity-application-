@@ -1,0 +1,122 @@
+# Wiring the payout scheduler to QStash
+
+No `vercel.json`. One QStash schedule calls one URL.
+
+**READ THIS FIRST — the free tier does not fit every minute.**
+
+QStash's free plan allows **1,000 messages/day** (10 active schedules). A
+once-a-minute schedule is **1,440 deliveries/day** — 440 over the limit, and
+retries count too. Pick one:
+
+| Option | Interval | Messages/day | Fits free tier? |
+|---|---|---|---|
+| **Every 5 minutes** | `*/5 * * * *` | 288 | ✅ yes, comfortable |
+| Every minute | `* * * * *` | 1,440 | ❌ needs Pay as You Go (~$0.02/day) |
+
+**Start at every 5 minutes on the free tier.** The trade-off is decided and
+safe: a withdrawal can wait up to 5 minutes before the dispatcher picks it up.
+Money is never lost in that window — it is debited and queued in the same
+transaction, so the member's balance is already correct. They are just paid
+within 5 minutes instead of 1. If that latency is unacceptable, upgrade to Pay
+as You Go and move to `* * * * *` — nothing in the code changes.
+
+---
+
+## 1. Environment variables
+
+```bash
+# QStash console -> Settings -> API keys / Signing keys
+QSTASH_TOKEN=<from Upstash console>                    # only needed to CREATE the schedule
+QSTASH_CURRENT_SIGNING_KEY=<from Upstash console>      # needed by the app at runtime
+QSTASH_NEXT_SIGNING_KEY=<from Upstash console>         # needed by the app at runtime
+
+# The exact public URL QStash will call, no trailing slash
+APP_BASE_URL=https://your-domain.com
+
+# 'transition' (default) = QStash OR bearer secret
+# 'require'              = QStash only
+QSTASH_VERIFY=transition
+```
+
+`CRON_SECRET` may **stay set** — it is used by the manual/`curl` path and by the
+old bearer mode. Keep it; do not rotate it during migration.
+
+## 2. Create the schedule
+
+One-off, from your machine:
+
+```bash
+curl -X POST https://qstash.upstash.io/v2/schedules/https://your-domain.com/api/cron/tick \
+  -H "Authorization: Bearer $QSTASH_TOKEN" \
+  -H "Upstash-Cron: */5 * * * *"
+```
+
+Verify it exists:
+
+```bash
+curl https://qstash.upstash.io/v2/schedules -H "Authorization: Bearer $QSTASH_TOKEN"
+```
+
+Or in the Upstash console: **QStash → Schedules → Create**.
+
+## 3. Migrate without a payout gap
+
+Deploy in this order. **This order is the whole point** — get it wrong and
+payouts stop silently.
+
+1. Deploy the app with `QSTASH_VERIFY=transition` (or unset) and both signing
+   keys set. **The old scheduler keeps working**, because the bearer path still
+   accepts `CRON_SECRET`.
+2. Create the QStash schedule. Let it run at least one cycle.
+3. Call the tick endpoint and check the response says
+   `"authenticated_via": "qstash"`. If it says `"bearer"`, the schedule is not
+   reaching the route yet — stop and fix before step 4.
+4. Only now turn off the old scheduler (host cron / GitHub Action).
+5. Optionally set `QSTASH_VERIFY=require` to lock the route to QStash alone.
+
+## 4. Prove it
+
+```bash
+curl -i https://your-domain.com/api/cron/tick -X POST \
+  -H "Authorization: Bearer $CRON_SECRET"
+```
+
+Expected body:
+
+```json
+{
+  "success": true,
+  "authenticated_via": "bearer",
+  "stages": {
+    "payouts":      { "ok": true, "processed": 0, "sent": 0, "failed": 0 },
+    "health":       { "ok": true, "needs_review": 0 },
+    "loan_reminders": { "ok": true }
+  }
+}
+```
+
+- **401** — wrong secret, or (in `require` mode) no QStash signature.
+- **200** — everything worked.
+- **207** — partial; read `stages.<name>.error`.
+
+Then confirm QStash itself is delivering: **QStash console → Logs** should show
+`200` every interval, not `401`. A `401` there means `APP_BASE_URL` does not
+exactly match the URL in the schedule — that is the single most common
+integration mistake, and it presents as "invalid signature."
+
+## 5. What is now true about security
+
+The route is only reachable by something that can prove itself:
+
+| Attempt | Result |
+|---|---|
+| No credentials | 401 |
+| Wrong bearer secret | 401 |
+| Forged QStash JWT | 401 |
+| Valid JWT, tampered body | 401 — body hash mismatch |
+| Valid JWT, replayed to another route | 401 — url is signed |
+| Expired / wrong-issuer JWT | 401 |
+| Replay of a captured request > 5 min later | 401 |
+
+Verified by `test/qstash-auth-tests.mjs` — **19/19**, driving the real
+`@upstash/qstash` `Receiver`, signing real JWTs with the real algorithm.

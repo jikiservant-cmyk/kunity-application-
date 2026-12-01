@@ -146,7 +146,9 @@ const req = (auth = `Bearer ${SECRET}`) => ({
   headers: {
     get: (k) => (k.toLowerCase() === 'authorization' ? auth : null),
   },
-  nextUrl: { searchParams: new URLSearchParams() },
+  nextUrl: { pathname: '/api/cron/tick', searchParams: new URLSearchParams() },
+  // QStash verification hashes the raw body, so the route reads it first.
+  text: async () => '',
 });
 
 const reset = () => {
