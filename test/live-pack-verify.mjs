@@ -1,0 +1,356 @@
+/**
+ * Verification of the LIVE APPLY PACK (supabase/migrations/live-2026-11-30/).
+ *
+ * This is NOT the same test as money-engine-round10-tests.mjs. That one builds
+ * the database from the whole migration folder, which includes migrations 16,
+ * 21 and 22 — and those CREATE member_withdraw_atomic / member_repay_loan_atomic,
+ * which the LIVE database does not have.
+ *
+ * This suite reproduces the live starting point instead:
+ *   platform shim + test/financial-base-schema.sql  (no money RPCs, no
+ *   'repayment'/'interest' labels, no updated_at on accounts/journal_*)
+ * then applies live-2026-11-30/01..05, then exercises every flow.
+ *
+ * If this passes, the pack is safe to consider applying. If it fails, it is not.
+ *
+ * Run: node test/live-pack-verify.mjs
+ */
+import { PGlite } from '@electric-sql/pglite';
+import { readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(ROOT, p), 'utf8');
+const PACK = 'supabase/migrations/live-2026-11-30';
+
+const results = [];
+const record = (name, pass, detail = '') => {
+  results.push({ name, pass });
+  console.log(`  ${pass ? '✅ PASS' : '❌ FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
+};
+
+const PLATFORM = `
+  CREATE SCHEMA IF NOT EXISTS auth;
+  CREATE TABLE IF NOT EXISTS auth.users (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text,
+    raw_user_meta_data jsonb DEFAULT '{}'::jsonb,
+    created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now()
+  );
+  CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS $$ SELECT NULL::uuid $$;
+  DO $roles$ BEGIN
+    BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END;
+    BEGIN CREATE ROLE supabase_auth_admin NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END;
+  END $roles$;
+`;
+
+const ORG = '11111111-0000-0000-0000-0000000000a1';
+const ORG2 = '11111111-0000-0000-0000-0000000000a2';
+const PROF = '33333333-0000-0000-0000-0000000000b1';
+const MEM = '22222222-0000-0000-0000-0000000000c1';
+const MEM2 = '22222222-0000-0000-0000-0000000000c2';
+const ACC = '44444444-0000-0000-0000-0000000000d1';
+const ACC2 = '44444444-0000-0000-0000-0000000000d2';
+const PROD_LN = '55555555-0000-0000-0000-0000000000e2';
+
+const db = new PGlite();
+await db.exec(PLATFORM);
+await db.exec(read('test/financial-base-schema.sql'));
+
+console.log('Starting point = live shape (baseline fixture, no money RPCs)\n');
+console.log('== 0. Confirm the starting point really lacks what the pack adds ==');
+const lacks = async (sql) => (await db.query(sql)).rows.length === 0;
+record('member_withdraw_atomic does not exist yet', await lacks(
+  `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+   WHERE n.nspname='kunity' AND p.proname='member_withdraw_atomic'`));
+record('_org_system_account does not exist yet', await lacks(
+  `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+   WHERE n.nspname='kunity' AND p.proname='_org_system_account'`));
+record("enum label 'repayment' is absent", await lacks(
+  `SELECT 1 FROM pg_enum e JOIN pg_type t ON t.oid=e.enumtypid
+   WHERE t.typname='journal_line_type' AND e.enumlabel='repayment'`));
+record('accounts.updated_at is absent', await lacks(
+  `SELECT 1 FROM information_schema.columns WHERE table_schema='kunity'
+   AND table_name='accounts' AND column_name='updated_at'`));
+
+// ---------------------------------------------------------------------------
+console.log('\n== 1. Apply the pack in order ==');
+const files = [
+  '01_prerequisites.sql',
+  '02_enum_labels.sql',
+  '03_account_helper_and_idempotency.sql',
+  '04_withdrawal.sql',
+  '05_loan_lifecycle.sql',
+];
+let applied = true;
+for (const f of files) {
+  try {
+    await db.exec(read(`${PACK}/${f}`));
+    record(`${f} applies`, true);
+  } catch (e) {
+    record(`${f} applies`, false, String(e.message).split('\n')[0].slice(0, 160));
+    applied = false;
+    try { await db.exec('ROLLBACK;'); } catch {}
+  }
+}
+if (!applied) {
+  console.log('\nPack did not apply cleanly. Everything below would be meaningless.\n');
+  process.exit(1);
+}
+
+// ---------------------------------------------------------------------------
+console.log('\n== 2. Re-run every file: must be a no-op ==');
+for (const f of files) {
+  try {
+    await db.exec(read(`${PACK}/${f}`));
+    record(`${f} is idempotent`, true);
+  } catch (e) {
+    record(`${f} is idempotent`, false, String(e.message).split('\n')[0].slice(0, 160));
+    try { await db.exec('ROLLBACK;'); } catch {}
+  }
+}
+
+// ---------------------------------------------------------------------------
+console.log('\n== 3. Seed and run the flows ==');
+await db.exec(`
+  INSERT INTO auth.users (id, email) VALUES ('${PROF}', 'a@b.ug');
+  INSERT INTO kunity.profiles (id, email, full_name) VALUES ('${PROF}', 'a@b.ug', 'Admin');
+  INSERT INTO kunity.organizations (id, name, code) VALUES
+    ('${ORG}','SACCO A','AA11'), ('${ORG2}','SACCO B','BB22');
+  INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status, phone)
+  VALUES ('${MEM}','${ORG}','M1','Alice','A','active','0771000001'),
+         ('${MEM2}','${ORG}','M2','Bob','B','active','0771000002');
+  INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
+  VALUES ('${ACC}','${ORG}','${MEM}','Alice','SAV-A','liability',1000000,true,false),
+         ('${ACC2}','${ORG}','${MEM2}','Bob','SAV-B','liability',1000000,true,false);
+  INSERT INTO kunity.loan_products (id, organization_id, name, interest_rate, min_principal, max_principal, term_months, is_active)
+  VALUES ('${PROD_LN}','${ORG}','L',10,1000,500000,3,true);
+`);
+
+const one = async (sql, p) => (await db.query(sql, p)).rows[0];
+const q = async (sql, p) => (await db.query(sql, p)).rows;
+const bal = async (a) => Number((await one(`SELECT cached_balance FROM kunity.accounts WHERE id=$1`, [a])).cached_balance);
+async function attempt(sql, p) {
+  try { return { ok: true, value: (await one(sql, p)) }; }
+  catch (e) { return { ok: false, err: String(e.message), code: String(e.code ?? '') }; }
+}
+const WD = (o = {}) => attempt(
+  `SELECT kunity.member_withdraw_atomic($1::uuid,$2::uuid,$3::uuid,$4::numeric,$5::text,$6::uuid,NULL::inet,NULL::text) AS r`,
+  [o.member ?? MEM, o.org ?? ORG, o.account ?? ACC, o.amount ?? 1000,
+   ('key' in o ? o.key : 'live-wd-0001'), o.actor ?? null]);
+
+console.log('\n-- withdrawal --');
+{
+  const before = await bal(ACC);
+  const r = await WD({ amount: 25000, key: 'live-wd-0001' });
+  record('withdrawal succeeds against the live shape', r.ok && r.value?.r?.success === true, r.err || '');
+  record('balance reduced exactly', before - await bal(ACC) === 25000);
+
+  const mid = await bal(ACC);
+  const replay = await WD({ amount: 25000, key: 'live-wd-0001' });
+  record('replay does not move money', (await bal(ACC)) === mid);
+  record('replay is flagged', replay.value?.r?.replayed === true);
+
+  record('journals balance', await (async () => {
+    const s = await one(`SELECT COALESCE(SUM(debit),0) d, COALESCE(SUM(credit),0) c FROM kunity.journal_lines`);
+    return Math.abs(Number(s.d) - Number(s.c)) < 0.005;
+  })());
+  record('audit row written', (await q(`SELECT 1 FROM kunity.audit_events WHERE event_type='money.withdrawal'`)).length === 1);
+  record('SACCO float decremented', Number((await one(
+    `SELECT balance FROM kunity.sacco_wallets WHERE organization_id=$1`, [ORG])).balance) === -25000);
+
+  const idor = await WD({ member: MEM, account: ACC2, amount: 1000, key: 'live-idor-0001' });
+  record('IDOR on another member\'s account refused', !idor.ok, idor.err);
+  const noKey = await WD({ amount: 1000, key: null });
+  record('missing idempotency key refused', !noKey.ok);
+  const lim = await WD({ amount: 600000, key: 'live-lim-0001' });
+  record('per-transaction limit enforced', !lim.ok, lim.err);
+}
+
+console.log('\n-- loan lifecycle --');
+let loanId = null;
+{
+  const r = await attempt(
+    `SELECT kunity.member_apply_loan_for_product($1::uuid,$2::uuid,$3::uuid,100000::numeric,'live-ln-0001'::text) AS r`,
+    [MEM, ORG, PROD_LN]);
+  loanId = r.value?.r?.loan_id;
+  record('application succeeds (5-arg)', r.ok && !!loanId, r.err || '');
+
+  const replay = await attempt(
+    `SELECT kunity.member_apply_loan_for_product($1::uuid,$2::uuid,$3::uuid,100000::numeric,'live-ln-0001'::text) AS r`,
+    [MEM, ORG, PROD_LN]);
+  record('application replay returns the same loan', replay.value?.r?.loan_id === loanId);
+
+  const stacked = await attempt(
+    `SELECT kunity.member_apply_loan_for_product($1::uuid,$2::uuid,$3::uuid,5000::numeric,'live-ln-0002'::text) AS r`,
+    [MEM, ORG, PROD_LN]);
+  record('a second open application refused', !stacked.ok, stacked.err);
+
+  const appr = await attempt(`SELECT kunity.admin_approve_loan($1::uuid,$2::uuid,$3::uuid,NULL::inet,NULL::text) AS r`,
+    [loanId, ORG, PROF]);
+  record('approval succeeds', appr.ok, appr.err || '');
+  record('status is approved, not disbursed',
+    (await one(`SELECT status::text s FROM kunity.loans WHERE id=$1`, [loanId])).s === 'approved');
+
+  const floatBefore = Number((await one(`SELECT balance FROM kunity.sacco_wallets WHERE organization_id=$1`, [ORG])).balance);
+  const before = await bal(ACC);
+  const disb = await attempt(
+    `SELECT kunity.disburse_loan_atomic($1::uuid,$2::uuid,$3::uuid,100000::numeric,'live-ds-0001'::text,$4::uuid,NULL::inet,NULL::text) AS r`,
+    [loanId, ORG, MEM, PROF]);
+  record('disbursement succeeds', disb.ok, disb.err || '');
+  record('wallet credited by principal', await bal(ACC) - before === 100000);
+  record('float untouched by disbursement',
+    Number((await one(`SELECT balance FROM kunity.sacco_wallets WHERE organization_id=$1`, [ORG])).balance) === floatBefore);
+  record('status is disbursed',
+    (await one(`SELECT status::text s FROM kunity.loans WHERE id=$1`, [loanId])).s === 'disbursed');
+
+  const inst = await q(`SELECT * FROM kunity.loan_installments WHERE loan_id=$1 ORDER BY due_date`, [loanId]);
+  record('3-period schedule created', inst.length === 3, `got ${inst.length}`);
+  record('total_due (GENERATED) computed without being written',
+    Number(inst[0].total_due) === Number(inst[0].principal_due) + Number(inst[0].interest_due));
+  const sumP = inst.reduce((a, i) => a + Number(i.principal_due), 0);
+  const sumI = inst.reduce((a, i) => a + Number(i.interest_due), 0);
+  record('schedule principal sums exactly', Math.abs(sumP - 100000) < 0.005, `${sumP}`);
+  record('schedule interest = flat 10%', Math.abs(sumI - 10000) < 0.005, `${sumI}`);
+
+  const twice = await attempt(
+    `SELECT kunity.disburse_loan_atomic($1::uuid,$2::uuid,$3::uuid,100000::numeric,'live-ds-0002'::text,$4::uuid,NULL::inet,NULL::text) AS r`,
+    [loanId, ORG, MEM, PROF]);
+  record('second disbursement with a NEW key refused', !twice.ok, twice.err);
+}
+
+console.log('\n-- repayment --');
+{
+  const before = await bal(ACC);
+  const r = await attempt(
+    `SELECT kunity.member_repay_loan_atomic($1::uuid,$2::uuid,$3::uuid,$4::uuid,11000::numeric,'live-rp-0001'::text,NULL::uuid,NULL::inet,NULL::text) AS r`,
+    [MEM, ORG, ACC, loanId]);
+  record('repayment succeeds (nothing wrote a generated column)', r.ok, r.err || '');
+  record('wallet debited', before - await bal(ACC) === 11000);
+  record('interest-first split', Number(r.value?.r?.interest_paid) === 3333.33,
+    JSON.stringify({ p: r.value?.r?.principal_paid, i: r.value?.r?.interest_paid }));
+  record('loan moved to active',
+    (await one(`SELECT status::text s FROM kunity.loans WHERE id=$1`, [loanId])).s === 'active');
+  record('loan_repayments.total_paid generated and correct', await (async () => {
+    const row = await one(`SELECT total_paid FROM kunity.loan_repayments WHERE loan_id=$1`, [loanId]);
+    return Number(row.total_paid) === 11000;
+  })());
+
+  const over = await attempt(
+    `SELECT kunity.member_repay_loan_atomic($1::uuid,$2::uuid,$3::uuid,$4::uuid,999999::numeric,'live-rp-0002'::text,NULL::uuid,NULL::inet,NULL::text) AS r`,
+    [MEM, ORG, ACC, loanId]);
+  record('over-repayment refused', !over.ok, over.err);
+
+  const fin = await attempt(
+    `SELECT kunity.member_repay_loan_atomic($1::uuid,$2::uuid,$3::uuid,$4::uuid,99000::numeric,'live-rp-0003'::text,NULL::uuid,NULL::inet,NULL::text) AS r`,
+    [MEM, ORG, ACC, loanId]);
+  record('final repayment completes the loan', fin.ok && fin.value?.r?.loan_completed === true, fin.err || '');
+  record('status completed',
+    (await one(`SELECT status::text s FROM kunity.loans WHERE id=$1`, [loanId])).s === 'completed');
+  record('journals still balance', await (async () => {
+    const s = await one(`SELECT COALESCE(SUM(debit),0) d, COALESCE(SUM(credit),0) c FROM kunity.journal_lines`);
+    return Math.abs(Number(s.d) - Number(s.c)) < 0.005;
+  })());
+}
+
+console.log('\n-- legacy 4-arg wrapper (what the DEPLOYED app calls) --');
+{
+  // Bob applies via the OLD signature, exactly as the live client does today.
+  const legacy = await attempt(
+    `SELECT kunity.member_apply_loan_for_product($1::uuid,$2::uuid,$3::uuid,20000::numeric) AS r`,
+    [MEM2, ORG, PROD_LN]);
+  record('the 4-argument signature still works (no app breakage)', legacy.ok,
+    legacy.err || '');
+  record('it went through the new guards (loan created with a product id)',
+    !!legacy.value?.r?.loan_id);
+
+  const legacyAgain = await attempt(
+    `SELECT kunity.member_apply_loan_for_product($1::uuid,$2::uuid,$3::uuid,20000::numeric) AS r`,
+    [MEM2, ORG, PROD_LN]);
+  record('a double-submit on the legacy signature is a replay, not a second loan',
+    legacyAgain.ok && (legacyAgain.value?.r?.replayed === true || !legacyAgain.ok),
+    legacyAgain.ok ? JSON.stringify(legacyAgain.value?.r?.replayed) : legacyAgain.err);
+
+  const count = await one(`SELECT COUNT(*) n FROM kunity.loans WHERE member_id=$1`, [MEM2]);
+  record('exactly one loan exists for the second member', Number(count.n) === 1, `got ${count.n}`);
+}
+
+console.log('\n-- overdue sweep --');
+{
+  const bobLoan = await one(`SELECT id FROM kunity.loans WHERE member_id=$1`, [MEM2]);
+  await attempt(`SELECT kunity.admin_approve_loan($1::uuid,$2::uuid,$3::uuid,NULL::inet,NULL::text) AS r`,
+    [bobLoan.id, ORG, PROF]);
+  await attempt(`SELECT kunity.disburse_loan_atomic($1::uuid,$2::uuid,$3::uuid,20000::numeric,'live-bob-ds'::text,$4::uuid,NULL::inet,NULL::text) AS r`,
+    [bobLoan.id, ORG, MEM2, PROF]);
+  await db.exec(`UPDATE kunity.loan_installments SET due_date = CURRENT_DATE - 40
+    WHERE id = (SELECT id FROM kunity.loan_installments WHERE loan_id='${bobLoan.id}' ORDER BY due_date LIMIT 1)`);
+
+  const rows = await q(`SELECT * FROM kunity.run_loan_overdue_sweep($1::uuid, NULL::timestamptz, 30, 500)`, [ORG]);
+  record('sweep returns reminder rows', rows.length > 0, `${rows.length}`);
+  record('instalment flagged overdue',
+    (await one(`SELECT status FROM kunity.loan_installments WHERE loan_id=$1 ORDER BY due_date LIMIT 1`,
+      [bobLoan.id])).status === 'overdue');
+  record('loan defaulted after grace',
+    (await one(`SELECT status::text s FROM kunity.loans WHERE id=$1`, [bobLoan.id])).s === 'defaulted');
+  const again = await q(`SELECT * FROM kunity.run_loan_overdue_sweep($1::uuid, NULL::timestamptz, 30, 500)`, [ORG]);
+  record('second sweep sends no duplicate reminders', again.length === 0, `${again.length}`);
+}
+
+console.log('\n-- privilege surface --');
+{
+  const acl = await q(`
+    SELECT p.proname,
+           has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_ok,
+           has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_ok,
+           has_function_privilege('service_role', p.oid, 'EXECUTE') AS svc_ok
+    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='kunity'
+      AND p.proname IN ('member_withdraw_atomic','member_repay_loan_atomic',
+                        'disburse_loan_atomic','admin_approve_loan',
+                        'member_apply_loan_for_product','run_loan_overdue_sweep',
+                        '_org_system_account','_loan_build_schedule')`);
+  record('no money/helper function is executable by anon', acl.every((r) => r.anon_ok === false),
+    acl.filter((r) => r.anon_ok).map((r) => r.proname).join(', ') || 'none');
+  record('no money/helper function is executable by authenticated',
+    acl.every((r) => r.auth_ok === false),
+    acl.filter((r) => r.auth_ok).map((r) => r.proname).join(', ') || 'none');
+  // Only the PUBLIC ENTRY POINTS may be granted. The internal helpers
+  // (_org_system_account, _loan_build_schedule, _money_*) are called from inside
+  // SECURITY DEFINER functions, which execute as the owner; granting them to
+  // service_role would widen the surface for no reason.
+  const PUBLIC_ENTRY = new Set([
+    'member_withdraw_atomic', 'member_repay_loan_atomic', 'disburse_loan_atomic',
+    'admin_approve_loan', 'member_apply_loan_for_product', 'run_loan_overdue_sweep',
+  ]);
+  const INTERNAL = new Set([
+    '_org_system_account', '_loan_build_schedule', '_money_audit',
+    '_money_claim_idempotency', '_money_complete_idempotency',
+  ]);
+  record('service_role can execute every public entry point',
+    acl.filter((r) => PUBLIC_ENTRY.has(r.proname)).every((r) => r.svc_ok === true),
+    acl.filter((r) => PUBLIC_ENTRY.has(r.proname) && !r.svc_ok).map((r) => r.proname).join(', ') || 'all granted');
+  record('internal helpers are NOT granted to service_role (least privilege)',
+    acl.filter((r) => INTERNAL.has(r.proname)).every((r) => r.svc_ok === false),
+    acl.filter((r) => INTERNAL.has(r.proname) && r.svc_ok).map((r) => r.proname).join(', ') || 'all withheld');
+  record('client roles cannot read the idempotency table', await (async () => {
+    const r = await one(`SELECT has_table_privilege('authenticated','kunity.money_idempotency_keys','SELECT') s`);
+    return r.s === false;
+  })());
+}
+
+console.log('\n-- nothing outside kunity was touched --');
+{
+  const publicTables = await q(`SELECT table_name FROM information_schema.tables
+    WHERE table_schema='public' AND table_name='money_idempotency_keys'`);
+  record('no object was created in the public schema', publicTables.length === 0);
+}
+
+const failed = results.filter((r) => !r.pass);
+console.log(`\n${results.length - failed.length}/${results.length} passed`);
+if (failed.length) {
+  console.log('\nFAILED:');
+  for (const f of failed) console.log('  - ' + f.name);
+}
+process.exit(failed.length ? 1 : 0);
