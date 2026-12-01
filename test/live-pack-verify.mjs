@@ -90,6 +90,7 @@ const files = [
   '07_withdrawal_payouts.sql',
   '08_balance_reconciliation.sql',
   '09_payout_reversal_and_loan_repayment.sql',
+  '10_payout_settlement_notification.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -1402,6 +1403,26 @@ console.log('\n== 20. the withdrawal queue cannot pay a member twice ==');
   // constraint ever loses that state the queue wedges.
   record("'sending' is a legal queue status (ambiguous rows park there)", def.includes('sending'));
   record("'pending' is the only claimable state", def.includes('pending'));
+}
+
+console.log('\n== 21. a payout notification settles the queue (file 10) ==');
+{
+  const fn = await q(`SELECT p.prosrc FROM pg_proc p
+    WHERE p.pronamespace='kunity'::regnamespace AND p.proname='settle_payout_from_notification'`);
+  record('settle_payout_from_notification exists', fn.length === 1);
+  const src = fn[0]?.prosrc ?? '';
+  record('it resolves a payout by the Kunity id first', /WHERE id = p_kunity_payout_id/.test(src));
+  record('it can fall back to the NaJiki reference', /provider_ref = p_najiki_reference/.test(src));
+  record('a success marks the payout sent', /status\s*=\s*'sent'/.test(src));
+  record('a success clears the reconciliation marker', /failure_reason = NULL/.test(src));
+  // Delegation, not a second reversal implementation: two copies of "give the
+  // money back" is how the two drift apart.
+  record('a failure delegates to reverse_failed_payout', /kunity\.reverse_failed_payout\(/.test(src));
+  // The dangerous ordering: NaJiki says failed AFTER we recorded sent.
+  record('it refuses to reverse a payout already recorded as sent',
+    /refusing to reverse a paid withdrawal/.test(src));
+  record('an unknown payout is reported, not raised (a retry will not fix it)',
+    /No matching withdrawal payout/.test(src));
 }
 
 console.log('\n-- nothing outside kunity was touched --');

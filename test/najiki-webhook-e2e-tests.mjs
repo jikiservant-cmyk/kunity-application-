@@ -349,6 +349,120 @@ console.log('\n--- 7. Unaddressable notification ---');
   record('a notification with neither reference nor externalEntityId is 400', res.status === 400, `status ${res.status}`);
 }
 
+// ===========================================================================
+// 8. PAYOUT NOTIFICATIONS (direction: 'payout')
+//
+// NaJiki sends these from enqueuePayoutNotificationUnsafe for withdrawals, to
+// the same URL as collections. This is the exact shape it builds:
+//   { direction:'payout', payoutIntentId, reference, status, amount, currency,
+//     providerPayoutId, failureReason, externalEntityId, tenantId, tenantCode,
+//     fundingStatus, metadata }
+// ===========================================================================
+console.log("\n--- 8. Payout notifications ---");
+function payoutNotification(over = {}) {
+  return {
+    direction: 'payout',
+    payoutIntentId: 'pi-1',
+    reference: 'NJK-PAYOUT-1',
+    status: 'success',
+    amount: 900,
+    currency: 'UGX',
+    providerPayoutId: 'MM-1',
+    failureReason: null,
+    externalEntityId: 'member-1',
+    tenantId: 'tenant-1',
+    tenantCode: 'kun-sac',
+    fundingStatus: 'backed',
+    metadata: { kunityPayoutId: 'payout-uuid-1' },
+    ...over,
+  };
+}
+
+{
+  reset();
+  let seen = null;
+  db.rpcHandlers['settle_payout_from_notification'] = (args) => {
+    seen = args;
+    return { data: { success: true, status: 'sent' }, error: null };
+  };
+  const { req } = signedRequest(payoutNotification());
+  const res = await POST(req);
+  record('a payout notification is accepted', res.status === 200, `status ${res.status}`);
+  record('it settles through settle_payout_from_notification, not the collections RPC',
+    seen !== null && !db.rpcCalls.some((c) => c.name === 'process_najiki_webhook'),
+    db.rpcCalls.map((c) => c.name).join(',') || 'none');
+  record('it resolves the payout by the Kunity id NaJiki echoes back',
+    seen?.p_kunity_payout_id === 'payout-uuid-1', String(seen?.p_kunity_payout_id));
+  record('success is passed as p_succeeded = true', seen?.p_succeeded === true);
+  record('the provider reference is passed through',
+    seen?.p_provider_ref === 'MM-1', String(seen?.p_provider_ref));
+}
+
+{
+  reset();
+  let seen = null;
+  db.rpcHandlers['settle_payout_from_notification'] = (args) => {
+    seen = args;
+    return { data: { success: true, status: 'failed' }, error: null };
+  };
+  const { req } = signedRequest(payoutNotification({
+    status: 'failed', failureReason: 'insufficient funds', providerPayoutId: null,
+  }));
+  await POST(req);
+  record('a failed payout notification passes p_succeeded = false', seen?.p_succeeded === false);
+  record('the failure reason is passed through, not swallowed',
+    seen?.p_failure_reason === 'insufficient funds', String(seen?.p_failure_reason));
+}
+
+{
+  // A payout with no Kunity id must still be resolvable by NaJiki's reference.
+  reset();
+  let seen = null;
+  db.rpcHandlers['settle_payout_from_notification'] = (args) => {
+    seen = args;
+    return { data: { success: true }, error: null };
+  };
+  const { req } = signedRequest(payoutNotification({ metadata: {} }));
+  await POST(req);
+  record('without a Kunity id it falls back to the NaJiki reference',
+    seen?.p_najiki_reference === 'NJK-PAYOUT-1' && seen?.p_kunity_payout_id === null,
+    `${seen?.p_kunity_payout_id} / ${seen?.p_najiki_reference}`);
+}
+
+{
+  // Non-terminal payout states must not settle the queue.
+  reset();
+  const { req } = signedRequest(payoutNotification({ status: 'processing' }));
+  const res = await POST(req);
+  record('a processing payout notification is acknowledged without settling',
+    res.status === 200 && db.rpcCalls.length === 0,
+    `status ${res.status}, ${db.rpcCalls.length} rpc calls`);
+}
+
+{
+  // The money HAS moved if a notification arrives, so a settle failure must be
+  // retried by NaJiki rather than swallowed.
+  reset();
+  db.rpcHandlers['settle_payout_from_notification'] = () => ({
+    data: null, error: { message: 'deadlock detected' },
+  });
+  const { req } = signedRequest(payoutNotification());
+  const res = await POST(req);
+  record('a settle failure returns 500 so NaJiki retries', res.status === 500, `status ${res.status}`);
+}
+
+{
+  // A payout notification must never be treated as a collection deposit.
+  reset();
+  db.rpcHandlers['settle_payout_from_notification'] = () => ({ data: { success: true }, error: null });
+  db.rpcHandlers['process_najiki_webhook'] = () => {
+    throw new Error('payout notification must not reach the collections RPC');
+  };
+  const { req } = signedRequest(payoutNotification());
+  const res = await POST(req);
+  record('a payout notification cannot reach the collections RPC', res.status === 200, `status ${res.status}`);
+}
+
 // ---------------------------------------------------------------------------
 const passed = results.filter((r) => r.pass).length;
 const total = results.length;

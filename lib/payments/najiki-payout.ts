@@ -346,11 +346,19 @@ function buildPayoutResult(seed: Partial<PayoutResult>): PayoutResult {
  * WHY THIS IS NEEDED
  *
  *   An ambiguous send parks the queue row in status 'sending' with
- *   'unconfirmed:awaiting_reconciliation'. Nothing else can move it: NaJiki
- *   emits no payout webhook (unlike payments), and the row is deliberately not
- *   claimable, because re-sending is how a member gets paid twice. Without a
- *   poll, "awaiting reconciliation" means "stuck forever, and the member's money
- *   sits in limbo".
+ *   'unconfirmed:awaiting_reconciliation', and the row is deliberately not
+ *   claimable, because re-sending is how a member gets paid twice.
+ *
+ *   CORRECTION (round 19): an earlier version of this comment said NaJiki emits
+ *   no payout webhook. That was WRONG — it does, from
+ *   enqueuePayoutNotificationUnsafe (src/lib/payouts.ts). What was true is that
+ *   /api/webhooks/najiki had no branch for it, so it fell through to the
+ *   collections RPC and was never settled. That is fixed (see the route and
+ *   migration 10), and the notification is now the primary path.
+ *
+ *   This poll is still needed, and is the reason it stays: a notification can
+ *   be lost entirely (NaJiki gives up after maxAttempts), and an ambiguous send
+ *   may not produce one at all. Polling is the backstop, not the primary.
  *
  *   NaJiki's GET /api/payouts/:reference resolves any non-terminal payout
  *   against the provider before answering (reconcileSinglePayoutById), so one
