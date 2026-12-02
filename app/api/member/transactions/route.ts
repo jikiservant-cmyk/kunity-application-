@@ -5,6 +5,7 @@ import { cookies } from 'next/headers';
 import { memberActionLimiter } from '@/lib/rate-limit';
 import { memberMoneyResult, memberMoneyError } from '@/lib/member-money-response';
 import { isLocalUgandanMsisdn } from '@/lib/validators';
+import { errorMessage } from '@/lib/errors';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -252,8 +253,8 @@ export async function POST(req: NextRequest) {
     }
 
     return memberMoneyResult(result);
-  } catch (err: any) {
-    console.error(`Error in /api/member/transactions:`, err);
+  } catch (err: unknown) {
+    console.error(`Error in /api/member/transactions:`, errorMessage(err, ''));
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
