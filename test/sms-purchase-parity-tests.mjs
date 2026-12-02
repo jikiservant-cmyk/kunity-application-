@@ -15,6 +15,11 @@ import { existsSync, readFileSync } from 'node:fs';
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 const admin = read('app/admin/AdminConsole.tsx');
+// The checkout overlay was extracted out of AdminConsole on 2026-12-02
+// (app/admin/TopupOverlay.tsx). Copy assertions must follow the component,
+// not the file it used to live in.
+const adminOverlay = read('app/admin/TopupOverlay.tsx');
+const adminUi = admin + '\n' + adminOverlay;
 const member = read('app/member/page.tsx');
 
 const results = [];
@@ -130,16 +135,30 @@ check('both portals render the same pending PIN prompt copy', () => {
     'Do not close this page while processing',
   ]) {
     assert.ok(member.includes(text), `member portal lost "${text}"`);
-    assert.ok(admin.includes(text), `admin portal is missing "${text}"`);
+    assert.ok(adminUi.includes(text), `admin portal is missing "${text}"`);
   }
 });
 
 check('both portals render the same success and failure states', () => {
   for (const text of ['Payment Successful!', 'Top-up Not Completed', 'Try Again']) {
-    assert.ok(admin.includes(text), `admin portal is missing "${text}"`);
+    assert.ok(adminUi.includes(text), `admin portal is missing "${text}"`);
   }
   assert.ok(member.includes('Payment Successful!'));
   assert.ok(member.includes('Transaction Failed'));
+});
+
+// Regression: "Try Again" used to pass `topupPrompt.credits` into
+// openBuySheet(), which feeds a UGX amount field. A credit count was being
+// pre-filled as a shilling amount. It must pass the price.
+check('retry re-opens the sheet with the amount, not the credit count', () => {
+  assert.ok(
+    /onRetryWithPhone\(\s*price\s*,/.test(adminOverlay),
+    'retry must pass price (UGX), not credits',
+  );
+  assert.ok(
+    !/openBuySheet\(\s*credits\s*\)/.test(adminOverlay),
+    'the credit count must never be passed to openBuySheet',
+  );
 });
 
 check('the admin overlay is driven by status, not by a toast', () => {
