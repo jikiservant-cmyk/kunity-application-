@@ -128,15 +128,27 @@ export async function GET() {
     warnings.push('APP_URL is not set — the payment-intent CORS allowlist may reject your real origin.');
   }
 
+  // Semantics changed on 2026-12-02 (lib/rate-limit.ts). The old switches
+  // (NODE_ENV + ENFORCE_REDIS_RATELIMIT) left the limiter silently open when
+  // unset. Now: no Redis in production means requests are REFUSED unless
+  // ALLOW_MEMORY_RATE_LIMIT=true explicitly accepts the risk.
   const rateLimitBackend = upstashUrl && upstashToken ? 'upstash' : 'memory';
-  const rateLimitFailClosed = process.env.ENFORCE_REDIS_RATELIMIT === 'true';
+  const memoryAllowed = process.env.NODE_ENV !== 'production' || process.env.ALLOW_MEMORY_RATE_LIMIT === 'true';
   if (rateLimitBackend === 'memory') {
-    warnings.push(
-      'Upstash is not configured — rate limiting is per-instance in-memory and does not hold across replicas.'
-    );
+    if (process.env.NODE_ENV === 'production' && !memoryAllowed) {
+      warnings.push(
+        'BLOCKING: Upstash is not configured and ALLOW_MEMORY_RATE_LIMIT is not "true" — requests are being refused. Configure Upstash Redis.'
+      );
+    } else {
+      warnings.push(
+        'Upstash is not configured — rate limiting is per-instance in-memory and does not hold across replicas.'
+      );
+    }
   }
-  if (!rateLimitFailClosed) {
-    warnings.push('ENFORCE_REDIS_RATELIMIT is not "true" — rate limiting will not fail closed under load.');
+  if (process.env.ENFORCE_REDIS_RATELIMIT !== undefined) {
+    warnings.push(
+      'ENFORCE_REDIS_RATELIMIT is set but no longer read. Remove it from the environment; use ALLOW_MEMORY_RATE_LIMIT to opt into the memory fallback in production.'
+    );
   }
   if (process.env.PAYMENT_PROVIDER_TYPE && process.env.PAYMENT_PROVIDER_TYPE !== 'najiki') {
     warnings.push('PAYMENT_PROVIDER_TYPE is not "najiki" — Kunity routes payments through NaJiki only.');
@@ -184,7 +196,8 @@ export async function GET() {
       najikiApplicationCode: env('NAJIKI_APPLICATION_CODE') ?? null,
       appUrl: Boolean(appUrl),
       rateLimitBackend,
-      rateLimitFailClosed,
+      rateLimitFailClosed: !memoryAllowed || rateLimitBackend === 'upstash',
+      allowMemoryRateLimit: memoryAllowed,
     },
     warnings,
   };
