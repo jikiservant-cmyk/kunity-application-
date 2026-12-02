@@ -19,9 +19,12 @@ async function replayCompletedPayment(
   reference: string,
   requestRecord: {
     amount: string | number | null;
+    currency: string | null;
+    fee: string | number | null;
     payment_type: string | null;
     loan_id: string | null;
-  }
+  },
+  providerData: Record<string, unknown>
 ): Promise<{ ok: boolean; error?: string }> {
   try {
     const { createClient } = require('@supabase/supabase-js');
@@ -35,16 +38,47 @@ async function replayCompletedPayment(
       return { ok: false, error: 'The intent has no usable amount to settle' };
     }
 
+    // The ledger RPC cross-checks the webhook against the stored intent, but
+    // this recovery path used to pass the LOCAL amount and a zero fee without
+    // looking at what the provider actually reported. A gateway response for a
+    // different amount/currency (or a real provider fee) would then be settled
+    // as if the member had paid the exact stored amount with no fee. Verify
+    // before touching the ledger, exactly as a signed notification would.
+    const storedCurrency = String(requestRecord.currency || 'UGX').toUpperCase();
+    const providerCurrency = String(providerData?.currency || '').toUpperCase();
+    const providerAmount = Number(providerData?.amount);
+    if (!providerCurrency) {
+      return { ok: false, error: 'Provider did not report a currency; refusing to settle' };
+    }
+    if (providerCurrency !== storedCurrency) {
+      return { ok: false, error: `Provider currency ${providerCurrency} does not match ${storedCurrency}` };
+    }
+    if (!Number.isFinite(providerAmount) || Math.abs(providerAmount - amount) > 0.009) {
+      return { ok: false, error: `Provider amount ${providerData?.amount} does not match ${amount}` };
+    }
+
+    // A provider-reported fee is authoritative. Fall back to a stored fee, else
+    // zero only when neither exists. The RPC refuses a fee above the amount.
+    const providerFee = Number(providerData?.fee);
+    const storedFee = Number(requestRecord.fee);
+    const fee = Number.isFinite(providerFee) && providerFee >= 0
+      ? providerFee
+      : Number.isFinite(storedFee) && storedFee >= 0 ? storedFee : 0;
+    if (fee > amount) {
+      return { ok: false, error: 'Provider fee exceeds the payment amount; refusing to settle' };
+    }
+
     const { data, error } = await supabaseAdmin.schema('kunity').rpc('process_najiki_webhook', {
       p_reference: reference,
       p_status: 'success',
       p_amount: amount,
-      p_fee: 0,
+      p_fee: fee,
       p_external_entity_id: null,
       p_payment_type: requestRecord.payment_type,
       p_payload: {
         source: 'recovered_from_status_poll',
         reference,
+        currency: storedCurrency,
         paymentType: requestRecord.payment_type,
         loanId: requestRecord.loan_id,
       },
@@ -53,6 +87,13 @@ async function replayCompletedPayment(
     if (error) return { ok: false, error: error.message };
     if (data && data.success === false) {
       return { ok: false, error: String(data.error || 'Rejected by the ledger') };
+    }
+    // A recovery may win the race against the webhook and must send the same receipt.
+    try {
+      const { notifySettledPayment } = await import('@/lib/money-notifications');
+      await notifySettledPayment(supabaseAdmin as any, data, reference);
+    } catch (error) {
+      console.warn('[payments/status] Receipt notification failed:', error);
     }
     return { ok: true };
   } catch (err: any) {
@@ -96,7 +137,7 @@ export async function GET(
     const { data: requestRecord } = await supabaseAdmin
       .schema('kunity')
       .from('payment_requests')
-      .select('member_id, status, organization_id, amount, currency, payment_type, loan_id')
+      .select('member_id, status, organization_id, amount, currency, fee, payment_type, loan_id')
       .eq('internal_reference', intentId)
       .maybeSingle();
 
@@ -179,7 +220,7 @@ export async function GET(
     // written, idempotent and money-safe: process_najiki_webhook refuses an
     // amount/currency/type mismatch, and returns "Already processed" on replay.
     if (gatewayStatus === 'success' || gatewayStatus === 'successful') {
-      const recovered = await replayCompletedPayment(intentId, requestRecord);
+      const recovered = await replayCompletedPayment(intentId, requestRecord, data);
       if (recovered.ok) {
         return NextResponse.json({ status: 'success', source: 'recovered' });
       }

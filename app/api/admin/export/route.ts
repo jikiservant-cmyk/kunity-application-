@@ -241,8 +241,8 @@ export async function GET(req: NextRequest) {
     } else if (report === 'sms') {
       const messages = await fetchAll(() =>
         supabaseAdmin
-          .schema('public')
-          .from('sms_messages')
+          .schema('kunity')
+          .from('sms_dispatch_log')
           .select('created_at, phone_number, event_code, status, cost, compiled_message')
           .eq('tenant_id', tenantId)
           .order('created_at', { ascending: false })

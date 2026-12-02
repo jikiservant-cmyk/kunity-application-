@@ -32,13 +32,14 @@ process.env.SUPABASE_SERVICE_ROLE_KEY = 'svc-test';
 
 // Stand-in for the Supabase RPC used by the payment path; only reached after the signature passes.
 const rpcCalls = [];
+let debitLinkPresent = true;
 const server = http.createServer(async (req, res) => {
   let raw = ''; for await (const c of req) raw += c;
   rpcCalls.push({ url: req.url, body: raw });
   res.writeHead(200, { 'Content-Type': 'application/json' });
   // A SMS debit lookup returns the linked wallet debit; everything else returns an empty object.
   if (req.url.includes('/wallet_transactions')) {
-    res.end(JSON.stringify({ wallet_id: 'wallet-a', amount: 50, reference: 'debit-source-1' }));
+    res.end(JSON.stringify(debitLinkPresent ? { wallet_id: 'wallet-a', amount: 50, reference: 'debit-source-1' } : null));
   } else {
     res.end('{}');
   }
@@ -176,6 +177,20 @@ console.log('SMS delivery updates on the same endpoint');
   assert.equal(args.p_debit_reference, 'debit-source-1');
   ok('failed SMS_DELIVERY_UPDATE refunds the linked debit once (idempotent reference)');
 }
+{
+  const failedBody = JSON.stringify({ eventType: 'SMS_DELIVERY_UPDATE', smsId: 'racing-sms', status: 'failed' });
+  debitLinkPresent = false;
+  const before = rpcCalls.length;
+  const early = await post(failedBody, najikiNotificationHeaders(WEBHOOK_SECRET, failedBody));
+  assert.equal(early.status, 503, 'unlinked debit requests provider retry');
+  assert.equal(rpcCalls.slice(before).filter(c => c.url.includes('refund_sms_wallet')).length, 0);
+  debitLinkPresent = true;
+  const retried = await post(failedBody, najikiNotificationHeaders(WEBHOOK_SECRET, failedBody));
+  assert.equal(retried.status, 200);
+  assert.ok(rpcCalls.slice(before).some(c => c.url.includes('refund_sms_wallet')));
+  ok('early failed delivery update requests retry; linked retry refunds');
+}
+
 {
   const before = rpcCalls.length;
   const res = await post(smsBody, najikiNotificationHeaders(WEBHOOK_SECRET, smsBody));

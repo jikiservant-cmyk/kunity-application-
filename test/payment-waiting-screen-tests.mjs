@@ -110,6 +110,8 @@ const state = {
   prRow: null,          // kunity.payment_requests row (or null = unknown intent)
   gatewayStatus: null,  // what NaJiki's GET answers (null = fail the request)
   gatewayCalls: 0,
+  providerPayload: { status: 'success', amount: 5000, currency: 'UGX', fee: 0 },
+  rpcHandler: () => ({ message: 'unexpected RPC invoked' }),
 };
 
 const server = http.createServer(async (req, res) => {
@@ -134,6 +136,9 @@ const server = http.createServer(async (req, res) => {
     if (!state.prRow || state.prRow.internal_reference !== wanted) return json(200, []);
     return json(200, wantsObject ? state.prRow : [state.prRow]);
   }
+  if (url.pathname === '/rest/v1/rpc/process_najiki_webhook') {
+    return json(200, state.rpcHandler(body));
+  }
   if (url.pathname === '/rest/v1/tenants') {
     return json(200, wantsObject ? { code: 'sacco-a' } : [{ code: 'sacco-a' }]);
   }
@@ -141,7 +146,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === `/api/payments/${INTENT}`) {
     state.gatewayCalls++;
     if (state.gatewayStatus === null) return json(500, { message: 'gateway down' });
-    return json(200, { status: state.gatewayStatus, amount: 5000, currency: 'UGX' });
+    return json(200, { ...state.providerPayload, status: state.gatewayStatus });
   }
   return json(404, { message: `No mock for ${req.method} ${url.pathname}` });
 });
@@ -163,6 +168,7 @@ const call = async (intentId = INTENT) => {
 };
 const memberRow = (status) => ({
   internal_reference: INTENT, member_id: 'member-a', organization_id: 'org-a', status,
+  amount: 5000, currency: 'UGX', fee: 0, payment_type: 'deposit', loan_id: null,
 });
 
 await check('ledger says failed -> { status: failed } with no gateway call', async () => {
@@ -183,13 +189,79 @@ await check('ledger says success -> { status: success } (wallet already credited
   assert.equal(state.gatewayCalls, 0);
 });
 
-await check('gateway success before the webhook lands -> processing, not success (FIN-35)', async () => {
+// Recovery is now only trusted when the provider's reported amount/currency
+// match the stored intent, so this test stubs the ledger RPC as the webhook
+// would answer it. providerPayload overrides what NaJiki GET returns.
+let recoveryRpcs = [];
+state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
+state.rpcHandler = (args) => { recoveryRpcs.push(args); return { message: 'Success recorded. Journal entries created.', payment_request_id: 'pr-1' }; };
+
+await check('matching provider success recovers a lost webhook and settles once', async () => {
   state.prRow = memberRow('pending');
   state.gatewayStatus = 'success';
   state.gatewayCalls = 0;
+  recoveryRpcs = [];
   const r = await call();
+  assert.equal(r.body.status, 'success');
+  assert.equal(recoveryRpcs.length, 1, 'exactly one ledger replay');
+  assert.equal(recoveryRpcs[0].p_amount, 5000);
+  assert.equal(recoveryRpcs[0].p_fee, 0);
+});
+
+await check('a provider amount that differs from the intent is NOT settled', async () => {
+  state.prRow = memberRow('pending');
+  state.gatewayStatus = 'success';
+  state.providerPayload = { status: 'success', amount: 999999, currency: 'UGX' };
+  recoveryRpcs = [];
+  const r = await call();
+  state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
   assert.equal(r.body.status, 'processing');
-  assert.equal(r.body.source, 'gateway');
+  assert.match(r.body.recovery, /amount/i);
+  assert.equal(recoveryRpcs.length, 0, 'no ledger call on a mismatch');
+});
+
+await check('a provider currency that differs from the intent is NOT settled', async () => {
+  state.prRow = memberRow('pending');
+  state.gatewayStatus = 'success';
+  state.providerPayload = { status: 'success', amount: 5000, currency: 'USD' };
+  recoveryRpcs = [];
+  const r = await call();
+  state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
+  assert.equal(r.body.status, 'processing');
+  assert.match(r.body.recovery, /currency/i);
+  assert.equal(recoveryRpcs.length, 0);
+});
+
+await check('a missing provider currency is not treated as matching', async () => {
+  state.prRow = memberRow('pending');
+  state.gatewayStatus = 'success';
+  state.providerPayload = { status: 'success', amount: 5000 };
+  recoveryRpcs = [];
+  const r = await call();
+  state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
+  assert.equal(r.body.status, 'processing');
+  assert.equal(recoveryRpcs.length, 0);
+});
+
+await check('a provider-reported fee is settled, not silently dropped', async () => {
+  state.prRow = memberRow('pending');
+  state.gatewayStatus = 'success';
+  state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 250 };
+  recoveryRpcs = [];
+  const r = await call();
+  state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
+  assert.equal(r.body.status, 'success');
+  assert.equal(recoveryRpcs[0].p_fee, 250);
+});
+
+await check('only a ledger-confirmed success settles as success', async () => {
+  state.prRow = memberRow('pending');
+  state.gatewayStatus = 'success';
+  state.rpcHandler = () => ({ success: false, error: 'Amount mismatch' });
+  const r = await call();
+  state.rpcHandler = (args) => { recoveryRpcs.push(args); return { message: 'Success recorded. Journal entries created.', payment_request_id: 'pr-1' }; };
+  assert.equal(r.body.status, 'processing');
+  assert.match(r.body.recovery, /Amount mismatch/);
 });
 
 await check('gateway failure while our row is still pending -> failed reaches the overlay', async () => {

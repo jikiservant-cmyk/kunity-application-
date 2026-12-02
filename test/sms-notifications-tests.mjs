@@ -30,19 +30,23 @@ check('welcome SMS carries a deduplication id', () => {
   assert.match(s, /memberId: authenticatedUserId,/, 'welcome SMS must be keyed by the authenticated user id');
 });
 
-for (const f of ['app/api/webhooks/najiki/route.ts']) {
-  check(`${f}: deposit SMS has a per-payment deduplication id`, () => {
-    assert.match(read(f), /idempotencyKey: `deposit-sms-\$\{(reference|internal_reference)\}`/);
-  });
-  check(`${f}: activation payments get a receipt, not a "credited" deposit alert`, () => {
-    const s = read(f);
-    assert.match(s, /const isActivation = depInfo\.payment_type === 'account_activation'/);
-    assert.match(s, /PAY-ACT-/);
-    assert.match(s, /membership activation fee of UGX/);
-    assert.match(s, /eventType: isActivation \? 'ACTIVATION_RECEIPT' :/);
-    assert.doesNotMatch(s, /eventType: isActivation \? 'DEPOSIT_ALERT'/);
-  });
-}
+check('webhook and polling recovery share the newly-settled payment receipt', () => {
+  for (const f of ['app/api/webhooks/najiki/route.ts', 'app/api/payments/[intentId]/route.ts']) {
+    assert.match(read(f), /notifySettledPayment/);
+  }
+  const s = read('lib/money-notifications.ts');
+  assert.match(s, /idempotencyKey: `deposit-sms-\$\{reference\}`/);
+  assert.match(s, /Success recorded\. Journal entries created\./);
+  assert.match(s, /account_activation/);
+  assert.match(s, /membership activation fee of UGX/);
+  assert.match(s, /ACTIVATION_RECEIPT/);
+});
+
+check('withdrawal receipt describes a pending payout rather than completed mobile-money payment', () => {
+  const s = read('lib/money-notifications.ts');
+  assert.match(s, /WITHDRAWAL_REQUESTED/);
+  assert.match(s, /Mobile money payout is pending/);
+});
 
 check('ACTIVATION_RECEIPT is a known event with its own placeholders', () => {
   assert.ok(SMS_EVENTS.ACTIVATION_RECEIPT);
@@ -63,10 +67,11 @@ check('welcome SMS no longer claims "pending verification"', () => {
   assert.match(s, /membership application has been received/);
 });
 
-check('successful SMS sends are logged in sms_messages with status sent', () => {
+check('accepted SMS requests are logged as queued in the Kunity dispatch log', () => {
   const s = read('lib/sms.ts');
-  assert.match(s, /status: 'sent'/);
-  assert.match(s, /Sent-message log insert failed/);
+  assert.match(s, /status: 'queued'/);
+  assert.match(s, /sms_dispatch_log/);
+  assert.match(s, /Queued-message log insert failed/);
 });
 
 check('LivePay webhook is disabled (410) and its provider file is removed', () => {

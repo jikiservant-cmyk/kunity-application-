@@ -95,3 +95,35 @@ export function normalizeUgMomo(input: unknown): string | null {
   const m = /^(?:\+?256|0)(7\d{8})$/.exec(s);
   return m ? `+256${m[1]}` : null;
 }
+
+/**
+ * True when the value is a Ugandan mobile-money number in LOCAL form:
+ * exactly 10 digits starting with 0, e.g. 0772123456.
+ *
+ * WHY THIS IS SEPARATE FROM normalizeUgandanPhone
+ *
+ *   normalizeUgandanPhone() converts to E.164 (+2567...). Several places need
+ *   the opposite: to confirm the member typed a number the way the payout
+ *   dispatcher expects it, and to reject anything else BEFORE a balance is
+ *   debited. Those call sites each carried their own copy of
+ *   /^0[0-9]{9}$/ - five of them. They had already started to drift in their
+ *   error messages, and a change to one would not have reached the others.
+ *
+ *   The digit range is deliberately 0-9, not 7 only: the previous inline
+ *   checks accepted any network prefix (07, 03, 04...), and tightening that
+ *   would reject numbers that work today. This function preserves that
+ *   behaviour exactly; changing the accepted range is a product decision, and
+ *   the server route (app/api/member/transactions) mirrors it, so both must
+ *   change together.
+ *
+ * Accepts surrounding whitespace (callers pass raw input), rejects anything
+ * else, including the +256 form.
+ */
+export function isLocalUgandanMsisdn(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  return /^0[0-9]{9}$/.test(value.trim());
+}
+
+/** The single wording used wherever a local number is required. */
+export const LOCAL_MSISDN_ERROR =
+  'Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.';

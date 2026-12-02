@@ -4,6 +4,8 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { memberActionLimiter } from '@/lib/rate-limit';
 import { memberMoneyResult, memberMoneyError } from '@/lib/member-money-response';
+import { isLocalUgandanMsisdn } from '@/lib/validators';
+import { errorMessage } from '@/lib/errors';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -139,7 +141,7 @@ export async function POST(req: NextRequest) {
     let withdrawalPhone: string | null = null;
     if (action === 'withdraw' && payoutPhone != null && String(payoutPhone).trim() !== '') {
       const candidate = String(payoutPhone).trim();
-      if (!/^0[0-9]{9}$/.test(candidate)) {
+      if (!isLocalUgandanMsisdn(candidate)) {
         return NextResponse.json(
           { error: 'The payout number must be 10 digits starting with 0, e.g. 0772123456.' },
           { status: 400 }
@@ -189,7 +191,7 @@ export async function POST(req: NextRequest) {
     let result: unknown;
 
     if (action === 'withdraw') {
-      const { data, error } = await supabaseAdminLocal.rpc('member_withdraw_atomic', {
+      const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_withdraw_atomic', {
         p_member_id: member.id,
         p_organization_id: member.organization_id,
         p_account_id: accountId,
@@ -207,7 +209,7 @@ export async function POST(req: NextRequest) {
       result = data;
 
     } else if (action === 'loan') {
-      const { data, error } = await supabaseAdminLocal.rpc('member_apply_loan_for_product', {
+      const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_apply_loan_for_product', {
         p_member_id: member.id,
         p_organization_id: member.organization_id,
         p_product_id: body.productId,
@@ -218,7 +220,7 @@ export async function POST(req: NextRequest) {
       result = data;
 
     } else {
-      const { data, error } = await supabaseAdminLocal.rpc('member_repay_loan_atomic', {
+      const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_repay_loan_atomic', {
         p_member_id: member.id,
         p_organization_id: member.organization_id,
         p_account_id: accountId,
@@ -251,8 +253,8 @@ export async function POST(req: NextRequest) {
     }
 
     return memberMoneyResult(result);
-  } catch (err: any) {
-    console.error(`Error in /api/member/transactions:`, err);
+  } catch (err: unknown) {
+    console.error(`Error in /api/member/transactions:`, errorMessage(err, ''));
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

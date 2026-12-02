@@ -132,7 +132,10 @@ export async function POST(req: Request) {
           return NextResponse.json({ error: 'Refund failed' }, { status: 500 });
         }
         if (outcome === 'not_found') {
-          console.warn(`[Najiki Webhook] No wallet debit linked to smsId=${smsId}; nothing to refund`);
+          // The callback can beat the request that links smsId to the debit.
+          // Ask NaJiki to retry rather than acknowledging and losing the refund.
+          console.warn(`[Najiki Webhook] No debit link yet for smsId=${smsId}; retry required`);
+          return NextResponse.json({ error: 'SMS debit link not available yet' }, { status: 503 });
         }
       }
       return NextResponse.json({ received: true, eventType: 'SMS_DELIVERY_UPDATE' });
@@ -459,85 +462,12 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: result.error || 'Rejected', data: result }, { status: statusCode });
     }
 
-    // 3. If newly processed successful deposit, send an automated SMS notification
-    if (result && result.message === 'Success recorded. Journal entries created.') {
-      try {
-        // Fetch details of the deposit and the member to dispatch SMS
-        const { data: depInfo, error: depErr } = await supabaseAdmin
-          .schema('kunity')
-          .from('payment_requests')
-          .select(`
-            amount,
-            payment_type,
-            internal_reference,
-            organization_id,
-            member_id,
-            members (
-              first_name,
-              phone
-            )
-          `)
-          .eq('id', result.payment_request_id)
-          .maybeSingle();
-
-        if (depErr) {
-          console.error('[Najiki Webhook] Error retrieving payment request and member details for SMS:', depErr);
-        }
-
-        if (depInfo && depInfo.members) {
-          const memberInfo = depInfo.members as any;
-          const phone = memberInfo.phone;
-          const firstName = memberInfo.first_name || 'Member';
-          const rawAmount = parseFloat(depInfo.amount);
-          const formattedAmount = rawAmount.toLocaleString();
-          
-          if (phone) {
-            // SAME RULE AS THE LEDGER RPC: activation is recognised as income (membership fee),
-            // not credited to a savings account, so it gets a receipt, not a deposit alert.
-            const isActivation = depInfo.payment_type === 'account_activation'
-              || String(depInfo.internal_reference || '').startsWith('PAY-ACT-');
-            // A loan repayment is not a deposit. Telling a member "your Savings
-            // Deposit has been credited" when they just paid off a loan is wrong
-            // in the one message they will remember, so it gets its own wording.
-            const isLoanRepayment = String(depInfo.payment_type || '').toLowerCase() === 'loan_repayment';
-            const typeLabel = isActivation
-              ? 'Account Activation Deposit'
-              : isLoanRepayment ? 'Loan Repayment' : 'Savings Deposit';
-            const messageText = isActivation
-              ? `Dear {{first_name}}, we have received your membership activation fee of UGX {{amount}}. TxRef: {{tx_ref}}. Thank you!`
-              : isLoanRepayment
-                ? `Dear {{first_name}}, your loan repayment of UGX {{amount}} has been received and applied to your loan. TxRef: {{tx_ref}}. Thank you!`
-                : `Dear {{first_name}}, your {{payment_type}} of UGX {{amount}} has been received and credited to your SACCO account successfully. TxRef: {{tx_ref}}. Thank you!`;
-            
-            const { sendSms } = await import('../../../../lib/sms');
-            const sms = await sendSms({
-              // Replays of the same NaJiki event must not send a second SMS:
-              // the key deduplicates both the wallet debit and the gateway dispatch.
-              tenantId: depInfo.organization_id,
-              recipientPhone: phone,
-              message: messageText,
-              eventType: isActivation ? 'ACTIVATION_RECEIPT' : isLoanRepayment ? 'LOAN_REPAYMENT_RECEIPT' : 'DEPOSIT_ALERT',
-              originUrl: req.url,
-              templateData: {
-                first_name: firstName,
-                amount: formattedAmount,
-                tx_ref: reference,
-                payment_type: typeLabel
-              },
-              idempotencyKey: `deposit-sms-${reference}`
-            });
-            if (sms.success) {
-              console.log(`[SMS Webhook] Deposit SMS alert dispatched to NaJiki for ${phone} (TxRef: ${reference})`);
-            } else {
-              console.warn(`[SMS Webhook] Deposit SMS alert failed for ${phone} (TxRef: ${reference}): ${sms.error}`);
-            }
-          } else {
-            console.warn(`[Najiki Webhook] No phone number recorded for member ${depInfo.member_id}. Skipping SMS.`);
-          }
-        }
-      } catch (smsErr) {
-        console.error('⚠️ Failed to dispatch automatic deposit SMS alert:', smsErr);
-      }
+    // Only the settlement path that newly records the payment sends its receipt.
+    try {
+      const { notifySettledPayment } = await import('@/lib/money-notifications');
+      await notifySettledPayment(supabaseAdmin as any, result, reference);
+    } catch (error) {
+      console.warn('[Najiki Webhook] Receipt notification failed:', error);
     }
 
     // Returns a 200 OK so NaJiki knows we received it

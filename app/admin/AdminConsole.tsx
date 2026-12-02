@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
+import { getAdminAccessToken } from './admin-session';
+import TopupOverlay, { type TopupPrompt } from './TopupOverlay';
 import InlineNotice from '@/components/InlineNotice';
 import ProductsSettings from './ProductsSettings';
 import WithdrawalSettings from './WithdrawalSettings';
@@ -163,13 +165,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const [isProcessingBuy, setIsProcessingBuy] = useState(false);
   // Immersive checkout overlay — same pending → success → failed sequence as the
   // member portal's mobile-money deposit.
-  const [topupPrompt, setTopupPrompt] = useState<{
-    credits: number;
-    price: number;
-    phone: string;
-    status: 'pending' | 'success' | 'failed';
-    message?: string;
-  } | null>(null);
+  const [topupPrompt, setTopupPrompt] = useState<TopupPrompt | null>(null);
 
   // No hardcoded packs: the admin types the amount to spend and the server
   // derives the SMS count from this SACCO's DB-stored rate (wallets.sms_rate).
@@ -204,12 +200,12 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const loadJoinCode = async (action: 'get' | 'regenerate' = 'get') => {
     try {
       setJoinCodeBusy(true);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
       const res = await fetch('/api/admin/join-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: session.access_token, action, organizationId: orgId || undefined }),
+        body: JSON.stringify({ token: accessToken, action, organizationId: orgId || undefined }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
@@ -233,14 +229,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   // file download (the API audit-logs every export).
   const downloadReport = async (report: string) => {
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) {
         setToastMessage({ type: 'error', text: 'Your session has expired. Please sign in again.' });
         return;
       }
       setExportingReport(report);
       const res = await fetch(`/api/admin/export?report=${encodeURIComponent(report)}`, {
-        headers: { Authorization: `Bearer ${session.access_token}` },
+        headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -342,14 +338,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const handleMemberAction = async (memberId: string, action: 'reject' | 'suspend' | 'set_pending') => {
     try {
       setProcessingMemberId(memberId);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
 
       const res = await fetch('/api/admin/members', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           memberId,
           action,
           organizationId: orgId
@@ -377,14 +373,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const handleLoanAction = async (loanId: string, status: 'approved' | 'rejected' | 'disbursed', memberId: string, amount: number) => {
     try {
       setProcessingLoanId(loanId);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
 
       const res = await fetch('/api/admin/loans', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           loanId,
           status,
           memberId,
@@ -417,8 +413,8 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
     try {
       setIsSendingSms(true);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
 
       // "All members" is resolved on the server from the database, so every member is included.
       let recipients: string[] = [];
@@ -450,7 +446,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           recipientType: smsRecipientType === 'all' ? 'all' : undefined,
           recipients,
           message: smsMessageText,
@@ -536,8 +532,8 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
     });
 
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) {
         setToastMessage({ type: 'error', text: 'Your session has expired. Please log in again.' });
         // Do not leave a "confirm on your phone" screen up when nothing was sent.
         setTopupPrompt(null);
@@ -548,7 +544,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           momoNumber: momoNumber,
           amount: parsedBuyAmount,
           phone: momoNumber,
@@ -570,7 +566,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         });
         setShowBuyModal(false);
         setMomoNumber('');
-        void waitForTopupConfirmation(session.access_token, data.intentId || data.intent?.id);
+        void waitForTopupConfirmation(accessToken, data.intentId || data.intent?.id);
       } else {
         // Same surface as the success/heartbeat states: the overlay the admin is
         // already looking at, rather than a browser alert on top of it.
@@ -656,179 +652,6 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
   // Immersive Mobile Money checkout overlay — the member portal's PIN prompt,
   // reused for admin SMS bundle purchases so both flows feel identical.
-  const renderTopupOverlay = () => {
-    if (!topupPrompt) return null;
-
-    const dismiss = () => setTopupPrompt(null);
-
-    return (
-      <div style={{
-        position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-        background: 'rgba(28, 25, 23, 0.95)', zIndex: 200,
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        padding: 24,
-        backdropFilter: 'blur(8px)',
-        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif"
-      }}>
-        <div style={{
-          background: '#FFFFFF', width: '100%', maxWidth: 440,
-          borderRadius: 28, padding: '36px 24px 28px',
-          textAlign: 'center', boxShadow: '0 20px 50px rgba(0,0,0,0.3)',
-          display: 'flex', flexDirection: 'column', alignItems: 'center',
-          position: 'relative'
-        }}>
-          {topupPrompt.status !== 'pending' && (
-            <button
-              onClick={dismiss}
-              aria-label="Close"
-              style={{
-                position: 'absolute', top: 20, right: 20,
-                background: 'none', border: 'none', color: '#887563',
-                fontSize: 24, cursor: 'pointer', padding: 4
-              }}
-            >
-              &times;
-            </button>
-          )}
-
-          {topupPrompt.status === 'pending' && (
-            <>
-              <div style={{ position: 'relative', width: 100, height: 100, marginBottom: 28 }}>
-                <div style={{
-                  position: 'absolute', top: 0, left: 0, width: '100%', height: '100%',
-                  borderRadius: '50%', background: '#F973161A',
-                  animation: 'kunitySmsPulse 2s infinite ease-in-out'
-                }} />
-                <div style={{
-                  width: 100, height: 100, borderRadius: '50%',
-                  background: '#F973161F', display: 'flex',
-                  alignItems: 'center', justifyContent: 'center',
-                  border: '2px solid #F97316'
-                }}>
-                  <Phone size={44} color="#F97316" />
-                </div>
-              </div>
-
-              <h3 style={{ fontSize: 24, fontWeight: 800, color: '#1C1917', margin: '0 0 12px 0' }}>
-                Confirm on Your Phone
-              </h3>
-
-              <p style={{ fontSize: 15, color: '#57534E', lineHeight: 1.6, margin: '0 0 24px' }}>
-                A secure push notification has been sent to your mobile phone at <strong style={{ color: '#1C1917' }}>{topupPrompt.phone}</strong>.
-                <br />
-                Please unlock your phone and enter your <strong style={{ color: '#F97316' }}>Mobile Money PIN</strong> to authorize the payment of <strong style={{ color: '#1C1917' }}>{UGX(topupPrompt.price)}</strong> for {topupPrompt.credits.toLocaleString()} SMS credits.
-              </p>
-
-              <div style={{ width: '100%', background: '#FFFBF7', border: '1px dashed #EAE0CC', borderRadius: 16, padding: '16px 20px', marginBottom: 24 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12, textAlign: 'left' }}>
-                  <div style={{ width: 8, height: 8, borderRadius: '50%', background: '#3D9970' }} />
-                  <span style={{ fontSize: 13, fontWeight: 600, color: '#1C1917' }}>Payment request dispatched</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, textAlign: 'left' }}>
-                  <Loader2 size={16} style={{ color: '#F97316', animation: 'kunitySmsSpin 1s linear infinite' }} />
-                  <span style={{ fontSize: 13, fontWeight: 600, color: '#F97316' }}>Waiting for SIM PIN authentication...</span>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#A5927D', fontSize: 12 }}>
-                <span>Do not close this page while processing</span>
-              </div>
-            </>
-          )}
-
-          {topupPrompt.status === 'success' && (
-            <>
-              <div style={{
-                width: 90, height: 90, borderRadius: '50%',
-                background: '#ECFDF5', display: 'flex',
-                alignItems: 'center', justifyContent: 'center',
-                border: '3px solid #10B981', marginBottom: 24
-              }}>
-                <CheckCircle2 size={52} color="#10B981" />
-              </div>
-
-              <h3 style={{ fontSize: 24, fontWeight: 800, color: '#1C1917', margin: '0 0 12px 0' }}>
-                Payment Successful!
-              </h3>
-
-              <p style={{ fontSize: 15, color: '#57534E', lineHeight: 1.6, margin: '0 0 28px' }}>
-                Awesome! We received your payment of <strong style={{ color: '#1C1917' }}>{UGX(topupPrompt.price)}</strong> via Mobile Money.
-                <br />
-                {topupPrompt.message || `${topupPrompt.credits.toLocaleString()} SMS credits were added to your wallet.`}
-              </p>
-
-              <button
-                onClick={() => { dismiss(); fetchAdminData(); }}
-                style={{
-                  width: '100%', height: 54, borderRadius: 16,
-                  background: '#3D9970', color: 'white', fontWeight: 700,
-                  border: 'none', cursor: 'pointer', fontSize: 16,
-                  boxShadow: '0 6px 20px rgba(16,185,129,0.3)'
-                }}
-              >
-                Back to SMS Dashboard
-              </button>
-            </>
-          )}
-
-          {topupPrompt.status === 'failed' && (
-            <>
-              <div style={{
-                width: 90, height: 90, borderRadius: '50%',
-                background: '#FEF2F2', display: 'flex',
-                alignItems: 'center', justifyContent: 'center',
-                border: '3px solid #EF4444', marginBottom: 24
-              }}>
-                <div style={{ fontSize: 44, color: '#EF4444', fontWeight: 'bold' }}>&times;</div>
-              </div>
-
-              <h3 style={{ fontSize: 24, fontWeight: 800, color: '#1C1917', margin: '0 0 12px 0' }}>
-                Top-up Not Completed
-              </h3>
-
-              <p style={{ fontSize: 15, color: '#57534E', lineHeight: 1.6, margin: '0 0 28px' }}>
-                {topupPrompt.message || 'The mobile money PIN request timed out or was rejected on your phone.'}
-                <br />
-                <span style={{ fontSize: 13, color: '#991B1B', marginTop: 8, display: 'block' }}>
-                  Ensure your phone is near you, unlocked, has sufficient Mobile Money balance, and you entered the correct PIN.
-                </span>
-              </p>
-
-              <div style={{ display: 'flex', gap: 12, width: '100%' }}>
-                <button
-                  onClick={dismiss}
-                  style={{
-                    flex: 1, height: 50, borderRadius: 14,
-                    background: '#F5F5F4', color: '#57534E', fontWeight: 700,
-                    border: 'none', cursor: 'pointer', fontSize: 14
-                  }}
-                >
-                  Close
-                </button>
-                <button
-                  onClick={() => {
-                    const credits = topupPrompt.credits;
-                    const phone = topupPrompt.phone;
-                    dismiss();
-                    setMomoNumber(phone);
-                    openBuySheet(credits);
-                  }}
-                  style={{
-                    flex: 1, height: 50, borderRadius: 14,
-                    background: '#F97316', color: 'white', fontWeight: 700,
-                    border: 'none', cursor: 'pointer', fontSize: 14,
-                    boxShadow: '0 6px 18px rgba(249,115,22,0.3)'
-                  }}
-                >
-                  Try Again
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  };
 
   // Filtered members list
   const filteredMembers = useMemo(() => {
@@ -1934,7 +1757,15 @@ New members become active automatically when they pay the activation fee. Declin
           OVERLAY: IMMERSIVE MOBILE MONEY PIN PROMPT
           Same pending → success → failed journey as the member portal.
       ───────────────────────────────────────────────────────────── */}
-      {renderTopupOverlay()}
+      <TopupOverlay
+        topupPrompt={topupPrompt}
+        setTopupPrompt={setTopupPrompt}
+        onRefreshData={fetchAdminData}
+        onRetryWithPhone={(ugxAmount, phone) => {
+          setMomoNumber(phone);
+          openBuySheet(ugxAmount);
+        }}
+      />
 
       <style>{`
         @keyframes kunitySmsSheetUp {

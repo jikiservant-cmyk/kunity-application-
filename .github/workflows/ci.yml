@@ -1,0 +1,36 @@
+name: CI
+
+# The repo had secret scanning and nothing else. tsc, lint and the test suite
+# were all manual, which is how 22 test files rotted without anyone noticing.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # npm ci, not npm install: a lockfile that does not match package.json
+      # should fail the build rather than silently resolve to something else.
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      # SKIP_LIVE: 21 files need a bundler or a running dev server. The other
+      # 69 run against in-process PGlite and need no credentials.
+      - name: Tests
+        run: SKIP_LIVE=1 npm run test:quiet

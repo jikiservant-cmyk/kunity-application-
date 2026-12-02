@@ -77,3 +77,28 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 2. **Strict RBAC**: Admin actions require roles in `sacco_admin`, `super_admin`, `system_admin`, or `admin`.
 3. **Cross-Tenant Guard**: Admins cannot approve loans or members outside their assigned tenant unless possessing global `super_admin` privileges.
 4. **Idempotency & Replay Protection**: Loan disbursements check for `pending` status and perform atomic check-and-set updates before crediting balances.
+
+---
+
+## Testing
+
+```bash
+npm test                 # every test/*.mjs
+npm run test:quiet       # failures + summary only
+SKIP_LIVE=1 npm test     # skip tests that need a bundler or a running server
+```
+
+Most tests run against an in-process Postgres (PGlite) that replays the
+migrations in `supabase/migrations/live-2026-11-30/`, so they need no database
+and no credentials. A handful import `next/server` or fetch a local dev server
+and are skipped by `SKIP_LIVE=1`.
+
+Current local result: **69 passed, 0 failed, 21 skipped.**
+
+## Reports
+
+Security, audit and readiness reports live in `docs/reports/`. Start with
+`docs/reports/SECURITY_PENTEST_REPORT.md` — it is the cumulative record. An
+index of the rest is in `docs/reports/README.md`.
+
+Rollback procedures for every applied migration are in `docs/rollback/`.

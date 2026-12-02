@@ -135,7 +135,7 @@ const db = {
     { id: 'ms-1', organization_id: TENANT_A, member_id: 'm-1', savings_product_id: 'sp-1', account_id: 'acc-1', status: 'active', opened_date: '2026-10-01' },
     { id: 'ms-b', organization_id: TENANT_B, member_id: 'm-b', savings_product_id: null, account_id: 'acc-b', status: 'active' },
   ],
-  'public.sms_messages': [
+  'kunity.sms_dispatch_log': [
     { id: 'sm-1', tenant_id: TENANT_A, phone_number: '+256772111111', event_code: 'WELCOME', status: 'sent', cost: 50, compiled_message: 'Hello Grace, welcome!', created_at: '2026-10-01T11:00:00Z' },
     { id: 'sm-b', tenant_id: TENANT_B, phone_number: '+256999999999', event_code: 'BROADCAST', status: 'sent', cost: 50, compiled_message: 'Beta only' },
   ],
@@ -350,7 +350,7 @@ await check('savings: product, balance and status per member', async () => {
   assert.equal(cells[1], 'Regular Savings');
   assert.equal(cells[4], '150000');
 });
-await check('sms: message log from the public schema, tenant-scoped', async () => {
+await check('sms: Kunity dispatch log is tenant-scoped', async () => {
   const r = await call('sms');
   assert.equal(r.status, 200);
   const rows = csvRows(r.text);

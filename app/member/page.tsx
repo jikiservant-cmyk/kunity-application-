@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import InlineNotice from '@/components/InlineNotice';
+import { isLocalUgandanMsisdn, LOCAL_MSISDN_ERROR } from '@/lib/validators';
 import { 
   Home, PiggyBank, CreditCard, Clock, User,
   Eye, EyeOff, Bell, ChevronRight,
@@ -173,6 +174,7 @@ export default function MemberDashboard() {
   const [actionLoading, setActionLoading] = useState(false);
   const [activeModal, setActiveModal] = useState<string | null>(null);
   const [amountInput, setAmountInput] = useState('');
+  const [depositMembershipId, setDepositMembershipId] = useState('');
   const [loanProducts, setLoanProducts] = useState<any[]>([]);
   const [selectedLoanProductId, setSelectedLoanProductId] = useState('');
   const [loanProductsError, setLoanProductsError] = useState('');
@@ -531,6 +533,7 @@ export default function MemberDashboard() {
         
       let accountsData = msData?.map((ms: any) => ({
         ...ms.account,
+        savings_membership_id: ms.id,
         savings_product: ms.savings_product,
         savings_product_id: ms.savings_product_id,
         status: ms.status
@@ -575,6 +578,7 @@ export default function MemberDashboard() {
 
           accountsData = msDataReloaded?.map((ms: any) => ({
             ...ms.account,
+            savings_membership_id: ms.id,
             savings_product: ms.savings_product,
             savings_product_id: ms.savings_product_id,
             status: ms.status
@@ -700,15 +704,20 @@ export default function MemberDashboard() {
     setActionLoading(true);
 
     if (activeModal === 'deposit') {
+      const selectedSavings = allAccounts.find((account: any) => account.savings_membership_id === depositMembershipId);
+      if (!selectedSavings) {
+        showError('Please choose the savings plan for this deposit.');
+        setActionLoading(false);
+        return;
+      }
       const targetPhone = phoneInput || member?.phone;
       if (!targetPhone) {
         showError("Please provide a phone number");
         setActionLoading(false);
         return;
       }
-      const phoneRegex = /^0[0-9]{9}$/;
-      if (!phoneRegex.test(targetPhone.trim())) {
-        showError("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
+      if (!isLocalUgandanMsisdn(targetPhone)) {
+        showError(LOCAL_MSISDN_ERROR);
         setActionLoading(false);
         return;
       }
@@ -733,7 +742,8 @@ export default function MemberDashboard() {
             memberId: member.id,
             organizationId: member.organization_id,
             phoneNumber: targetPhone,
-            paymentTypeCode: 'deposit'
+            paymentTypeCode: 'deposit',
+            savingsMembershipId: depositMembershipId
           })
         });
         if (!res.ok) {
@@ -752,11 +762,12 @@ export default function MemberDashboard() {
           setActiveModal(null);
           setAmountInput('');
           setPhoneInput('');
+          setDepositMembershipId('');
         } else {
-          throw new Error(json.error || 'We could not start that payment. No money was taken — please try again.');
+          throw new Error(json.error || 'We could not confirm whether your payment started. Do not retry yet; check your mobile money and contact your SACCO.');
         }
       } catch (e: any) {
-        showError(e.message || 'We could not start that payment. No money was taken — please try again.');
+        showError(e.message || 'We could not confirm whether your payment started. Do not retry yet; check your mobile money and contact your SACCO.');
       }
     } else if (activeModal === 'withdraw') {
       if (amount > parseFloat(wallet.cached_balance || "0")) {
@@ -769,7 +780,7 @@ export default function MemberDashboard() {
         // Omit payoutPhone entirely unless the member opted in, so the server
         // falls back to the registered number.
         const chosenPhone = useCustomPayoutPhone ? phoneInput.trim() : null;
-        if (useCustomPayoutPhone && !/^0[0-9]{9}$/.test(chosenPhone || '')) {
+        if (useCustomPayoutPhone && !isLocalUgandanMsisdn(chosenPhone)) {
           showError("The payout number must be exactly 10 digits starting with 0 (e.g. 0772123456).");
           setActionLoading(false);
           return;
@@ -956,9 +967,8 @@ export default function MemberDashboard() {
                     setActionLoading(false);
                     return;
                   }
-                  const phoneRegex = /^0[0-9]{9}$/;
-                  if (!phoneRegex.test(finalPhone.trim())) {
-                    showError("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
+                  if (!isLocalUgandanMsisdn(finalPhone)) {
+                    showError(LOCAL_MSISDN_ERROR);
                     setActionLoading(false);
                     return;
                   }
@@ -1539,7 +1549,7 @@ export default function MemberDashboard() {
                   }}>
                     <div>
                       <div style={{ fontSize:14, fontWeight:600, color:T.text }}>{p.name}</div>
-                      <div style={{ fontSize:12, color:T.sub }}>{p.interest_rate || 0}% APY</div>
+                      <div style={{ fontSize:12, color:T.sub }}>{p.interest_rate || 0}% APY{p.contribution_amount != null && Number(p.contribution_amount) > 0 ? ` · UGX ${Number(p.contribution_amount).toLocaleString()} ${p.deposit_frequency}` : ' · Contribution not yet set; contact your SACCO'}</div>
                     </div>
                     {hasAccount ? (
                       <span style={{ fontSize: 12, fontWeight: 600, color: T.green }}>Active</span>
@@ -1663,6 +1673,15 @@ export default function MemberDashboard() {
 
               <form onSubmit={performAction} style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
                 {noticeView}
+                {activeModal === 'deposit' && (
+                  <div>
+                    <label htmlFor="deposit-plan" style={{ fontSize: 11, fontWeight: 800, color: '#A5927D', display: 'block', marginBottom: 8, textTransform: 'uppercase' }}>Savings plan</label>
+                    <select id="deposit-plan" required value={depositMembershipId} onChange={e => setDepositMembershipId(e.target.value)} style={{ width: '100%', background: '#FCFAEE', border: '1px solid #EAE0CC', borderRadius: 14, padding: 14, fontSize: 14, color: '#3A271C' }}>
+                      <option value="">Choose a savings plan</option>
+                      {allAccounts.map((account: any) => <option key={account.savings_membership_id} value={account.savings_membership_id}>{account.savings_product?.name || account.name || 'Savings plan'}</option>)}
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label style={{ fontSize: 11, fontWeight: 800, color: '#A5927D', letterSpacing: '0.05em', marginBottom: 8, display: 'block', textTransform: 'uppercase' }}>
                     {activeModal === 'withdraw' ? 'Payout Number' : 'Mobile Money Number'}

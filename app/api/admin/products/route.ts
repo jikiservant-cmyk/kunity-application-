@@ -48,7 +48,7 @@ export async function POST(req: NextRequest) {
     if (action === 'list') {
       const [savings, loans] = await Promise.all([
         supabaseAdmin.schema('kunity').from('savings_products')
-          .select('id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active, created_at')
+          .select('id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, contribution_amount, is_active, created_at')
           .eq('organization_id', targetOrgId).is('deleted_at', null).order('created_at', { ascending: true }),
         supabaseAdmin.schema('kunity').from('loan_products')
           .select('id, name, interest_rate, min_principal, max_principal, term_months, is_active, created_at')
@@ -66,7 +66,7 @@ export async function POST(req: NextRequest) {
       if (!v.ok) return NextResponse.json({ error: v.error }, { status: 400 });
       const { data, error } = await supabaseAdmin.schema('kunity').from('savings_products')
         .insert({ ...v.value, organization_id: targetOrgId, is_active: true })
-        .select('id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active')
+        .select('id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, contribution_amount, is_active')
         .single();
       if (error || !data) {
         console.error('[admin/products] create savings failed:', error);

@@ -11,6 +11,8 @@ const TOKEN = 'member-token';
 const gatewayCalls = [];
 const gatewayAuthorizations = [];
 const paymentRows = [];
+const planId = '33333333-3333-4333-8333-333333333333';
+let planMode = 'valid';
 const server = http.createServer(async (req, res) => {
   let raw = '';
   for await (const chunk of req) raw += chunk;
@@ -30,6 +32,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/rest/v1/members') {
     const row = { id: 'member-a', organization_id: 'org-a', status: 'active' };
     return json(200, wantsObject ? row : [row]);
+  }
+  if (url.pathname === '/rest/v1/member_savings') {
+    assert.equal(url.searchParams.get('id'), `eq.${planId}`);
+    assert.equal(url.searchParams.get('member_id'), 'eq.member-a');
+    assert.equal(url.searchParams.get('organization_id'), 'eq.org-a');
+    const account = { id: 'account-a', organization_id: 'org-a', member_id: planMode === 'foreign' ? 'member-b' : 'member-a', is_active: true, deleted_at: null };
+    return json(200, planMode === 'missing' ? null : { id: planId, account_id: 'account-a', status: 'active', accounts: account });
   }
   if (url.pathname === '/rest/v1/tenants') {
     const row = { code: 'sacco-a' };
@@ -63,6 +72,7 @@ const call = async (currency) => {
     phoneNumber: '+256772123456',
     paymentTypeCode: 'deposit',
     memberId: 'member-a',
+    savingsMembershipId: planId,
   };
   const request = new NextRequest('http://localhost:3000/api/payments/intent', {
     method: 'POST',
@@ -112,6 +122,7 @@ await check('UGX request succeeds and stores the same enforced currency', async 
   assert.ok(gatewayCalls[0].idempotencyKey.length >= 8);
   assert.equal(paymentRows.length, 1);
   assert.equal(paymentRows[0].currency, 'UGX');
+  assert.equal(paymentRows[0].savings_membership_id, planId);
 });
 await check('omitted currency safely defaults to UGX', async () => {
   const result = await call(undefined);
@@ -119,6 +130,15 @@ await check('omitted currency safely defaults to UGX', async () => {
   assert.equal(gatewayCalls.length, 2);
   assert.equal(gatewayCalls[1].currency, 'UGX');
   assert.equal(paymentRows[1].currency, 'UGX');
+});
+
+await check('foreign and unavailable accounts are refused before provider calls', async () => {
+  const before = gatewayCalls.length;
+  planMode = 'foreign';
+  assert.equal((await call('UGX')).status, 404);
+  planMode = 'missing';
+  assert.equal((await call('UGX')).status, 404);
+  assert.equal(gatewayCalls.length, before);
 });
 
 server.close();

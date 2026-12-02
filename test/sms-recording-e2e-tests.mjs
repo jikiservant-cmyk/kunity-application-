@@ -1,6 +1,6 @@
 /**
  * End-to-end check of lib/sms.ts sendSms(): every dispatch outcome must leave a row in
- * public.sms_messages. A local stand-in serves the Supabase REST/RPC endpoints and the
+ * kunity.sms_dispatch_log. A local stand-in serves the Supabase REST/RPC endpoints and the
  * NaJiki gateway, so the real sendSms code runs and every write it makes is captured.
  *
  * Run: node_modules/.bin/tsx test/sms-recording-e2e-tests.mjs
@@ -15,6 +15,8 @@ const state = {
   debits: [],            // debit_sms_wallet calls
   refunds: [],           // refund_sms_wallet calls
   najikiRequests: [],    // what NaJiki received
+  template: null,
+  paymentType: 'deposit',
   tenantCode: 'sacco-a', // '' simulates a SACCO with no NaJiki tenant mapping
 };
 
@@ -31,6 +33,8 @@ const server = http.createServer(async (req, res) => {
     assert.equal(req.headers.authorization, 'Bearer najiki-key');
     state.najikiRequests.push({ headers: req.headers, body });
     if (state.najikiMode === 'client_error') return json(400, { error: 'bad number' });
+    if (state.najikiMode === 'conflict') return json(409, { error: 'idempotency conflict' });
+    if (state.najikiMode === 'rate_limit') return json(429, { error: 'rate limited' });
     if (state.najikiMode === 'server_error') return json(502, { error: 'gateway down' });
     if (state.najikiMode === 'ok_no_id') return json(200, { success: true });
     return json(200, { success: true, messageId: 'NJ-TEST-1' });
@@ -55,6 +59,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (sel === 'id,application_id') return json(200, [{ id: 't-1' }]);
   }
+  if (req.method === 'GET' && url.pathname === '/rest/v1/payment_requests') {
+    return json(200, { amount: 2000, payment_type: state.paymentType, internal_reference: 'TEST', organization_id: 't-1', member_id: 'm-1', members: { first_name: 'Amina', phone: '0772123456' } });
+  }
+  if (req.method === 'GET' && url.pathname === '/rest/v1/sms_templates') {
+    assert.match(url.searchParams.get('event_code'), /^eq\./);
+    assert.equal(url.searchParams.get('is_active'), 'eq.true');
+    assert.equal(url.searchParams.has('or'), false);
+    return json(200, wantsObject ? state.template : (state.template ? [state.template] : []));
+  }
   if (req.method === 'GET' && url.pathname === '/rest/v1/wallets') {
     const row = { id: 'wallet-1', tenant_id: 't-1', balance: state.balance, sms_rate: 50 };
     return json(200, wantsObject ? row : [row]);
@@ -69,7 +82,8 @@ const server = http.createServer(async (req, res) => {
     state.balance += body.p_amount;
     return json(200, { balance: state.balance });
   }
-  if (req.method === 'POST' && url.pathname === '/rest/v1/sms_messages') {
+  if (req.method === 'POST' && url.pathname === '/rest/v1/sms_dispatch_log') {
+    assert.equal(req.headers['content-profile'], 'kunity');
     state.inserts.push(body);
     return json(201, {});
   }
@@ -99,7 +113,7 @@ const check = async (name, fn) => { await fn(); passed++; console.log(`  ok - ${
 
 console.log('sms recording end-to-end checks');
 
-await check('successful send: debit, dispatch, and a "sent" row with the provider id', async () => {
+await check('successful send: debit, dispatch, and a "queued" row with the provider id', async () => {
   state.inserts = []; state.debits = []; state.balance = 5000; state.najikiMode = 'ok';
   const r = await send();
   assert.equal(r.success, true, r.error);
@@ -112,19 +126,19 @@ await check('successful send: debit, dispatch, and a "sent" row with the provide
   assert.equal(row.phone_number, '+256772123456');
   assert.equal(row.compiled_message, 'Hello test');
   assert.equal(row.cost, 50);
-  assert.equal(row.status, 'sent');
+  assert.equal(row.status, 'queued');
   assert.equal(row.event_code, 'WELCOME');
   assert.equal(row.transaction_type, 'debit');
   assert.equal(row.provider_message_id, 'NJ-TEST-1');
 });
 
-await check('successful send without a provider id still records a unique "sent" row', async () => {
+await check('successful send without a provider id still records a unique "queued" row', async () => {
   state.inserts = []; state.balance = 5000;
   state.najikiMode = 'ok_no_id';
   const r = await send();
   state.najikiMode = 'ok';
   assert.equal(r.success, true, r.error);
-  assert.equal(last().status, 'sent');
+  assert.equal(last().status, 'queued');
   assert.match(last().provider_message_id, /^sent_[0-9a-f-]{36}$/);
 });
 
@@ -145,6 +159,15 @@ await check('NaJiki 5xx: no refund (provider may still deliver), "failed_no_refu
   assert.equal(r.success, false);
   assert.equal(state.refunds.length, 0);
   assert.equal(last().status, 'failed_no_refund');
+});
+
+await check('409 and 429 remain ambiguous and are not automatically refunded', async () => {
+  for (const mode of ['conflict', 'rate_limit']) {
+    state.balance = 5000; state.refunds = []; state.najikiMode = mode;
+    const result = await send();
+    assert.equal(result.success, false);
+    assert.equal(state.refunds.length, 0, `${mode} must not refund automatically`);
+  }
 });
 
 await check('empty wallet: nothing is dispatched and a "failed" row is recorded', async () => {
@@ -170,6 +193,15 @@ await check('NaJiki contract: idempotency key in header and body, no sender over
   assert.equal(req.body.to, '+256772123456');
 });
 
+await check('active tenant event template is used with substituted values', async () => {
+  state.najikiMode = 'ok'; state.balance = 5000; state.najikiRequests = [];
+  state.template = { body: 'Welcome {{first_name}}', is_active: true };
+  const result = await sendSms({ tenantId: 't-1', recipientPhone: '0772123456', message: 'fallback', eventType: 'WELCOME', templateData: { first_name: 'Amina' }, idempotencyKey: 'welcome-template-test' });
+  state.template = null;
+  assert.equal(result.success, true);
+  assert.equal(state.najikiRequests.at(-1).body.message, 'Welcome Amina');
+});
+
 await check('unresolvable NaJiki tenant: refused BEFORE any debit (no silent charge)', async () => {
   state.inserts = []; state.debits = []; state.refunds = []; state.najikiRequests = []; state.balance = 5000; state.najikiMode = 'ok';
   state.tenantCode = '';   // the SACCO has no NaJiki tenant mapping
@@ -181,6 +213,27 @@ await check('unresolvable NaJiki tenant: refused BEFORE any debit (no silent cha
   assert.equal(state.debits.length, 0, 'no debit may occur when dispatch is impossible');
   assert.equal(state.balance, 5000, 'balance untouched');
   assert.equal(state.najikiRequests.length, 0, 'nothing dispatched');
+});
+
+await check('settlement receipt uses net savings credit and sends activation receipt', async () => {
+  const { createClient } = await import('@supabase/supabase-js');
+  const { notifySettledPayment } = await import('../lib/money-notifications.ts');
+  const db = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+  state.najikiMode = 'ok'; state.balance = 5000; state.najikiRequests = []; state.template = null;
+  state.paymentType = 'deposit';
+  await notifySettledPayment(db, { message: 'Success recorded. Journal entries created.', payment_request_id: 'p1', net_amount: 1900 }, 'TEST-DEPOSIT');
+  assert.match(state.najikiRequests.at(-1).body.message, /1,900/);
+  assert.doesNotMatch(state.najikiRequests.at(-1).body.message, /2,000/);
+  const before = state.najikiRequests.length;
+  await notifySettledPayment(db, { message: 'Success recorded. Journal entries created.', payment_request_id: 'p2' }, 'NO-NET');
+  assert.equal(state.najikiRequests.length, before, 'missing net cannot claim credited amount');
+  state.paymentType = 'loan_repayment';
+  await notifySettledPayment(db, { message: 'Success recorded. Journal entries created.', payment_request_id: 'p3', net_amount: 1900, loan_id: null }, 'HELD');
+  assert.equal(state.najikiRequests.length, before, 'unallocated repayment cannot claim loan was paid');
+  state.paymentType = 'account_activation';
+  await notifySettledPayment(db, { message: 'Account activation successful', payment_request_id: 'p4', net_amount: 1900 }, 'ACT');
+  assert.equal(state.najikiRequests.at(-1).body.eventType, 'ACTIVATION_RECEIPT');
+  assert.equal(state.najikiRequests.length, before + 1);
 });
 
 server.close();

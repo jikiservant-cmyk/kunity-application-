@@ -102,6 +102,9 @@ DECLARE
   v_result              JSONB;
   v_currency            TEXT;
 BEGIN
+  -- Verify the caller before doing anything else. See 48_money_rpc_caller_guard.sql:
+  -- a mistaken EXECUTE grant must not let one member act on another's money.
+  PERFORM kunity._assert_caller_may_act_for(p_member_id);
   -- ---------------------------------------------------------------- amount --
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Withdrawal amount must be greater than zero'

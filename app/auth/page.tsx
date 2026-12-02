@@ -3,6 +3,7 @@
 import { useState, Suspense, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
+import { isLocalUgandanMsisdn, LOCAL_MSISDN_ERROR } from '@/lib/validators';
 import { Loader2, Landmark } from 'lucide-react';
 import Link from 'next/link';
 
@@ -89,13 +90,12 @@ function AuthContent() {
           setLoading(false);
           return;
         }
-        const phoneRegex = /^0[0-9]{9}$/;
         const nationalIdRegex = /^(CM|CF|RM|RF)[A-Z0-9]{12}$/i;
 
         if (step === 1) {
           // Validate phone number to be 10 digits starting with 0
-          if (!phoneRegex.test(phone.trim())) {
-            setError("Phone Number must be exactly 10 digits starting with 0 (e.g., 0772123456) for Ugandan networks.");
+          if (!isLocalUgandanMsisdn(phone)) {
+            setError(LOCAL_MSISDN_ERROR);
             setLoading(false);
             return;
           }
@@ -124,7 +124,7 @@ function AuthContent() {
           }
 
           // Validate next of kin phone if provided
-          if (nextOfKinPhone && !phoneRegex.test(nextOfKinPhone.trim())) {
+          if (nextOfKinPhone && !isLocalUgandanMsisdn(nextOfKinPhone)) {
             setError("Next of Kin Phone Number must be exactly 10 digits starting with 0 (e.g., 0772123456).");
             setLoading(false);
             return;

@@ -3,7 +3,7 @@
 ## Security regression suite — live attack replay
 
 Verifies the authentication/tenant-isolation fixes from the pre-launch pentest
-(`../SECURITY_PENTEST_REPORT.md`) against the **real running app** — not mocks of the
+(`../docs/reports/SECURITY_PENTEST_REPORT.md`) against the **real running app** — not mocks of the
 route handlers. A fake Supabase/NaJiki backend emulates the PostgREST + GoTrue wire
 protocol, and two app instances run side by side:
 
