@@ -4,6 +4,7 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { memberActionLimiter } from '@/lib/rate-limit';
 import { memberMoneyResult, memberMoneyError } from '@/lib/member-money-response';
+import { isLocalUgandanMsisdn } from '@/lib/validators';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -139,7 +140,7 @@ export async function POST(req: NextRequest) {
     let withdrawalPhone: string | null = null;
     if (action === 'withdraw' && payoutPhone != null && String(payoutPhone).trim() !== '') {
       const candidate = String(payoutPhone).trim();
-      if (!/^0[0-9]{9}$/.test(candidate)) {
+      if (!isLocalUgandanMsisdn(candidate)) {
         return NextResponse.json(
           { error: 'The payout number must be 10 digits starting with 0, e.g. 0772123456.' },
           { status: 400 }

@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import InlineNotice from '@/components/InlineNotice';
+import { isLocalUgandanMsisdn, LOCAL_MSISDN_ERROR } from '@/lib/validators';
 import { 
   Home, PiggyBank, CreditCard, Clock, User,
   Eye, EyeOff, Bell, ChevronRight,
@@ -715,9 +716,8 @@ export default function MemberDashboard() {
         setActionLoading(false);
         return;
       }
-      const phoneRegex = /^0[0-9]{9}$/;
-      if (!phoneRegex.test(targetPhone.trim())) {
-        showError("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
+      if (!isLocalUgandanMsisdn(targetPhone)) {
+        showError(LOCAL_MSISDN_ERROR);
         setActionLoading(false);
         return;
       }
@@ -780,7 +780,7 @@ export default function MemberDashboard() {
         // Omit payoutPhone entirely unless the member opted in, so the server
         // falls back to the registered number.
         const chosenPhone = useCustomPayoutPhone ? phoneInput.trim() : null;
-        if (useCustomPayoutPhone && !/^0[0-9]{9}$/.test(chosenPhone || '')) {
+        if (useCustomPayoutPhone && !isLocalUgandanMsisdn(chosenPhone)) {
           showError("The payout number must be exactly 10 digits starting with 0 (e.g. 0772123456).");
           setActionLoading(false);
           return;
@@ -967,9 +967,8 @@ export default function MemberDashboard() {
                     setActionLoading(false);
                     return;
                   }
-                  const phoneRegex = /^0[0-9]{9}$/;
-                  if (!phoneRegex.test(finalPhone.trim())) {
-                    showError("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
+                  if (!isLocalUgandanMsisdn(finalPhone)) {
+                    showError(LOCAL_MSISDN_ERROR);
                     setActionLoading(false);
                     return;
                   }
