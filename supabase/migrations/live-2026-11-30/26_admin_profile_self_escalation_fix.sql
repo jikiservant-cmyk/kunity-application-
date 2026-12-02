@@ -82,8 +82,8 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- Do not pre-create a church placeholder before provision_church_v2/v3 runs.
-  IF v_app_type = '' OR v_app_type = 'church' THEN
+  -- Do not act on a metadata-free update before provisioning runs.
+  IF v_app_type = '' THEN
     RETURN NEW;
   END IF;
 
@@ -109,7 +109,7 @@ BEGIN
     -- the account can rewrite later. handle_sacco_member_signup() owns this.
     NULL,
     NEW.email,
-    coalesce(nullif(v_app_type, ''), 'sacco'),
+    v_app_type,
     NEW.raw_user_meta_data->>'full_name'
   )
   ON CONFLICT (id) DO UPDATE SET
@@ -120,8 +120,7 @@ BEGIN
     full_name = coalesce(excluded.full_name, public.admin_profiles.full_name),
     updated_at = now()
   WHERE public.admin_profiles.role = 'member'::public.admin_role_enum
-    AND public.admin_profiles.tenant_id IS NULL
-    AND lower(coalesce(public.admin_profiles.app_type, '')) = 'sacco';
+    AND public.admin_profiles.tenant_id IS NULL;
 
   RETURN NEW;
 END;
