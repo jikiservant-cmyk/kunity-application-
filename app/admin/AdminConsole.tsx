@@ -508,10 +508,31 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
     setIsProcessingBuy(true);
 
+    // Show the waiting screen NOW, not after the network round trip.
+    //
+    // This is the whole difference between "the app hangs on the form" and "the
+    // app is visibly working". The topup request can take several seconds (it
+    // calls NaJiki synchronously), and until the response arrived this sheet
+    // stayed on screen with only a disabled button — so a purchase that had
+    // already moved money and credited the wallet looked like it had done
+    // nothing. The purchase was fine; only the feedback was missing.
+    //
+    // The overlay is replaced or dismissed once the response lands, so this is a
+    // pending state, never a claim that it succeeded.
+    setShowBuyModal(false);
+    setTopupPrompt({
+      credits: buyQuote.credits,
+      price: buyQuote.amount,
+      phone: momoNumber.trim(),
+      status: 'pending',
+    });
+
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) {
         alert('Your session has expired. Please log in again.');
+        // Do not leave a "confirm on your phone" screen up when nothing was sent.
+        setTopupPrompt(null);
         return;
       }
 
@@ -543,10 +564,24 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         setMomoNumber('');
         void waitForTopupConfirmation(session.access_token, data.intentId || data.intent?.id);
       } else {
-        alert(data.error || 'Mobile money prompt failed');
+        // Same surface as the success/heartbeat states: the overlay the admin is
+        // already looking at, rather than a browser alert on top of it.
+        setTopupPrompt({
+          credits: buyQuote.credits,
+          price: buyQuote.amount,
+          phone: momoNumber.trim(),
+          status: 'failed',
+          message: data.error || 'Mobile money prompt failed',
+        });
       }
     } catch (err: any) {
-      alert('Error: ' + err.message);
+      setTopupPrompt({
+        credits: buyQuote.credits,
+        price: buyQuote.amount,
+        phone: momoNumber.trim(),
+        status: 'failed',
+        message: err?.message ? String(err.message) : 'The purchase could not be started.',
+      });
     } finally {
       setIsProcessingBuy(false);
     }
@@ -662,7 +697,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
                   alignItems: 'center', justifyContent: 'center',
                   border: '2px solid #F97316'
                 }}>
-                  <Phone size={44} color="#F97316" className="animate-bounce" />
+                  <Phone size={44} color="#F97316" />
                 </div>
               </div>
 
@@ -682,7 +717,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
                   <span style={{ fontSize: 13, fontWeight: 600, color: '#1C1917' }}>Payment request dispatched</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, textAlign: 'left' }}>
-                  <Loader2 size={16} className="animate-spin" style={{ color: '#F97316' }} />
+                  <Loader2 size={16} style={{ color: '#F97316', animation: 'kunitySmsSpin 1s linear infinite' }} />
                   <span style={{ fontSize: 13, fontWeight: 600, color: '#F97316' }}>Waiting for SIM PIN authentication...</span>
                 </div>
               </div>
@@ -847,7 +882,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
     return (
       <div style={{ minHeight: '100vh', backgroundColor: T.bg, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
         <div style={{ width: 54, height: 54, borderRadius: 20, background: `linear-gradient(135deg, ${T.cDeep} 0%, ${T.cMid} 100%)`, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: `0 8px 24px ${T.cMid}40` }}>
-          <Building2 size={28} color="white" className="animate-pulse" />
+          <Building2 size={28} color="white" />
         </div>
         <div style={{ textAlign: 'center' }}>
           <p style={{ fontFamily: 'var(--font-display), sans-serif', fontWeight: 800, fontSize: 18, color: T.text, margin: 0 }}>
@@ -917,7 +952,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
               title="Refresh live tenant data"
               aria-label="Refresh dashboard data"
             >
-              <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
+              <RefreshCw size={16} style={refreshing ? { animation: 'kunitySmsSpin 1s linear infinite' } : undefined} />
             </button>
             <button
               type="button"
@@ -1534,7 +1569,7 @@ New members become active automatically when they pay the activation fee. Declin
                     }}
                   >
                     {exportingReport === key
-                      ? <Loader2 size={15} className="animate-spin" />
+                      ? <Loader2 size={15} style={{ animation: 'kunitySmsSpin 1s linear infinite' }} />
                       : <Download size={15} />}
                     {exportingReport === key ? 'Preparing…' : 'Download CSV'}
                   </button>
@@ -1894,6 +1929,10 @@ New members become active automatically when they pay the activation fee. Declin
         @keyframes kunitySmsSheetUp {
           from { transform: translateY(100%); }
           to { transform: translateY(0); }
+        }
+        @keyframes kunitySmsSpin {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
         }
         @keyframes kunitySmsPulse {
           0% { transform: scale(0.9); opacity: 0.8; }

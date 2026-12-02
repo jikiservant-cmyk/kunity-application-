@@ -335,7 +335,7 @@ export default function MemberDashboard() {
                   alignItems: 'center', justifyContent: 'center',
                   border: '2px solid #F97316'
                 }}>
-                  <Phone size={44} color="#F97316" className="animate-bounce" />
+                  <Phone size={44} color="#F97316" />
                 </div>
               </div>
 
@@ -356,7 +356,7 @@ export default function MemberDashboard() {
                   <span style={{ fontSize: 13, fontWeight: 600, color: '#1C1917' }}>Payment request dispatched</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, textAlign: 'left' }}>
-                  <Loader2 size={16} className="animate-spin" style={{ color: '#F97316' }} />
+                  <Loader2 size={16} style={{ color: '#F97316', animation: 'kunitySpin 1s linear infinite' }} />
                   <span style={{ fontSize: 13, fontWeight: 600, color: '#F97316' }}>Waiting for SIM PIN authentication...</span>
                 </div>
               </div>
@@ -446,6 +446,10 @@ export default function MemberDashboard() {
           )}
         </div>
         <style>{`
+          @keyframes kunitySpin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+          }
           @keyframes pulseRing {
             0% { transform: scale(0.9); opacity: 0.8; }
             50% { transform: scale(1.2); opacity: 0.2; }
@@ -457,9 +461,32 @@ export default function MemberDashboard() {
   };
 
   const loadDashboard = async () => {
-    const { data: { session } } = await supabase.auth.getSession();
+    let { data: { session } } = await supabase.auth.getSession();
+
+    // The browser client reads `document.cookie`. A *partitioned* sb-* cookie is
+    // stored in a separate jar that document.cookie cannot see, so a member who
+    // is genuinely signed in could still land here with no session. Older
+    // middleware wrote exactly such a cookie (see lib/supabase-middleware.ts),
+    // which is why "sign out and in again" did not help: every sign-in recreated
+    // the unreadable copy.
+    //
+    // Retrieving the session from the server refreshes the cookies through the
+    // @supabase/ssr path that the middleware and the route handlers both read, so
+    // an already-affected member recovers without an admin touching anything.
+    if (!session?.user) {
+      try {
+        await supabase.auth.refreshSession();
+        const retried = await supabase.auth.getSession();
+        session = retried.data.session;
+      } catch {
+        // Fall through to the signed-out state below.
+      }
+    }
+
     if (!session?.user) {
       setLoadError('Your session has expired. Please sign in again.');
+      // Send them to the login screen rather than leaving the error card up: a
+      // dead end with only "Try again" is what made this feel unrecoverable.
       router.replace('/auth');
       return;
     }
@@ -794,7 +821,7 @@ export default function MemberDashboard() {
   if (loading) {
     return (
       <div className="h-screen flex items-center justify-center" style={{ backgroundColor: T.bg }}>
-        <Loader2 className="w-8 h-8 animate-spin" style={{ color: T.cMid }} />
+        <Loader2 className="w-8 h-8" style={{ color: T.cMid, animation: 'kunitySpin 1s linear infinite' }} />
       </div>
     );
   }
@@ -983,7 +1010,7 @@ export default function MemberDashboard() {
                 color: "white", fontWeight: 700, fontSize: 16, display: "flex", alignItems: "center", justifyContent: "center", gap: 10,
                 boxShadow: `0 10px 28px ${T.green}50`, letterSpacing: "-0.01em"
               }}>
-                {actionLoading ? <Loader2 size={20} className="animate-spin" /> : <><Shield size={20} /> Purchase Card Now</>}
+                {actionLoading ? <Loader2 size={20} style={{ animation: 'kunitySpin 1s linear infinite' }} /> : <><Shield size={20} /> Purchase Card Now</>}
               </button>
             </div>
 
