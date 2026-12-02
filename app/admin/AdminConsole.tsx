@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
+import { getAdminAccessToken } from './admin-session';
 import InlineNotice from '@/components/InlineNotice';
 import ProductsSettings from './ProductsSettings';
 import WithdrawalSettings from './WithdrawalSettings';
@@ -204,12 +205,12 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const loadJoinCode = async (action: 'get' | 'regenerate' = 'get') => {
     try {
       setJoinCodeBusy(true);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
       const res = await fetch('/api/admin/join-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: session.access_token, action, organizationId: orgId || undefined }),
+        body: JSON.stringify({ token: accessToken, action, organizationId: orgId || undefined }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
@@ -233,14 +234,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   // file download (the API audit-logs every export).
   const downloadReport = async (report: string) => {
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) {
         setToastMessage({ type: 'error', text: 'Your session has expired. Please sign in again.' });
         return;
       }
       setExportingReport(report);
       const res = await fetch(`/api/admin/export?report=${encodeURIComponent(report)}`, {
-        headers: { Authorization: `Bearer ${session.access_token}` },
+        headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -342,14 +343,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const handleMemberAction = async (memberId: string, action: 'reject' | 'suspend' | 'set_pending') => {
     try {
       setProcessingMemberId(memberId);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
 
       const res = await fetch('/api/admin/members', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           memberId,
           action,
           organizationId: orgId
@@ -377,14 +378,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const handleLoanAction = async (loanId: string, status: 'approved' | 'rejected' | 'disbursed', memberId: string, amount: number) => {
     try {
       setProcessingLoanId(loanId);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
 
       const res = await fetch('/api/admin/loans', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           loanId,
           status,
           memberId,
@@ -417,8 +418,8 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
     try {
       setIsSendingSms(true);
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) return;
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) return;
 
       // "All members" is resolved on the server from the database, so every member is included.
       let recipients: string[] = [];
@@ -450,7 +451,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           recipientType: smsRecipientType === 'all' ? 'all' : undefined,
           recipients,
           message: smsMessageText,
@@ -536,8 +537,8 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
     });
 
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
+      const accessToken = await getAdminAccessToken();
+      if (!accessToken) {
         setToastMessage({ type: 'error', text: 'Your session has expired. Please log in again.' });
         // Do not leave a "confirm on your phone" screen up when nothing was sent.
         setTopupPrompt(null);
@@ -548,7 +549,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: session.access_token,
+          token: accessToken,
           momoNumber: momoNumber,
           amount: parsedBuyAmount,
           phone: momoNumber,
@@ -570,7 +571,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         });
         setShowBuyModal(false);
         setMomoNumber('');
-        void waitForTopupConfirmation(session.access_token, data.intentId || data.intent?.id);
+        void waitForTopupConfirmation(accessToken, data.intentId || data.intent?.id);
       } else {
         // Same surface as the success/heartbeat states: the overlay the admin is
         // already looking at, rather than a browser alert on top of it.
