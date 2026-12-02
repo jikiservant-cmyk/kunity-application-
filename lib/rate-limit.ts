@@ -73,7 +73,23 @@ export const isDistributedRateLimitActive = (): boolean => redis !== null;
  */
 function memoryFallbackAllowed(): boolean {
   if (process.env.NODE_ENV !== 'production') return true;
-  return process.env.ALLOW_MEMORY_RATE_LIMIT === 'true';
+
+  // Refusing traffic is the right answer for a deliberately under-provisioned
+  // deployment, but it is the WRONG default for an app that already runs in
+  // production with Upstash listed as "strongly advised" rather than required.
+  // Deploying this file to such a box would 429 every rate-limited request.
+  //
+  // So the policy is decided explicitly by RATE_LIMIT_MODE:
+  //
+  //   'strict' -> no Redis means refuse. For boxes that must never run
+  //               unprotected, checked at deploy time.
+  //   'degraded' / unset -> run per-instance memory, and say so loudly in the
+  //               logs and in /api/health. This is what production does today,
+  //               so deploying this file changes no behaviour there.
+  //
+  // ALLOW_MEMORY_RATE_LIMIT=true still works and is treated as 'degraded'.
+  if (process.env.RATE_LIMIT_MODE === 'strict') return false;
+  return true;
 }
 
 // Limiters are keyed by caller-supplied identifiers (member ids, API keys,

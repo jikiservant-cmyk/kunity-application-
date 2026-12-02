@@ -133,11 +133,15 @@ export async function GET() {
   // unset. Now: no Redis in production means requests are REFUSED unless
   // ALLOW_MEMORY_RATE_LIMIT=true explicitly accepts the risk.
   const rateLimitBackend = upstashUrl && upstashToken ? 'upstash' : 'memory';
-  const memoryAllowed = process.env.NODE_ENV !== 'production' || process.env.ALLOW_MEMORY_RATE_LIMIT === 'true';
+  // RATE_LIMIT_MODE=strict makes a missing Redis refuse traffic. Unset means
+  // degrade to per-instance memory and report it, which is what production has
+  // always done — so deploying this does not change live behaviour.
+  const rateLimitStrict = process.env.RATE_LIMIT_MODE === 'strict';
+  const memoryAllowed = process.env.NODE_ENV !== 'production' || !rateLimitStrict;
   if (rateLimitBackend === 'memory') {
-    if (process.env.NODE_ENV === 'production' && !memoryAllowed) {
+    if (!memoryAllowed) {
       warnings.push(
-        'BLOCKING: Upstash is not configured and ALLOW_MEMORY_RATE_LIMIT is not "true" — requests are being refused. Configure Upstash Redis.'
+        'BLOCKING: Upstash is not configured and RATE_LIMIT_MODE=strict — requests are being refused. Configure Upstash Redis or unset RATE_LIMIT_MODE.'
       );
     } else {
       warnings.push(
@@ -197,6 +201,7 @@ export async function GET() {
       appUrl: Boolean(appUrl),
       rateLimitBackend,
       rateLimitFailClosed: !memoryAllowed || rateLimitBackend === 'upstash',
+      rateLimitMode: rateLimitStrict ? 'strict' : 'degraded',
       allowMemoryRateLimit: memoryAllowed,
     },
     warnings,
