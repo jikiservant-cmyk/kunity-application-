@@ -16,28 +16,28 @@ export default function manifest(): MetadataRoute.Manifest {
     display: 'standalone',
     orientation: 'portrait',
     background_color: '#FEF6EE',
-    theme_color: '#7C2D12',
+    theme_color: '#743D2B',
     icons: [
       {
-        src: '/icons/icon-192.png',
+        src: '/icons/icon-192.png?v=2',
         sizes: '192x192',
         type: 'image/png',
         purpose: 'any',
       },
       {
-        src: '/icons/icon-512.png',
+        src: '/icons/icon-512.png?v=2',
         sizes: '512x512',
         type: 'image/png',
         purpose: 'any',
       },
       {
-        src: '/icons/icon-maskable-192.png',
+        src: '/icons/icon-maskable-192.png?v=2',
         sizes: '192x192',
         type: 'image/png',
         purpose: 'maskable',
       },
       {
-        src: '/icons/icon-maskable-512.png',
+        src: '/icons/icon-maskable-512.png?v=2',
         sizes: '512x512',
         type: 'image/png',
         purpose: 'maskable',

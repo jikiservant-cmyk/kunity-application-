@@ -90,7 +90,8 @@ await check('repeated poll errors give up instead of hammering forever', async (
   assert.match(watcher, /consecutiveErrors >= 10/);
 });
 await check('session loss mid-wait redirects to login instead of hanging', async () => {
-  assert.match(watcher, /!session[\s\S]{0,200}router\.push\('\/auth'\)/);
+  assert.match(watcher, /!session[\s\S]{0,200}router\.push\('\/auth\?expired=1'\)/);
+  assert.match(readFileSync(join(ROOT, 'app/auth/page.tsx'), 'utf8'), /searchParams\.get\('expired'\)/);
 });
 await check('both deposit and activation payments feed the watched overlay', async () => {
   const entries = page.match(/status: 'pending',/g) || [];

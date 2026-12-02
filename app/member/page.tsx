@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
+import InlineNotice from '@/components/InlineNotice';
 import { 
   Home, PiggyBank, CreditCard, Clock, User,
   Eye, EyeOff, Bell, ChevronRight,
@@ -166,6 +167,9 @@ export default function MemberDashboard() {
   const [loans, setLoans] = useState<any[]>([]);
 
   // Action states & Modals
+  const [notice, setNotice] = useState<{ text: string; tone: 'error' | 'success' } | null>(null);
+  const showError = (text: string) => setNotice({ text, tone: 'error' });
+  const noticeView = notice && <InlineNotice message={notice.text} tone={notice.tone} onDismiss={() => setNotice(null)} />;
   const [actionLoading, setActionLoading] = useState(false);
   const [activeModal, setActiveModal] = useState<string | null>(null);
   const [amountInput, setAmountInput] = useState('');
@@ -245,8 +249,7 @@ export default function MemberDashboard() {
         if (!session) {
           cancelled = true;
           clearInterval(timer);
-          alert('Your session has expired. Please log in again.');
-          router.push('/auth');
+          router.push('/auth?expired=1');
           return;
         }
         const res = await fetch(`/api/payments/${encodeURIComponent(promptPayment.id)}`, {
@@ -643,14 +646,14 @@ export default function MemberDashboard() {
   }, []);
 
   const handleOpenAccount = async (productId: string, productName: string) => {
+    setNotice(null);
     setActionLoading(true);
     try {
       // FIN-33: accounts are created by the server (service role). The browser
       // cannot INSERT into kunity.accounts / member_savings (lockdown revokes it).
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) {
-        alert("Your session has expired. Please log in again.");
-        router.push('/auth');
+        router.push('/auth?expired=1');
         return;
       }
       const res = await fetch('/api/member/open-account', {
@@ -667,11 +670,11 @@ export default function MemberDashboard() {
       }
 
       await fetchData();
-      alert(json.alreadyOpen
+      setNotice({ tone: 'success', text: json.alreadyOpen
         ? `You already have a ${productName} account.`
-        : `Account created: ${productName}. To activate this plan and unlock your dashboard, please purchase a Virtual Account Card.`);
+        : `Account created: ${productName}. To activate this plan and unlock your dashboard, please purchase a Virtual Account Card.` });
     } catch (e: any) {
-      alert(e.message || 'Something went wrong. Please try again.');
+      showError(e.message || 'Something went wrong. Please try again.');
     } finally {
       setActionLoading(false);
     }
@@ -688,6 +691,7 @@ export default function MemberDashboard() {
 
   const performAction = async (e: React.FormEvent) => {
     e.preventDefault();
+    setNotice(null);
     if (!amountInput || !wallet || !member) return;
     
     const amount = parseFloat(amountInput);
@@ -698,13 +702,13 @@ export default function MemberDashboard() {
     if (activeModal === 'deposit') {
       const targetPhone = phoneInput || member?.phone;
       if (!targetPhone) {
-        alert("Please provide a phone number");
+        showError("Please provide a phone number");
         setActionLoading(false);
         return;
       }
       const phoneRegex = /^0[0-9]{9}$/;
       if (!phoneRegex.test(targetPhone.trim())) {
-        alert("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
+        showError("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
         setActionLoading(false);
         return;
       }
@@ -713,8 +717,7 @@ export default function MemberDashboard() {
         // Previously this call omitted the Authorization header and always failed with 401.
         const { data: { session } } = await supabase.auth.getSession();
         if (!session) {
-          alert("Your session has expired. Please log in again.");
-          router.push('/auth');
+          router.push('/auth?expired=1');
           setActionLoading(false);
           return;
         }
@@ -753,11 +756,11 @@ export default function MemberDashboard() {
           throw new Error(json.error || 'We could not start that payment. No money was taken — please try again.');
         }
       } catch (e: any) {
-        alert(e.message || 'We could not start that payment. No money was taken — please try again.');
+        showError(e.message || 'We could not start that payment. No money was taken — please try again.');
       }
     } else if (activeModal === 'withdraw') {
       if (amount > parseFloat(wallet.cached_balance || "0")) {
-        alert("Insufficient funds!");
+        showError("Insufficient funds!");
         setActionLoading(false);
         return;
       }
@@ -767,7 +770,7 @@ export default function MemberDashboard() {
         // falls back to the registered number.
         const chosenPhone = useCustomPayoutPhone ? phoneInput.trim() : null;
         if (useCustomPayoutPhone && !/^0[0-9]{9}$/.test(chosenPhone || '')) {
-          alert("The payout number must be exactly 10 digits starting with 0 (e.g. 0772123456).");
+          showError("The payout number must be exactly 10 digits starting with 0 (e.g. 0772123456).");
           setActionLoading(false);
           return;
         }
@@ -778,29 +781,29 @@ export default function MemberDashboard() {
         });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
       } catch(e:any) {
-        alert(e.message || 'Something went wrong. Please try again.');
+        showError(e.message || 'Something went wrong. Please try again.');
       }
     } else if (activeModal === 'loan') {
       try {
         if (!selectedLoanProductId) {
-          alert("Choose a loan product first.");
+          showError("Choose a loan product first.");
           setActionLoading(false);
           return;
         }
         const res = await fetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'loan', amount, productId: selectedLoanProductId }) });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
       } catch(e:any) {
-        alert(e.message || 'Something went wrong. Please try again.');
+        showError(e.message || 'Something went wrong. Please try again.');
       }
     } else if (activeModal === 'repay' && activeLoan) {
       if (amount > parseFloat(wallet.cached_balance || "0")) {
-        alert("Insufficient wallet balance for loan repayment!");
+        showError("Insufficient wallet balance for loan repayment!");
         setActionLoading(false);
         return;
       }
 
       if (amount > (loanTotal - loanPaid)) {
-        alert("Amount exceeds remaining loan balance!");
+        showError("Amount exceeds remaining loan balance!");
         setActionLoading(false);
         return;
       }
@@ -809,7 +812,7 @@ export default function MemberDashboard() {
         const res = await fetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'repay', amount, accountId: wallet.id, loanId: activeLoan.id }) });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
       } catch(e:any) {
-        alert(e.message || 'Something went wrong. Please try again.');
+        showError(e.message || 'Something went wrong. Please try again.');
       }
     }
     setAmountInput('');
@@ -935,25 +938,27 @@ export default function MemberDashboard() {
                 </div>
               </div>
 
+              {noticeView}
               <button onClick={async () => {
+                setNotice(null);
                 setActionLoading(true);
                 try {
                   const finalPhone = phoneInput || member?.phone || profile?.phone;
                   const finalAmount = parseFloat(amountInput) || 5000;
                   
                   if (finalAmount < 5000) {
-                    alert("Minimum activation fee is UGX 5,000");
+                    showError("Minimum activation fee is UGX 5,000");
                     setActionLoading(false);
                     return;
                   }
                   if (!finalPhone) {
-                    alert("Please provide a valid phone number");
+                    showError("Please provide a valid phone number");
                     setActionLoading(false);
                     return;
                   }
                   const phoneRegex = /^0[0-9]{9}$/;
                   if (!phoneRegex.test(finalPhone.trim())) {
-                    alert("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
+                    showError("Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.");
                     setActionLoading(false);
                     return;
                   }
@@ -961,8 +966,7 @@ export default function MemberDashboard() {
                   // SECURITY/FIX: supply the required Bearer session token.
                   const { data: { session } } = await supabase.auth.getSession();
                   if (!session) {
-                    alert("Your session has expired. Please log in again.");
-                    router.push('/auth');
+                    router.push('/auth?expired=1');
                     setActionLoading(false);
                     return;
                   }
@@ -1000,7 +1004,7 @@ export default function MemberDashboard() {
                     throw new Error(json.error || 'We could not start that payment. No money was taken — please try again.');
                   }
                 } catch (e: any) {
-                  alert(e.message || 'We could not start that payment. No money was taken — please try again.');
+                  showError(e.message || 'We could not start that payment. No money was taken — please try again.');
                 } finally {
                   setActionLoading(false);
                 }
@@ -1085,6 +1089,7 @@ export default function MemberDashboard() {
       MozOsxFontSmoothing:"grayscale",
     }}>
       <div style={{ flex:1, overflowY:"auto", overflowX:"hidden", paddingBottom: 80 }}>
+        {!activeModal && notice && <div style={{ padding: "16px 18px 0" }}>{noticeView}</div>}
         
         {activeTab === "home" && (
           <div style={{ padding:"24px 18px 0" }}>
@@ -1242,7 +1247,7 @@ export default function MemberDashboard() {
                   { label:"Get Loan", Icon:Plus,       grad:`linear-gradient(145deg,#064E3B,${T.green})`, sh:`${T.green}45`, id: 'loan' },
                   { label:"Pay Loan", Icon:CreditCard, grad:`linear-gradient(145deg,#78350F,${T.amber})`, sh:`${T.amber}45`, id: 'repay' },
                 ].map(({ label, Icon, grad, sh, id })=>(
-                  <button key={label} onClick={() => setActiveModal(id)} style={{ background:"none", border:"none", cursor:"pointer", padding:0 }}>
+                  <button key={label} onClick={() => { setNotice(null); setActiveModal(id); }} style={{ background:"none", border:"none", cursor:"pointer", padding:0 }}>
                     <div style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:9 }}>
                       <div style={{
                         width:56, height:56, borderRadius:18,
@@ -1363,7 +1368,7 @@ export default function MemberDashboard() {
               )}
             </Card>
 
-            <button onClick={() => setActiveModal('deposit')} style={{
+            <button onClick={() => { setNotice(null); setActiveModal('deposit'); }} style={{
               width:"100%", padding:"18px", borderRadius:18, border:"none", cursor:"pointer",
               background:`linear-gradient(135deg, #022C22 0%, ${T.green} 100%)`,
               color:"white", fontWeight:700, fontSize:16, marginTop:8, marginBottom:8,
@@ -1432,7 +1437,7 @@ export default function MemberDashboard() {
               <div style={{ textAlign:"center", padding:"48px 0", color:T.ghost, fontSize:14 }}>No loan history</div>
             )}
 
-            <button onClick={() => setActiveModal('loan')} disabled={!!activeLoan} style={{
+            <button onClick={() => { setNotice(null); setActiveModal('loan'); }} disabled={!!activeLoan} style={{
               width:"100%", padding:"18px", borderRadius:18, border:"none", cursor: activeLoan ? "not-allowed" : "pointer",
               background:`linear-gradient(135deg, ${T.cDeep} 0%, ${T.blue} 100%)`,
               color:"white", fontWeight:700, fontSize:16, marginTop:8, marginBottom:8,
@@ -1441,7 +1446,7 @@ export default function MemberDashboard() {
             }}>
               <Plus size={20} /> {activeLoan ? 'Loan Already Active' : 'Apply for Loan'}
             </button>
-            <button onClick={() => setActiveModal('repay')} disabled={!activeLoan} style={{
+            <button onClick={() => { setNotice(null); setActiveModal('repay'); }} disabled={!activeLoan} style={{
               width:"100%", padding:"18px", borderRadius:18, border:`2px solid ${T.blue}`, cursor: !activeLoan ? "not-allowed" : "pointer",
               background:'transparent',
               color:T.blue, fontWeight:700, fontSize:16, marginTop:8, marginBottom:8,
@@ -1637,11 +1642,11 @@ export default function MemberDashboard() {
               background: '#F3E8D5', width: '100%', maxWidth: 400,
               borderTopLeftRadius: 36, borderTopRightRadius: 36,
               padding: '36px 28px 24px', animation: 'slideUp 0.3s ease-out',
-              display: 'flex', flexDirection: 'column',
+              display: 'flex', flexDirection: 'column', maxHeight: '90dvh', overflowY: 'auto',
               boxShadow: '0 -10px 40px rgba(0,0,0,0.2)'
             }}>
               <div style={{ textAlign: 'center', marginBottom: 28, position: 'relative' }}>
-                <button onClick={() => setActiveModal(null)} style={{ position: 'absolute', top: -16, right: -4, background: 'none', border: 'none', color: '#978673', fontSize: 24, cursor: 'pointer' }}>&times;</button>
+                <button onClick={() => { setNotice(null); setActiveModal(null); }} style={{ position: 'absolute', top: -16, right: -4, background: 'none', border: 'none', color: '#978673', fontSize: 24, cursor: 'pointer' }}>&times;</button>
                 <div style={{
                   width: 52, height: 42, background: '#EAE0CC', borderRadius: 12, margin: '0 auto 16px',
                   display: 'flex', alignItems: 'center', justifyContent: 'center'
@@ -1657,6 +1662,7 @@ export default function MemberDashboard() {
               </div>
 
               <form onSubmit={performAction} style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+                {noticeView}
                 <div>
                   <label style={{ fontSize: 11, fontWeight: 800, color: '#A5927D', letterSpacing: '0.05em', marginBottom: 8, display: 'block', textTransform: 'uppercase' }}>
                     {activeModal === 'withdraw' ? 'Payout Number' : 'Mobile Money Number'}
@@ -1798,7 +1804,7 @@ export default function MemberDashboard() {
                   }}>
                     {actionLoading ? 'PROCESSING...' : (activeModal === 'deposit' ? 'CONFIRM & PAY' : 'CONFIRM WITHDRAWAL')} <CheckCircle size={16} />
                   </button>
-                  <button type="button" onClick={() => setActiveModal(null)} style={{
+                  <button type="button" onClick={() => { setNotice(null); setActiveModal(null); }} style={{
                     width: '100%', padding: '16px 0', background: 'none', border: 'none',
                     fontSize: 12, fontWeight: 800, color: '#A5927D', cursor: 'pointer',
                     letterSpacing: '0.05em', marginTop: 4
@@ -1817,17 +1823,18 @@ export default function MemberDashboard() {
             <div style={{
               background: 'white', width: '100%', maxWidth: 600,
               borderTopLeftRadius: 24, borderTopRightRadius: 24,
-              padding: '24px', animation: 'slideUp 0.3s ease-out'
+              padding: '24px', animation: 'slideUp 0.3s ease-out', maxHeight: '90dvh', overflowY: 'auto'
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
                 <h3 style={{ fontSize: 20, fontWeight: 700, color: T.text, textTransform: 'capitalize' }}>
                   {activeModal === 'loan' ? 'Request Loan' : 
                    activeModal === 'repay' ? 'Repay Loan' : activeModal}
                 </h3>
-                <button onClick={() => setActiveModal(null)} style={{ background: 'none', border: 'none', color: T.sub, fontSize: 24, cursor: 'pointer' }}>&times;</button>
+                <button onClick={() => { setNotice(null); setActiveModal(null); }} style={{ background: 'none', border: 'none', color: T.sub, fontSize: 24, cursor: 'pointer' }}>&times;</button>
               </div>
               
               <form onSubmit={performAction} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                {noticeView}
                 {activeModal === 'loan' && (
                   loanProductsError ? (
                     <p style={{ color: T.red, fontSize: 13, margin: 0 }}>{loanProductsError}</p>
@@ -1847,7 +1854,7 @@ export default function MemberDashboard() {
                         <option value="" disabled>Choose a loan product</option>
                         {loanProducts.map((lp: any) => (
                           <option key={lp.id} value={lp.id}>
-                            {lp.name} · {lp.interest_rate}% · UGX {Number(lp.min_principal || 0).toLocaleString()}{lp.max_principal != null ? ` – ${Number(lp.max_principal).toLocaleString()}` : ' and up'}
+                            {lp.name} · {lp.interest_rate}% · {lp.term_months} months · UGX {Number(lp.min_principal || 0).toLocaleString()}{lp.max_principal != null ? ` – ${Number(lp.max_principal).toLocaleString()}` : ' and up'}
                           </option>
                         ))}
                       </select>

@@ -113,6 +113,7 @@ async function runHealth(db: any): Promise<StageResult> {
   return {
     ok: true,
     needs_review: health.needsReview,
+    stale_claimed: health.staleClaimed,
     oldest_pending_age_seconds: health.oldestPendingAgeSeconds,
     alerts: health.raised,
   };

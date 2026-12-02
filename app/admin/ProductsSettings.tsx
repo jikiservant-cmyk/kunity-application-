@@ -21,7 +21,7 @@ interface SavingsProduct {
 }
 interface LoanProduct {
   id: string; name: string; interest_rate: number; min_principal: number | null;
-  max_principal: number | null; is_active: boolean;
+  max_principal: number | null; term_months: number | null; is_active: boolean;
 }
 
 const inputStyle: React.CSSProperties = {
@@ -77,6 +77,9 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
   const [lRate, setLRate] = useState('');
   const [lMin, setLMin] = useState('');
   const [lMax, setLMax] = useState('');
+  const [lTerm, setLTerm] = useState('');
+  const [editingTermId, setEditingTermId] = useState<string | null>(null);
+  const [editingTerm, setEditingTerm] = useState('');
 
   const load = async () => {
     setLoading(true);
@@ -121,16 +124,29 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
     try {
       await callProducts({
         action: 'create_loan', organizationId: orgId || undefined,
-        name: lName, interestRate: lRate, minAmount: lMin || 0, maxAmount: lMax,
+        name: lName, interestRate: lRate, minAmount: lMin || 0, maxAmount: lMax, termMonths: lTerm,
       });
       onToast({ type: 'success', text: `Loan product "${lName.trim()}" created.` });
-      setLName(''); setLRate(''); setLMin(''); setLMax('');
+      setLName(''); setLRate(''); setLMin(''); setLMax(''); setLTerm('');
       await load();
     } catch (err: any) {
       onToast({ type: 'error', text: err.message });
     } finally {
       setBusy(false);
     }
+  };
+
+  const saveLoanTerm = async (e: React.FormEvent, id: string) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await callProducts({ action: 'set_loan_term', organizationId: orgId || undefined, productId: id, termMonths: editingTerm });
+      setEditingTermId(null);
+      onToast({ type: 'success', text: 'Repayment term updated for future applications. Existing loans are unchanged.' });
+      await load();
+    } catch (err: any) {
+      onToast({ type: 'error', text: err.message || 'Could not save the repayment term.' });
+    } finally { setBusy(false); }
   };
 
   const toggle = async (productType: 'savings' | 'loan', id: string, isActive: boolean) => {
@@ -205,20 +221,36 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
               <div>
                 <div style={{ fontWeight: 800, color: C.text, fontSize: 14 }}>{p.name} <StatusPill active={p.is_active} /></div>
                 <div style={{ fontSize: 12, color: C.sub, marginTop: 2 }}>
-                  {p.interest_rate}% · UGX {Number(p.min_principal || 0).toLocaleString()}{p.max_principal != null ? ` – ${Number(p.max_principal).toLocaleString()}` : ' and up (no maximum)'}
+                  {p.interest_rate}% · UGX {Number(p.min_principal || 0).toLocaleString()}{p.max_principal != null ? ` – ${Number(p.max_principal).toLocaleString()}` : ' and up (no maximum)'} · {p.term_months && p.term_months > 0 ? `${p.term_months} months` : 'Repayment term missing — update before use'}
                 </div>
               </div>
-              <button disabled={busy} onClick={() => toggle('loan', p.id, p.is_active)} style={{ ...buttonStyle, background: 'white', color: p.is_active ? C.red : C.green, border: `1px solid ${C.border}` }}>
-                {p.is_active ? 'Deactivate' : 'Activate'}
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
+                <button type="button" disabled={busy} onClick={() => { setEditingTermId(p.id); setEditingTerm(p.term_months ? String(p.term_months) : ''); }} style={{ ...buttonStyle, background: 'white', color: C.text, border: `1px solid ${C.border}` }}>Change term</button>
+                <button disabled={busy} onClick={() => toggle('loan', p.id, p.is_active)} style={{ ...buttonStyle, background: 'white', color: p.is_active ? C.red : C.green, border: `1px solid ${C.border}` }}>
+                  {p.is_active ? 'Deactivate' : 'Activate'}
+                </button>
+              </div>
             </div>
           ))}
         </div>
+
+        {editingTermId && (
+          <form onSubmit={(e) => saveLoanTerm(e, editingTermId)} style={{ padding: 14, marginBottom: 16, borderRadius: 12, border: `1px solid ${C.border}`, background: C.card }}>
+            <label htmlFor="edit-loan-term" style={labelStyle}>Repayment term (months) for {loans.find((p) => p.id === editingTermId)?.name}</label>
+            <input id="edit-loan-term" required type="number" min="1" max="360" step="1" value={editingTerm} onChange={e => setEditingTerm(e.target.value)} style={inputStyle} />
+            <p style={{ color: C.sub, fontSize: 12 }}>Applies only to future applications. Existing loans keep their original terms.</p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="submit" disabled={busy} style={buttonStyle}>Save term</button>
+              <button type="button" disabled={busy} onClick={() => setEditingTermId(null)} style={{ ...buttonStyle, background: '#eee', color: C.text }}>Cancel</button>
+            </div>
+          </form>
+        )}
 
         <form onSubmit={createLoan} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12, alignItems: 'end' }}>
           <div><label style={labelStyle}>Name</label><input required style={inputStyle} value={lName} onChange={e => setLName(e.target.value)} placeholder="e.g. Development Loan" maxLength={60} /></div>
           <div><label style={labelStyle}>Interest rate (%)</label><input required type="number" min="0" max="100" step="0.01" style={inputStyle} value={lRate} onChange={e => setLRate(e.target.value)} /></div>
           <div><label style={labelStyle}>Minimum amount (UGX)</label><input type="number" min="0" step="1000" style={inputStyle} value={lMin} onChange={e => setLMin(e.target.value)} placeholder="0" /></div>
+          <div><label htmlFor="new-loan-term" style={labelStyle}>Repayment term (months)</label><input id="new-loan-term" required type="number" min="1" max="360" step="1" style={inputStyle} value={lTerm} onChange={e => setLTerm(e.target.value)} placeholder="e.g. 6" /></div>
           <div><label style={labelStyle}>Maximum amount (UGX, optional)</label><input type="number" min="1" step="1000" style={inputStyle} value={lMax} onChange={e => setLMax(e.target.value)} placeholder="No maximum" /></div>
           <button disabled={busy} type="submit" style={buttonStyle}>{busy ? 'Saving…' : 'Add loan product'}</button>
         </form>

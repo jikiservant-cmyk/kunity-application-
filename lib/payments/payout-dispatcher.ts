@@ -15,7 +15,7 @@
 //   3. settle     sent            -> 'sent'   (+ provider_ref)
 //                 failed          -> 'failed' (+ failure_reason) and the debit
 //                                    is REVERSED by a compensating journal entry.
-//                 ambiguous/retry -> back to 'pending' for reconciliation.
+//                 ambiguous       -> stays 'sending' for reconciliation.
 //
 // The reversal is the part that matters for members. A payout that failed must
 // put the money back in the member's wallet, or the ledger says they withdrew
@@ -24,6 +24,7 @@
 
 import { sendPayout, fetchPayoutStatus, mapPayoutStatus, type PayoutResult } from './najiki-payout';
 import { resolveNajikiTenantCode } from './tenant-code';
+import { raiseAlert } from '../ops-alerts';
 
 export interface PayoutRow {
   id: string;
@@ -112,6 +113,9 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
       })
       .eq('id', candidate.id)
       .eq('status', 'pending') // the actual claim condition
+      // A stale candidate must not reset a count after another claim returned
+      // the row to pending (for example, because tenant config was missing).
+      .eq('attempts', Number((candidate as any).attempts ?? 0))
       // Belt-and-braces for the guard below: even a row parked in 'pending'
       // with a reconciliation marker is never claimable. Written as a plain
       // column filter rather than .or(), because the marker contains a colon
@@ -154,37 +158,39 @@ export async function settlePayout(
       .eq('id', row.id);
 
     if (error) {
-      // NaJiki has ALREADY PAID. Only the bookkeeping failed.
-      //
-      // Returning 'retry' here was wrong: 'retry' tells the caller to try again,
-      // and trying again on a payout that already left the building is how a
-      // member gets paid twice. The send cannot be undone, so the money side of
-      // this row is 'sent' whether or not the row says so.
-      //
-      // Park the row where it is visibly wrong and cannot be re-claimed, and
-      // escalate. 'sent' would be a lie if the write half-applied, and 'pending'
-      // would let the dispatcher re-send it.
-      await db
+      // The first write may have committed despite a lost response, or a
+      // webhook may have settled the row concurrently. Never revert a terminal
+      // row to sending. A failed fallback must be alerted immediately because
+      // it will not appear in the review view.
+      const { data: parked, error: parkError } = await db
         .schema('kunity')
         .from('withdrawal_payouts')
         .update({
-          status: 'sending',
           failure_reason: 'unrecorded:provider_paid_write_failed',
           ...(result.providerPayoutId || result.reference
             ? { provider_ref: result.providerPayoutId || result.reference }
             : {}),
           updated_at: new Date().toISOString(),
         })
-        .eq('id', row.id);
+        .eq('id', row.id)
+        .eq('status', 'sending')
+        .select('id')
+        .maybeSingle();
 
+      await raiseAlert({
+        severity: 'critical',
+        code: 'payout_paid_record_write_failed',
+        message: 'Provider reported a paid payout but its sent write failed. Do not re-send; verify its current state and provider record.',
+        details: { payout_id: row.id, reference: result.reference, parked: !!parked, park_error: parkError?.message ?? null },
+      });
       return {
         payoutId: row.id,
         reference: result.reference,
         outcome: 'needs_review',
         reversed: false,
-        message:
-          `The provider PAID this payout but the record could not be written (${error.message}). ` +
-          'It must NOT be re-sent. Correct the row by hand against the provider reference.',
+        message: `Provider reported payment, but recording sent failed (${error.message}). ` +
+          (parkError ? `Review marker also failed (${parkError.message}). ` : parked ? 'Review marker saved. ' : 'Row changed concurrently; verify its current state. ') +
+          'Do not re-send; verify the provider record and payout state.',
       };
     }
 
@@ -425,48 +431,40 @@ export async function reconcileUnconfirmedPayouts(
     const reference = (row as any).provider_ref;
 
     if (!reference) {
-      // ---- THE UNRECONCILABLE PAYOUT -------------------------------------
-      //
-      // This row was claimed and its send returned no reference at all: a
-      // network drop, a proxy 502, a DNS failure. NaJiki may or may not have
-      // paid the member, and without a reference there is nothing to ask about.
-      //
-      // Before this branch, the row returned 'retry' forever. That was the worst
-      // possible outcome for real money:
-      //
-      //   * the queue kept it in 'sending' with a reconciliation marker, which
-      //     is exactly the shape the dispatcher produces for a payout that is
-      //     genuinely still in flight;
-      //   * nothing counted it, because attempts was never incremented and
-      //     payout_queue_health does not expose an "unreconcilable" figure;
-      //   * an operator reading the queue could not tell it apart from a payout
-      //     that was about to resolve itself;
-      //   * and it was retried every single run, forever, without ever changing
-      //     state. A member could be debited and unpaid indefinitely with the
-      //     system reporting "will poll again".
-      //
-      // It is now escalated once, visibly, and then left alone. Escalation does
-      // NOT reverse the debit: the money may already have left, and reversing a
-      // payout that landed pays the member twice. A human must check the member's
-      // phone and NaJiki's record, then reverse deliberately.
-      await db
+      // Guard against a webhook or another reconciler changing the row since
+      // our SELECT. Never stamp an already settled row or hide a new reference.
+      const { data: escalated, error: escalationError } = await db
         .schema('kunity')
         .from('withdrawal_payouts')
         .update({
           failure_reason: 'unreconcilable:no_provider_reference',
           updated_at: new Date().toISOString(),
         })
-        .eq('id', row.id);
+        .eq('id', row.id)
+        .eq('status', 'sending')
+        .eq('failure_reason', 'unconfirmed:awaiting_reconciliation')
+        .is('provider_ref', null)
+        .select('id')
+        .maybeSingle();
 
+      if (escalationError) {
+        await raiseAlert({
+          severity: 'critical',
+          code: 'payout_review_marker_write_failed',
+          message: 'Could not mark a payout with no provider reference for review. Do not re-send or reverse without verification.',
+          details: { payout_id: row.id, error: escalationError.message },
+        });
+      }
       outcomes.push({
         payoutId: row.id,
         reference: null,
-        outcome: 'needs_review',
+        outcome: escalationError ? 'retry' : 'needs_review',
         reversed: false,
-        message:
-          'No provider reference was recorded, so this payout cannot be reconciled automatically. ' +
-          'The debit was NOT reversed because the money may already have reached the member. ' +
-          'Manual verification required.',
+        message: escalationError
+          ? `Could not save review marker (${escalationError.message}); reconciliation will retry. Do not re-send or reverse without verification.`
+          : escalated
+            ? 'No provider reference; manual verification required. The debit was not reversed.'
+            : 'Payout changed concurrently; verify its current state.',
       });
       continue;
     }

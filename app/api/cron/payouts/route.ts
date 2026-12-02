@@ -24,7 +24,7 @@ import { checkMoneyHealth } from '@/lib/ops-alerts';
  *        code and idempotencyKey derived from the payout id;
  *     3. settles: success -> 'sent'; a hard provider rejection -> 'failed' AND
  *        kunity.reverse_failed_payout puts the money back in the member's wallet;
- *        anything ambiguous -> back to 'pending' for reconciliation.
+ *        anything ambiguous -> stays 'sending' for reconciliation.
  *
  *   It NEVER retries an ambiguous payout. A mobile-money send has no chargeback,
  *   so "try again" is how a member gets paid twice. Ambiguity is left visible.
@@ -133,6 +133,8 @@ async function run(req: NextRequest) {
     health = {
       needs_review: watch.needsReview,
       unreconcilable: watch.unreconcilable,
+      unrecorded: watch.unrecorded,
+      stale_claimed: watch.staleClaimed,
       oldest_pending_age_seconds: watch.oldestPendingAgeSeconds,
       oldest_unreconcilable_age_seconds: watch.oldestUnreconcilableAgeSeconds,
     };

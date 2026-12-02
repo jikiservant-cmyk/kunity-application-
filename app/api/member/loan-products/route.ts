@@ -33,9 +33,11 @@ export async function GET() {
     const { data, error } = await admin
       .schema('kunity')
       .from('loan_products')
-      .select('id, name, interest_rate, min_principal, max_principal')
+      .select('id, name, interest_rate, min_principal, max_principal, term_months')
       .eq('organization_id', member.organization_id)
       .eq('is_active', true)
+      // Legacy products without a repayment term cannot produce a schedule.
+      .gt('term_months', 0)
       .is('deleted_at', null)
       .order('name', { ascending: true });
     if (error) return NextResponse.json({ error: 'Could not load loan products' }, { status: 500 });

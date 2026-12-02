@@ -52,7 +52,7 @@ console.log('Manifest (app/manifest.ts)');
 check('app has a name and short_name', /name: '/.test(manifestTs) && /short_name: '/.test(manifestTs));
 check('start_url is / with scope /', /start_url: '\/'/.test(manifestTs) && /scope: '\/'/.test(manifestTs));
 check('display is standalone (installs like an app)', /display: 'standalone'/.test(manifestTs));
-check('theme_color and background_color set', /#7C2D12/.test(manifestTs) && /#FEF6EE/.test(manifestTs));
+check('theme_color and background_color set', /#743D2B/.test(manifestTs) && /#FEF6EE/.test(manifestTs));
 
 const iconEntries = [
   ['public/icons/icon-192.png', 192, 'any'],
@@ -83,7 +83,7 @@ console.log('Registration + install prompt');
 check('register component registers /sw.js', register.includes("navigator.serviceWorker.register('/sw.js')"));
 check('layout renders both PwaRegister and InstallPrompt', layout.includes('<PwaRegister />') && layout.includes('<InstallPrompt />'));
 check('layout links the manifest', layout.includes("manifest: '/manifest.webmanifest'"));
-check('layout exports themeColor viewport', /themeColor: '#7C2D12'/.test(layout));
+check('layout exports themeColor viewport', /themeColor: '#743D2B'/.test(layout));
 check('apple web app meta configured', /appleWebApp/.test(layout) && /capable: true/.test(layout));
 
 check(
@@ -190,7 +190,7 @@ try {
   const pageRes = await fetch(`http://127.0.0.1:${PORT}/`, { signal: AbortSignal.timeout(120_000) });
   const html = pageRes.status === 200 ? await pageRes.text() : '';
   check('rendered / links the manifest', pageRes.status === 200 && /rel="manifest" href="\/manifest\.webmanifest"/.test(html));
-  check('rendered / carries the theme-color meta', /name="theme-color" content="#7C2D12"/.test(html));
+  check('rendered / carries the theme-color meta', /name="theme-color" content="#743D2B"/.test(html));
 
   const appleHref = html.match(/rel="apple-touch-icon"[^>]*href="([^"]+)"/)?.[1];
   const appleOk = appleHref

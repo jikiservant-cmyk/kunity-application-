@@ -43,7 +43,7 @@ const record = (name, ok, detail = '') => {
 // getting this wrong is the difference between "claims work" and "the queue
 // never drains".
 // ---------------------------------------------------------------------------
-function makeDb({ payouts = [], tenantCode = 'kun-sac', rpc } = {}) {
+function makeDb({ payouts = [], tenantCode = 'kun-sac', rpc, beforeUpdate, updateError } = {}) {
   const state = { payouts: payouts.map((p) => ({ ...p })) };
   const log = { updates: [], rpc: [], selects: [] };
 
@@ -77,6 +77,7 @@ function makeDb({ payouts = [], tenantCode = 'kun-sac', rpc } = {}) {
       update(patch) {
         const upd = [];
         const apply = () => {
+          beforeUpdate?.(patch, state);
           const idx = state.payouts.findIndex((p) => matches(p, upd));
           if (idx === -1) return null;
           log.updates.push({ table, patch, match: upd.map(([c, , v]) => [c, v]) });
@@ -87,8 +88,8 @@ function makeDb({ payouts = [], tenantCode = 'kun-sac', rpc } = {}) {
           eq(c, v) { upd.push([c, 'eq', v]); return chain; },
           is(c, v) { upd.push([c, 'is', v]); return chain; },
           like(c, v) { upd.push([c, 'like', v]); return chain; },
-          select() { return { maybeSingle() { return { data: apply(), error: null }; } }; },
-          then(resolve) { apply(); return Promise.resolve({ error: null }).then(resolve); },
+          select() { return { maybeSingle() { const error = updateError?.(patch); return { data: error ? null : apply(), error: error ?? null }; } }; },
+          then(resolve) { const error = updateError?.(patch); if (!error) apply(); return Promise.resolve({ error: error ?? null }).then(resolve); },
         };
         return chain;
       },
@@ -337,25 +338,10 @@ console.log('\n== 4d. Provider paid but the write failed: NEVER re-send ==');
   // NaJiki accepted and paid. The Supabase update then errors. The money has
   // left; only the bookkeeping failed. Reporting 'retry' here is a double-pay
   // bug, because a retry re-claims and re-sends a payout that already landed.
-  const db = makeDb({ payouts: [row()] });
-
-  // Make only the payout update fail, exactly as a transient DB error would.
-  const realFrom = db.schema('kunity').from;
-  db.schema = () => ({
-    ...{ from: realFrom, rpc: async () => ({ data: {}, error: null }) },
+  const db = makeDb({
+    payouts: [row({ status: 'sending' })],
+    updateError: () => ({ message: 'connection reset' }),
   });
-  const failingFrom = (table) => {
-    const api = realFrom(table);
-    const bad = Object.create(api);
-    bad.update = () => ({
-      eq: () => ({
-        select: () => ({ maybeSingle: async () => ({ data: null, error: { message: 'connection reset' } }) }),
-        then: (res) => Promise.resolve({ error: { message: 'connection reset' } }).then(res),
-      }),
-    });
-    return bad;
-  };
-  db.schema = () => ({ from: failingFrom, rpc: async () => ({ data: {}, error: null }) });
 
   const { settlePayout } = await import('../lib/payments/payout-dispatcher.ts');
   const out = await settlePayout(db, db.state.payouts[0], {
@@ -370,6 +356,7 @@ console.log('\n== 4d. Provider paid but the write failed: NEVER re-send ==');
   record('it is never reported as a clean sent (the row did not record)',
     out.outcome !== 'sent');
   record('it did not reverse a payout the provider already paid', out.reversed === false);
+  record('failed fallback is reported honestly', out.message.includes('Review marker also failed'));
 }
 
 console.log('\n== 4e. The escalations leave the row un-claimable ==');
@@ -382,6 +369,74 @@ console.log('\n== 4e. The escalations leave the row un-claimable ==');
     const claimed = await claimNextPayout(db, 'org-1');
     record(`a '${reason.split(':')[0]}' row is not claimable`, claimed === null, String(claimed?.id));
   }
+}
+
+console.log('\n== 4f. Concurrent settlement and failed marker writes ==');
+{
+  let raced = false;
+  const db = makeDb({
+    payouts: [row({ status: 'sending', provider_ref: null, failure_reason: 'unconfirmed:awaiting_reconciliation' })],
+    beforeUpdate: (patch, state) => {
+      if (!raced && patch.failure_reason?.startsWith('unreconcilable:')) {
+        raced = true;
+        Object.assign(state.payouts[0], { status: 'sent', provider_ref: 'webhook-ref', failure_reason: null });
+      }
+    },
+  });
+  await reconcileUnconfirmedPayouts({ db }, 'org-1', 5, 0);
+  record('review marker cannot overwrite a webhook settlement', db.state.payouts[0].status === 'sent' && db.state.payouts[0].failure_reason === null);
+}
+{
+  const db = makeDb({
+    payouts: [row({ status: 'sending', provider_ref: null, failure_reason: 'unconfirmed:awaiting_reconciliation' })],
+    updateError: () => ({ message: 'database unavailable' }),
+  });
+  const [out] = await reconcileUnconfirmedPayouts({ db }, 'org-1', 5, 0);
+  record('failed escalation reports retry, not a saved review marker', out?.outcome === 'retry' && out.message.includes('Could not save'));
+  record('failed escalation remains eligible for reconciliation', db.state.payouts[0].failure_reason === 'unconfirmed:awaiting_reconciliation');
+}
+{
+  const db = makeDb({
+    payouts: [row({ status: 'sending' })],
+    updateError: (patch) => patch.status === 'sent' ? { message: 'response lost' } : null,
+    beforeUpdate: (patch, state) => {
+      if (patch.failure_reason?.startsWith('unrecorded:')) {
+        Object.assign(state.payouts[0], { status: 'sent', provider_ref: 'webhook-ref', failure_reason: null });
+      }
+    },
+  });
+  const { settlePayout } = await import('../lib/payments/payout-dispatcher.ts');
+  const out = await settlePayout(db, db.state.payouts[0], {
+    ok: true, ambiguous: false, status: 'success', payoutId: 'n1', reference: 'paid',
+    providerPayoutId: 'pp-1', amount: 5000, currency: 'UGX', failureReason: null,
+    fundingStatus: null, httpStatus: 200, raw: {},
+  });
+  record('paid-write fallback cannot revert a concurrent sent row', db.state.payouts[0].status === 'sent' && db.state.payouts[0].failure_reason === null);
+  record('concurrent change is reported instead of claiming it was parked', out.message.includes('changed concurrently'));
+}
+
+{
+  const db = makeDb({
+    payouts: [row({ status: 'sending' })],
+    updateError: (patch) => patch.status === 'sent' ? { message: 'response lost' } : null,
+  });
+  const { settlePayout } = await import('../lib/payments/payout-dispatcher.ts');
+  const out = await settlePayout(db, db.state.payouts[0], {
+    ok: true, ambiguous: false, status: 'success', payoutId: 'n1', reference: 'paid',
+    providerPayoutId: 'pp-1', amount: 5000, currency: 'UGX', failureReason: null,
+    fundingStatus: null, httpStatus: 200, raw: {},
+  });
+  record('successful fallback saves the paid review marker', db.state.payouts[0].failure_reason === 'unrecorded:provider_paid_write_failed' && out.message.includes('Review marker saved'));
+}
+{
+  let raced = false;
+  const db = makeDb({ payouts: [row()], beforeUpdate: (patch, state) => {
+    if (!raced && patch.status === 'sending') { raced = true; state.payouts[0].attempts = 1; }
+  } });
+  const stale = await claimNextPayout(db, 'org-1');
+  record('stale claim does not overwrite a newer attempt count', stale === null && db.state.payouts[0].attempts === 1);
+  const fresh = await claimNextPayout(db, 'org-1');
+  record('fresh claim increments the newer count', fresh?.attempts === 2);
 }
 
 console.log('\n== 5. Mapping cannot be talked into reversing an in-flight payout ==');

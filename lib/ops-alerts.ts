@@ -93,6 +93,7 @@ export interface MoneyWatchResult {
   unreconcilable: number;
   /** Provider paid but the row could not be written. Must never be re-sent. */
   unrecorded: number;
+  staleClaimed: number;
   oldestUnreconcilableAgeSeconds: number | null;
   /** Alerts raised by this check, for the cron response. */
   raised: string[];
@@ -115,6 +116,7 @@ export async function checkMoneyHealth(
     oldestPendingAgeSeconds: null,
     unreconcilable: 0,
     unrecorded: 0,
+    staleClaimed: 0,
     oldestUnreconcilableAgeSeconds: null,
     raised: [],
   };
@@ -151,6 +153,7 @@ export async function checkMoneyHealth(
   const unreconcilable = Number(health.unreconcilable ?? 0) || 0;
   const unrecorded = Number(health.unrecorded ?? 0) || 0;
   result.unrecorded = unrecorded;
+  result.staleClaimed = Number(health.stale_claimed ?? 0) || 0;
   const unreconcilableAge = health.oldest_unreconcilable_age_seconds;
   result.unreconcilable = unreconcilable;
   result.oldestUnreconcilableAgeSeconds =
@@ -171,6 +174,16 @@ export async function checkMoneyHealth(
       },
     });
     result.raised.push('payouts_unreconcilable');
+  }
+
+  if (result.staleClaimed > 0) {
+    await raiseAlert({
+      severity: 'critical',
+      code: 'payouts_stale_claimed',
+      message: `${result.staleClaimed} payout(s) were claimed over 15 minutes ago without a recorded outcome. Do not resend or reverse until the provider confirms the outcome.`,
+      details: { stale_claimed: result.staleClaimed, view: 'kunity.v_payouts_needing_review' },
+    });
+    result.raised.push('payouts_stale_claimed');
   }
 
   if (unrecorded > 0) {

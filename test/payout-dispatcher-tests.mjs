@@ -114,6 +114,7 @@ const baseRow = (over = {}) => ({
   currency: 'UGX',
   destination_phone: '0772123456',
   status: 'pending',
+  attempts: 0,
   created_at: '2026-11-01T00:00:00Z',
   ...over,
 });
