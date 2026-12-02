@@ -73,6 +73,9 @@ DECLARE
   v_open_count      integer;
   v_result          jsonb;
 BEGIN
+  -- Verify the caller before doing anything else. See 48_money_rpc_caller_guard.sql:
+  -- a mistaken EXECUTE grant must not let one member act on another's money.
+  PERFORM kunity._assert_caller_may_act_for(p_member_id);
   IF p_idempotency_key IS NULL THEN
     RAISE EXCEPTION 'An idempotency key is required for a loan application'
       USING ERRCODE = '22023';
@@ -590,6 +593,9 @@ DECLARE
   v_actor             UUID;
   v_result            JSONB;
 BEGIN
+  -- Verify the caller before doing anything else. See 48_money_rpc_caller_guard.sql:
+  -- a mistaken EXECUTE grant must not let one member act on another's money.
+  PERFORM kunity._assert_caller_may_act_for(p_member_id);
   IF p_idempotency_key IS NULL THEN
     RAISE EXCEPTION 'An idempotency key is required for a loan repayment'
       USING ERRCODE = '22023';
