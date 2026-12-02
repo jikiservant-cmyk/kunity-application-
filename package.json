@@ -8,7 +8,9 @@
     "start": "next start -p ${PORT:-3000}",
     "lint": "ESLINT_USE_FLAT_CONFIG=false eslint .",
     "clean": "next clean",
-    "rotate-api-key": "node scripts/rotate-api-key.mjs"
+    "rotate-api-key": "node scripts/rotate-api-key.mjs",
+    "test": "node scripts/run-tests.mjs",
+    "test:quiet": "node scripts/run-tests.mjs --quiet"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
