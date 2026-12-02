@@ -60,7 +60,7 @@ export interface DispatcherDeps {
 export interface PayoutOutcome {
   payoutId: string;
   reference: string | null;
-  outcome: 'sent' | 'failed' | 'retry';
+  outcome: 'sent' | 'failed' | 'retry' | 'needs_review';
   reversed: boolean;
   message: string;
 }
@@ -76,7 +76,10 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
   const { data: candidates, error } = await db
     .schema('kunity')
     .from('withdrawal_payouts')
-    .select('id')
+    // attempts is read here so the claim can increment it: it is the only
+    // durable evidence that we tried, and it is what lets a human tell "never
+    // attempted" from "attempted N times and never resolved".
+    .select('id, attempts')
     .eq('organization_id', organizationId)
     .eq('status', 'pending')
     .order('created_at', { ascending: true })
@@ -102,6 +105,9 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
         status: 'sending',
         claimed_at: new Date().toISOString(),
         claimed_by: 'kunity-payout-dispatcher',
+        // Older rows have no attempts value; treat that as 0 so the first
+        // claim reads 1 without needing a data migration.
+        attempts: Number((candidate as any).attempts ?? 0) + 1,
         updated_at: new Date().toISOString(),
       })
       .eq('id', candidate.id)
@@ -143,17 +149,51 @@ export async function settlePayout(
         provider: 'najiki',
         provider_ref: result.providerPayoutId || result.reference,
         sent_at: new Date().toISOString(),
-        attempts: 1,
         updated_at: new Date().toISOString(),
       })
       .eq('id', row.id);
 
+    if (error) {
+      // NaJiki has ALREADY PAID. Only the bookkeeping failed.
+      //
+      // Returning 'retry' here was wrong: 'retry' tells the caller to try again,
+      // and trying again on a payout that already left the building is how a
+      // member gets paid twice. The send cannot be undone, so the money side of
+      // this row is 'sent' whether or not the row says so.
+      //
+      // Park the row where it is visibly wrong and cannot be re-claimed, and
+      // escalate. 'sent' would be a lie if the write half-applied, and 'pending'
+      // would let the dispatcher re-send it.
+      await db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          status: 'sending',
+          failure_reason: 'unrecorded:provider_paid_write_failed',
+          ...(result.providerPayoutId || result.reference
+            ? { provider_ref: result.providerPayoutId || result.reference }
+            : {}),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id);
+
+      return {
+        payoutId: row.id,
+        reference: result.reference,
+        outcome: 'needs_review',
+        reversed: false,
+        message:
+          `The provider PAID this payout but the record could not be written (${error.message}). ` +
+          'It must NOT be re-sent. Correct the row by hand against the provider reference.',
+      };
+    }
+
     return {
       payoutId: row.id,
       reference: result.reference,
-      outcome: error ? 'retry' : 'sent',
+      outcome: 'sent',
       reversed: false,
-      message: error ? `Could not record the sent payout: ${error.message}` : 'Payout sent',
+      message: 'Payout sent',
     };
   }
 
@@ -195,15 +235,20 @@ export async function settlePayout(
 
   // Ambiguous or non-terminal. NEVER retry blindly — the money may have moved.
   //
-  // The row goes back to 'pending' so reconciliation picks it up, and says so in
-  // failure_reason. It must NOT be marked 'failed': 'failed' is what triggers a
-  // debit reversal, and reversing a payout that may already have landed gives
-  // the member their money twice.
+  // The row stays in 'sending' (NOT 'pending') with
+  // failure_reason = 'unconfirmed:awaiting_reconciliation', and reconciliation
+  // polls NaJiki for the truth. 'sending' is also what keeps it out of
+  // claimNextPayout, which requires status 'pending' AND a null failure_reason —
+  // so the dispatcher cannot pick it up and send the money a second time.
+  //
+  // It must NOT be marked 'failed': 'failed' is what triggers a debit reversal,
+  // and reversing a payout that may already have landed gives the member their
+  // money twice.
   //
   // Note the queue has no 'unconfirmed' state, and adding one would mean
   // changing the status CHECK constraint on a table that is already live. The
-  // pending + reason pair is unambiguous to any reader and needs no migration.
-  // Status stays 'sending', NOT 'pending'. 'pending' is the claimable state, so
+  // sending + reason pair is unambiguous to any reader and needs no migration.
+  // 'pending' is the claimable state, so
   // putting an ambiguous payout back there means the very next worker run picks
   // it up and sends it again. 'sending' is not claimable, so the row parks until
   // reconciliation resolves it against NaJiki.
@@ -213,8 +258,12 @@ export async function settlePayout(
     .update({
       status: 'sending',
       provider: 'najiki',
-      provider_ref: result.providerPayoutId || result.reference,
-      attempts: 1,
+      // NEVER overwrite a reference we already hold with null. A retry that
+      // fails before reaching the provider would otherwise erase the only key
+      // that can reconcile the original attempt.
+      ...(result.providerPayoutId || result.reference
+        ? { provider_ref: result.providerPayoutId || result.reference }
+        : {}),
       failure_reason: 'unconfirmed:awaiting_reconciliation',
       updated_at: new Date().toISOString(),
     })
@@ -374,13 +423,50 @@ export async function reconcileUnconfirmedPayouts(
 
     // Reconciliation needs NaJiki's reference, not our idempotency key.
     const reference = (row as any).provider_ref;
+
     if (!reference) {
+      // ---- THE UNRECONCILABLE PAYOUT -------------------------------------
+      //
+      // This row was claimed and its send returned no reference at all: a
+      // network drop, a proxy 502, a DNS failure. NaJiki may or may not have
+      // paid the member, and without a reference there is nothing to ask about.
+      //
+      // Before this branch, the row returned 'retry' forever. That was the worst
+      // possible outcome for real money:
+      //
+      //   * the queue kept it in 'sending' with a reconciliation marker, which
+      //     is exactly the shape the dispatcher produces for a payout that is
+      //     genuinely still in flight;
+      //   * nothing counted it, because attempts was never incremented and
+      //     payout_queue_health does not expose an "unreconcilable" figure;
+      //   * an operator reading the queue could not tell it apart from a payout
+      //     that was about to resolve itself;
+      //   * and it was retried every single run, forever, without ever changing
+      //     state. A member could be debited and unpaid indefinitely with the
+      //     system reporting "will poll again".
+      //
+      // It is now escalated once, visibly, and then left alone. Escalation does
+      // NOT reverse the debit: the money may already have left, and reversing a
+      // payout that landed pays the member twice. A human must check the member's
+      // phone and NaJiki's record, then reverse deliberately.
+      await db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          failure_reason: 'unreconcilable:no_provider_reference',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id);
+
       outcomes.push({
         payoutId: row.id,
         reference: null,
-        outcome: 'retry',
+        outcome: 'needs_review',
         reversed: false,
-        message: 'No NaJiki reference recorded; cannot reconcile. Reversal was NOT attempted.',
+        message:
+          'No provider reference was recorded, so this payout cannot be reconciled automatically. ' +
+          'The debit was NOT reversed because the money may already have reached the member. ' +
+          'Manual verification required.',
       });
       continue;
     }

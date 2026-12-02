@@ -114,6 +114,7 @@ async function run(req: NextRequest) {
   const sent = all.filter((o) => o.outcome === 'sent').length;
   const failed = all.filter((o) => o.outcome === 'failed').length;
   const retry = all.filter((o) => o.outcome === 'retry').length;
+  const needsReview = all.filter((o) => o.outcome === 'needs_review').length;
 
   // Queue health after this run. Without this the route reports only what it did,
   // not what is left behind: a payout parked in 'sending' or one that needs a
@@ -131,7 +132,9 @@ async function run(req: NextRequest) {
     alerts = watch.raised;
     health = {
       needs_review: watch.needsReview,
+      unreconcilable: watch.unreconcilable,
       oldest_pending_age_seconds: watch.oldestPendingAgeSeconds,
+      oldest_unreconcilable_age_seconds: watch.oldestUnreconcilableAgeSeconds,
     };
   } catch (err) {
     health = { error: (err as Error)?.message ?? 'health unavailable' };
@@ -144,6 +147,7 @@ async function run(req: NextRequest) {
     sent,
     failed,
     awaiting_reconciliation: retry,
+    needs_review: needsReview,
     queue_health: health,
     alerts,
     outcomes: all,
