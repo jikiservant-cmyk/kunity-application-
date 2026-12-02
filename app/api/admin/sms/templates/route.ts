@@ -78,24 +78,24 @@ export async function POST(req: Request) {
       }, { status: 400 });
     }
 
-    // 2. Upsert the template into sms_templates table with compatibility for event_type/event_code & template_text/body
-    const { data, error } = await supabaseAdmin
-      .schema('public')
-      .from('sms_templates')
-      .upsert({
-        tenant_id: tenantId,
-        event_type,
-        event_code: event_type,
-        template_text,
-        body: template_text,
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'tenant_id, event_type' })
-      .select()
-      .single();
-
-    if (error) {
-      throw error;
+    // Editing text must never silently re-enable a disabled template. An
+    // insert racing another request fails safely instead of overwriting it.
+    const table = supabaseAdmin.schema('public').from('sms_templates');
+    const { data: existing, error: lookupError } = await table.select('id')
+      .eq('tenant_id', tenantId).eq('event_code', event_type).maybeSingle();
+    if (lookupError) throw lookupError;
+    const values = { body: template_text, updated_at: new Date().toISOString() };
+    const { data, error } = existing
+      ? await supabaseAdmin.schema('public').from('sms_templates').update(values)
+          .eq('tenant_id', tenantId).eq('event_code', event_type).select().single()
+      : await supabaseAdmin.schema('public').from('sms_templates').insert({
+          tenant_id: tenantId, event_code: event_type, ...values,
+          is_active: event_type !== 'SAVINGS_REMINDER',
+        }).select().single();
+    if (error?.code === '23505') {
+      return NextResponse.json({ error: 'Template changed concurrently. Please reload and try again.' }, { status: 409 });
     }
+    if (error) throw error;
 
     await logAudit(supabaseAdmin, {
       adminId: user.id,

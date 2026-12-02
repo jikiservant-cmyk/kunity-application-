@@ -7,6 +7,10 @@ import { najikiHostLabel, resolveNajikiBaseUrl, NajikiConfigError } from '@/lib/
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { checkNajikiAvailability, providerUnavailableMessage } from '@/lib/najiki-health';
 
+// Once a provider request has been sent, a timeout or malformed response does
+// not prove the collection failed. Never encourage an immediate second payment.
+const UNCERTAIN_PAYMENT = 'We could not confirm whether your payment request started. Do not retry yet; check your mobile money and contact your SACCO for help.';
+
 // SECURITY: CORS allowlist. Never reflect an arbitrary caller-supplied Origin —
 // origin reflection lets any website execute authenticated cross-origin requests.
 // Only origins explicitly configured for this deployment are allowed.
@@ -121,7 +125,9 @@ export async function POST(req: Request) {
     }
 
     // 2. Generate a secure idempotency key
-    const idempotencyKey = `najiki_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    // 16 random bytes (128 bits), not 4. The key is also sent to the provider,
+    // so it must be unguessable as well as unique.
+    const idempotencyKey = `najiki_${Date.now()}_${crypto.randomBytes(16).toString('hex')}`;
 
     // SECURITY: Resolve the caller's organization from SERVER-AUTHORITATIVE
     // records — never trust a client-supplied organizationId for gateway tenant
@@ -221,6 +227,31 @@ export async function POST(req: Request) {
         }
         loanId = requestedLoanId;
       }
+    }
+
+    // Resolve the destination before contacting the payment provider. Never
+    // accept a member-supplied account without verifying membership, tenant,
+    // account ownership and active status on the server.
+    let savingsMembershipId: string | null = null;
+    if (isMemberCaller && requestedType === 'deposit') {
+      const selected = body.savingsMembershipId;
+      if (typeof selected !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selected)) {
+        return NextResponse.json({ error: 'Choose a savings plan before depositing.' }, { status: 400, headers: corsHeaders });
+      }
+      const { data: membership, error: membershipError } = await supabaseAdminLocal2
+        .schema('kunity').from('member_savings')
+        .select('id, account_id, status, accounts!inner(id, organization_id, member_id, is_active, deleted_at)')
+        .eq('id', selected).eq('organization_id', finalOrganizationId).eq('member_id', finalMemberId)
+        .eq('status', 'active').is('deleted_at', null).maybeSingle();
+      if (membershipError) {
+        console.error('[payments/intent] savings membership lookup failed:', membershipError);
+        return NextResponse.json({ error: 'Could not verify the savings plan. No payment was requested.' }, { status: 503, headers: corsHeaders });
+      }
+      const account = membership?.accounts as unknown as { id: string; organization_id: string; member_id: string; is_active: boolean; deleted_at: string | null } | null;
+      if (!membership || !account || account.id !== membership.account_id || account.organization_id !== finalOrganizationId || account.member_id !== finalMemberId || !account.is_active || account.deleted_at) {
+        return NextResponse.json({ error: 'This savings plan is not available for deposits.' }, { status: 404, headers: corsHeaders });
+      }
+      savingsMembershipId = membership.id;
     }
 
     // FIN-36: an activation payment needs a savings account to post into. If
@@ -365,7 +396,7 @@ export async function POST(req: Request) {
       const reason = networkError?.name === 'TimeoutError' ? 'timed out after 20s' : (networkError?.message || 'network error');
       console.error(`[payments/intent] NaJiki unreachable at ${najikiHost}: ${reason}`);
       return NextResponse.json(
-        { error: `The payment provider could not be reached (${reason}). No money was taken — please try again shortly.` },
+        { error: UNCERTAIN_PAYMENT },
         { status: 502, headers: corsHeaders }
       );
     }
@@ -385,8 +416,7 @@ export async function POST(req: Request) {
       );
       return NextResponse.json(
         {
-          error: 'The payment provider is temporarily unavailable, so no money was taken. ' +
-            'Please try again shortly or contact your SACCO if it continues.',
+          error: UNCERTAIN_PAYMENT,
         },
         { status: 502, headers: corsHeaders }
       );
@@ -397,7 +427,7 @@ export async function POST(req: Request) {
     } catch (e) {
       console.error(`[payments/intent] Unparseable JSON from ${najikiHost}: ${responseText.substring(0, 200)}`);
       return NextResponse.json(
-        { error: 'The payment provider returned an unreadable response. No money was taken — please try again.' },
+        { error: UNCERTAIN_PAYMENT },
         { status: 502, headers: corsHeaders }
       );
     }
@@ -412,10 +442,10 @@ export async function POST(req: Request) {
         `(HTTP ${response.status}): ${String(providerMessage).slice(0, 300)}`
       );
 
-      const transient = response.status >= 500 || response.status === 429;
+      const transient = response.status >= 500 || [408, 409, 429].includes(response.status);
       if (transient) {
         return NextResponse.json(
-          { error: providerUnavailableMessage() },
+          { error: UNCERTAIN_PAYMENT },
           { status: 502, headers: corsHeaders }
         );
       }
@@ -466,13 +496,14 @@ export async function POST(req: Request) {
       internal_reference: najikiReference, // Store the NaJiki reference as the internal reference so webhook / status matches
       payment_type: finalPaymentTypeCode,
       ...(loanId ? { loan_id: loanId } : {}),
+      ...(savingsMembershipId ? { savings_membership_id: savingsMembershipId } : {}),
       payload: intent,
       provider: 'najiki'
     });
 
     if (adminInsertError) {
       console.error("Database insert error:", adminInsertError);
-      throw new Error(`Database error: ${adminInsertError.message}`);
+      return NextResponse.json({ error: UNCERTAIN_PAYMENT }, { status: 503, headers: corsHeaders });
     }
 
     // 5. Return the payment status back to Kunity's frontend

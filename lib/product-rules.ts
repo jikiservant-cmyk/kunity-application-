@@ -2,8 +2,8 @@
 // Pure functions: no I/O. Used by app/api/admin/products and tested in test/product-rules-tests.mjs.
 // Column names match the live tables: kunity.savings_products and kunity.loan_products.
 
-// Live check constraint on savings_products.deposit_frequency allows only 'weekly'.
-export const DEPOSIT_FREQUENCIES = ['weekly'] as const;
+// Requires migration 22 before deploying the updated product form.
+export const DEPOSIT_FREQUENCIES = ['weekly', 'monthly'] as const;
 export type DepositFrequency = (typeof DEPOSIT_FREQUENCIES)[number];
 
 export interface ValidationOk<T> { ok: true; value: T }
@@ -41,9 +41,10 @@ export function validateSavingsProduct(input: {
   minBalance?: unknown;
   allowsWithdrawals?: unknown;
   depositFrequency?: unknown;
+  contributionAmount?: unknown;
 }): Validation<{
   name: string; interest_rate: number; min_balance: number;
-  allows_withdrawals: boolean; deposit_frequency: DepositFrequency;
+  allows_withdrawals: boolean; deposit_frequency: DepositFrequency; contribution_amount: number;
 }> {
   const name = cleanName(input.name);
   if (!name) return fail('Product name must be 2 to 60 characters.');
@@ -56,7 +57,12 @@ export function validateSavingsProduct(input: {
 
   const freq = String(input.depositFrequency ?? 'weekly');
   if (!(DEPOSIT_FREQUENCIES as readonly string[]).includes(freq)) {
-    return fail('Deposit frequency must be weekly.');
+    return fail('Deposit frequency must be weekly or monthly.');
+  }
+
+  const contribution = toNumber(input.contributionAmount);
+  if (contribution === null || contribution <= 0 || contribution >= 1e15 || round2(contribution) !== contribution) {
+    return fail('Contribution amount must be greater than zero and have at most 2 decimal places.');
   }
 
   return {
@@ -65,6 +71,7 @@ export function validateSavingsProduct(input: {
       name,
       interest_rate: rate.value,
       min_balance: round2(minBalance),
+      contribution_amount: contribution,
       allows_withdrawals: input.allowsWithdrawals !== false,
       deposit_frequency: freq as DepositFrequency,
     },

@@ -148,7 +148,7 @@ function startStub() {
       if (gwMatch && method === 'GET') {
         gatewayStatusCalls.push(gwMatch[1]);
         const row = db['kunity.payment_requests'].find((r) => r.internal_reference === gwMatch[1]);
-        return json(res, 200, { status: (row && row.status) || 'pending', amount: row?.amount ?? 5000, currency: 'UGX' });
+        return json(res, 200, { status: (row && (row.gateway_status || row.status)) || 'pending', amount: row?.amount ?? 5000, currency: 'UGX' });
       }
       if (path === '/api/messaging/send' && method === 'POST') {
         const body = JSON.parse(await readBody(req) || '{}');
@@ -294,6 +294,7 @@ async function main() {
     'public.wallets': [{ id: 'wallet-brs', tenant_id: ORG, balance: 100000, sms_rate: 50 }],
     'public.sms_templates': [],
     'public.sms_messages': [],
+    'kunity.sms_dispatch_log': [],
     'public.wallet_transactions': [],
   };
 
@@ -437,6 +438,18 @@ async function main() {
       sms ? `to ${sms.to}` : `sends: ${stub.najikiSends.map((s) => s.eventType).join(',') || 'none'}`);
     const wallet = stub.db['public.wallets'][0];
     record('SMS wallet was debited for the dispatch', parseFloat(wallet.balance) < 100000, `balance ${wallet.balance}`);
+
+    // The status poll may record the payment before a delayed webhook arrives.
+    const ref3 = await createDeposit();
+    const recoveryRow = stub.db['kunity.payment_requests'].find((r) => r.internal_reference === ref3);
+    recoveryRow.members = memberEmbed;
+    recoveryRow.gateway_status = 'success';
+    const recovered = await poll(ref3);
+    record('poll recovery records a successful deposit', recovered.body.status === 'success' && recovered.body.source === 'recovered');
+    const recoveredSms = () => stub.najikiSends.filter((s) => s.idempotencyKey === `deposit-sms-${ref3}`);
+    record('poll recovery dispatches one deposit receipt', recoveredSms().length === 1);
+    await signedWebhook('success', ref3);
+    record('later webhook replay does not dispatch a duplicate receipt', recoveredSms().length === 1);
 
     record('the watcher polled continuously throughout (>= 5 polls)', polls >= 5, `${polls} polls`);
 

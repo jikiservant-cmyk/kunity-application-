@@ -189,7 +189,7 @@ export async function POST(req: NextRequest) {
     let result: unknown;
 
     if (action === 'withdraw') {
-      const { data, error } = await supabaseAdminLocal.rpc('member_withdraw_atomic', {
+      const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_withdraw_atomic', {
         p_member_id: member.id,
         p_organization_id: member.organization_id,
         p_account_id: accountId,
@@ -207,7 +207,7 @@ export async function POST(req: NextRequest) {
       result = data;
 
     } else if (action === 'loan') {
-      const { data, error } = await supabaseAdminLocal.rpc('member_apply_loan_for_product', {
+      const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_apply_loan_for_product', {
         p_member_id: member.id,
         p_organization_id: member.organization_id,
         p_product_id: body.productId,
@@ -218,7 +218,7 @@ export async function POST(req: NextRequest) {
       result = data;
 
     } else {
-      const { data, error } = await supabaseAdminLocal.rpc('member_repay_loan_atomic', {
+      const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_repay_loan_atomic', {
         p_member_id: member.id,
         p_organization_id: member.organization_id,
         p_account_id: accountId,

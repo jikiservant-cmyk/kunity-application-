@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import { savingsPeriod, savingsMinorUnits, savingsShortfall } from '../lib/savings-periods.ts';
+const period = (at, schedule) => {
+  const { start, end } = savingsPeriod(new Date(at), schedule);
+  return [start.toISOString(), end.toISOString()];
+};
+assert.deepEqual(period('2026-11-30T20:59:59Z', {frequency:'weekly', startDay:2}), ['2026-11-23T21:00:00.000Z','2026-11-30T21:00:00.000Z']);
+assert.deepEqual(period('2026-11-30T21:00:00Z', {frequency:'weekly', startDay:2}), ['2026-11-30T21:00:00.000Z','2026-12-07T21:00:00.000Z']);
+assert.deepEqual(period('2027-02-27T20:59:59Z', {frequency:'monthly', startDay:31}), ['2027-01-30T21:00:00.000Z','2027-02-27T21:00:00.000Z']);
+assert.deepEqual(period('2027-02-27T21:00:00Z', {frequency:'monthly', startDay:31}), ['2027-02-27T21:00:00.000Z','2027-03-30T21:00:00.000Z']);
+assert.deepEqual(period('2028-02-29T12:00:00Z', {frequency:'monthly', startDay:31}), ['2028-02-28T21:00:00.000Z','2028-03-30T21:00:00.000Z']);
+assert.deepEqual(period('2027-01-01T00:00:00Z', {frequency:'monthly', startDay:15}), ['2026-12-14T21:00:00.000Z','2027-01-14T21:00:00.000Z']);
+assert.throws(() => savingsPeriod(new Date(), {frequency:'weekly', startDay:7}));
+assert.throws(() => savingsPeriod(new Date(), {frequency:'monthly', startDay:0}));
+assert.throws(() => savingsPeriod(new Date(), {frequency:'yearly', startDay:1}));
+assert.equal(savingsShortfall('2000', ['500', '499.50']), 100050n);
+assert.equal(savingsShortfall('2000', ['1000', '1000']), 0n);
+assert.equal(savingsShortfall('2000', ['3000']), 0n);
+assert.equal(savingsMinorUnits('123.4'), 12340n);
+for (const invalid of ['-1', '1.001', 'NaN', '1e3', '']) assert.throws(() => savingsMinorUnits(invalid));
+assert.throws(() => savingsShortfall('0', []));
+console.log('PASS: SACCO-selected weekly/monthly periods, Uganda time, month-end and leap years, exact partial contributions');

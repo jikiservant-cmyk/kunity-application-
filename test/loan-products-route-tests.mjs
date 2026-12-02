@@ -13,6 +13,10 @@ const server = http.createServer(async (req, res) => {
   const send = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
   if (url.pathname === '/auth/v1/user') return send(200, { id: 'admin-id', email: 'admin@example.test' });
   if (url.pathname === '/rest/v1/admin_profiles') return send(200, { id: 'admin-id', role: 'sacco_admin', tenant_id: org });
+  if (url.pathname === '/rest/v1/savings_products' && req.method === 'POST') {
+    calls.push({ method: req.method, params: Object.fromEntries(url.searchParams), body });
+    return send(201, { id, ...body });
+  }
   if (url.pathname === '/rest/v1/loan_products') {
     calls.push({ method: req.method, params: Object.fromEntries(url.searchParams), body });
     if (req.method === 'POST') return send(201, { id, ...body, is_active: true });
@@ -43,5 +47,12 @@ try {
   result = await call({ action: 'set_loan_term', organizationId: other, productId: id, termMonths: 12 });
   assert.equal(result.status, 200); assert.deepEqual(calls[1].body, { term_months: 12 });
   assert.equal(calls[1].params.organization_id, `eq.${org}`);
-  console.log('PASS: admin route validates terms, saves them, and scopes creation and updates to the admin SACCO');
+  const savings = { action: 'create_savings', organizationId: other, name: 'Monthly savings', interestRate: 5, depositFrequency: 'monthly' };
+  result = await call(savings);
+  assert.equal(result.status, 400); assert.match(result.body.error, /contribution/i); assert.equal(calls.length, 2);
+  result = await call({ ...savings, contributionAmount: 2000 });
+  assert.equal(result.status, 200); assert.equal(calls[2].body.deposit_frequency, 'monthly');
+  assert.equal(calls[2].body.contribution_amount, 2000);
+  assert.equal(calls[2].body.organization_id, org, 'savings plan remains tenant-scoped');
+  console.log('PASS: admin route validates loan and savings terms and scopes writes to the admin SACCO');
 } finally { await new Promise(resolve => server.close(resolve)); }

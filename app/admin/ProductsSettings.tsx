@@ -17,7 +17,7 @@ type Toast = { type: 'success' | 'error'; text: string };
 
 interface SavingsProduct {
   id: string; name: string; interest_rate: number; min_balance: number;
-  allows_withdrawals: boolean; deposit_frequency: string; is_active: boolean;
+  allows_withdrawals: boolean; deposit_frequency: string; contribution_amount: number | null; is_active: boolean;
 }
 interface LoanProduct {
   id: string; name: string; interest_rate: number; min_principal: number | null;
@@ -70,6 +70,8 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
   const [sName, setSName] = useState('');
   const [sRate, setSRate] = useState('');
   const [sMin, setSMin] = useState('');
+  const [sFrequency, setSFrequency] = useState<'weekly' | 'monthly'>('weekly');
+  const [sContribution, setSContribution] = useState('');
   const [sWithdraw, setSWithdraw] = useState(true);
 
   // loan form
@@ -106,10 +108,10 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
       await callProducts({
         action: 'create_savings', organizationId: orgId || undefined,
         name: sName, interestRate: sRate, minBalance: sMin || 0,
-        depositFrequency: 'weekly', allowsWithdrawals: sWithdraw,
+        depositFrequency: sFrequency, contributionAmount: sContribution, allowsWithdrawals: sWithdraw,
       });
       onToast({ type: 'success', text: `Savings product "${sName.trim()}" created.` });
-      setSName(''); setSRate(''); setSMin(''); setSWithdraw(true);
+      setSName(''); setSRate(''); setSMin(''); setSContribution(''); setSFrequency('weekly'); setSWithdraw(true);
       await load();
     } catch (err: any) {
       onToast({ type: 'error', text: err.message });
@@ -180,7 +182,7 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
               <div>
                 <div style={{ fontWeight: 800, color: C.text, fontSize: 14 }}>{p.name} <StatusPill active={p.is_active} /></div>
                 <div style={{ fontSize: 12, color: C.sub, marginTop: 2 }}>
-                  {p.interest_rate}% · {p.deposit_frequency} deposits · min balance UGX {Number(p.min_balance || 0).toLocaleString()} · withdrawals {p.allows_withdrawals ? 'allowed' : 'locked'}
+                  {p.interest_rate}% · {p.deposit_frequency} deposits · {p.contribution_amount == null ? 'contribution not set' : `UGX ${Number(p.contribution_amount).toLocaleString()} per period`} · min balance UGX {Number(p.min_balance || 0).toLocaleString()} · withdrawals {p.allows_withdrawals ? 'allowed' : 'locked'}
                 </div>
               </div>
               <button disabled={busy} onClick={() => toggle('savings', p.id, p.is_active)} style={{ ...buttonStyle, background: 'white', color: p.is_active ? C.red : C.green, border: `1px solid ${C.border}` }}>
@@ -196,8 +198,9 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
           <div><label style={labelStyle}>Minimum balance (UGX)</label><input type="number" min="0" step="100" style={inputStyle} value={sMin} onChange={e => setSMin(e.target.value)} placeholder="0" /></div>
           <div>
             <label style={labelStyle}>Deposit frequency</label>
-            <input style={{ ...inputStyle, background: '#F3F4F6' }} value="Weekly" disabled readOnly />
+            <select style={inputStyle} value={sFrequency} onChange={e => setSFrequency(e.target.value as 'weekly' | 'monthly')}><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select>
           </div>
+          <div><label style={labelStyle}>Contribution per {sFrequency === 'weekly' ? 'week' : 'month'} (UGX)</label><input required type="number" min="0.01" step="0.01" style={inputStyle} value={sContribution} onChange={e => setSContribution(e.target.value)} placeholder="e.g. 2000" /></div>
           <label style={{ fontSize: 13, color: C.text, display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 10 }}>
             <input type="checkbox" checked={sWithdraw} onChange={e => setSWithdraw(e.target.checked)} /> Allow withdrawals
           </label>

@@ -6,16 +6,19 @@ import assert from 'node:assert/strict';
 import { validateSavingsProduct, validateLoanProduct } from '../lib/product-rules.ts';
 
 const cases = [
-  ['savings: valid product', () => validateSavingsProduct({ name: '  Child  Savings ', interestRate: '6.5', minBalance: 0, allowsWithdrawals: false, depositFrequency: 'weekly' }),
+  ['savings: valid product', () => validateSavingsProduct({ name: '  Child  Savings ', interestRate: '6.5', minBalance: 0, allowsWithdrawals: false, depositFrequency: 'weekly', contributionAmount: 2000 }),
     (r) => r.ok && r.value.name === 'Child Savings' && r.value.interest_rate === 6.5 && r.value.allows_withdrawals === false && r.value.deposit_frequency === 'weekly'],
   ['savings: name too short', () => validateSavingsProduct({ name: 'A', interestRate: 5, depositFrequency: 'weekly' }), (r) => !r.ok && /name/.test(r.error)],
   ['savings: rate above 100', () => validateSavingsProduct({ name: 'Plan', interestRate: 150, depositFrequency: 'weekly' }), (r) => !r.ok && /Interest rate/.test(r.error)],
   ['savings: negative rate', () => validateSavingsProduct({ name: 'Plan', interestRate: -1, depositFrequency: 'weekly' }), (r) => !r.ok],
   ['savings: non-numeric rate', () => validateSavingsProduct({ name: 'Plan', interestRate: 'abc', depositFrequency: 'weekly' }), (r) => !r.ok],
   ['savings: unknown frequency', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, depositFrequency: 'yearly' }), (r) => !r.ok && /frequency/.test(r.error)],
-  ['savings: monthly refused (live constraint allows weekly only)', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, depositFrequency: 'monthly' }), (r) => !r.ok && /weekly/.test(r.error)],
-  ['savings: frequency defaults to weekly', () => validateSavingsProduct({ name: 'Plan', interestRate: 5 }), (r) => r.ok && r.value.deposit_frequency === 'weekly'],
-  ['savings: withdrawals default allowed', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, depositFrequency: 'weekly' }), (r) => r.ok && r.value.allows_withdrawals === true],
+  ['savings: monthly plan allowed', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, depositFrequency: 'monthly', contributionAmount: 5000 }), (r) => r.ok && r.value.deposit_frequency === 'monthly' && r.value.contribution_amount === 5000],
+  ['savings: missing contribution rejected', () => validateSavingsProduct({ name: 'Plan', interestRate: 5 }), (r) => !r.ok && /contribution/i.test(r.error)],
+  ['savings: zero contribution rejected', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, contributionAmount: 0 }), (r) => !r.ok],
+  ['savings: fractional cent rejected', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, contributionAmount: 2.001 }), (r) => !r.ok],
+  ['savings: frequency defaults to weekly', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, contributionAmount: 2000 }), (r) => r.ok && r.value.deposit_frequency === 'weekly'],
+  ['savings: withdrawals default allowed', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, depositFrequency: 'weekly', contributionAmount: 2000 }), (r) => r.ok && r.value.allows_withdrawals === true],
   ['savings: negative minimum balance', () => validateSavingsProduct({ name: 'Plan', interestRate: 5, minBalance: -10, depositFrequency: 'weekly' }), (r) => !r.ok],
   ['loan: valid product', () => validateLoanProduct({ termMonths: 6, name: 'Development Loan', interestRate: 12, minAmount: 100000, maxAmount: '2000000' }),
     (r) => r.ok && r.value.max_principal === 2000000 && r.value.min_principal === 100000 && r.value.term_months === 6],

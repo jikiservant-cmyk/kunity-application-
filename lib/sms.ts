@@ -83,10 +83,11 @@ export async function sendSms({
           .from('sms_templates')
           .select('*')
           .eq('tenant_id', tenantId)
-          .or(`event_code.eq.${safeEventType},event_type.eq.${safeEventType}`)
+          .eq('event_code', safeEventType)
+          .eq('is_active', true)
           .maybeSingle();
 
-        const templateBody = templateRecord?.template_text || templateRecord?.body;
+        const templateBody = templateRecord?.body;
         if (!tmplErr && templateBody) {
           finalMessage = interpolateTemplate(templateBody, templateData);
         } else if (finalMessage) {
@@ -172,8 +173,8 @@ export async function sendSms({
 
       // Log a failed event in the SMS logs for Sacco admins if possible
       const { error: logFailedErr } = await supabaseAdmin
-        .schema('public')
-        .from('sms_messages')
+        .schema('kunity')
+        .from('sms_dispatch_log')
         .insert({
           tenant_id: tenantId,
           application_id: applicationId,
@@ -318,8 +319,8 @@ export async function sendSms({
         }
       }
       const { error: sentLogErr } = await supabaseAdmin
-        .schema('public')
-        .from('sms_messages')
+        .schema('kunity')
+        .from('sms_dispatch_log')
         .insert({
           tenant_id: tenantId,
           application_id: applicationId,
@@ -327,18 +328,21 @@ export async function sendSms({
           compiled_message: finalMessage,
           cost: totalCost,
           transaction_type: 'debit',
-          status: 'sent',
+          status: 'queued',
           event_code: eventType || null,
           provider_message_id: providerId ? String(providerId) : `sent_${crypto.randomUUID()}`
         });
       if (sentLogErr) {
-        console.warn(`[SMS Service] Sent-message log insert failed (message was dispatched): ${sentLogErr.message}`);
+        console.warn(`[SMS Service] Queued-message log insert failed (message was dispatched): ${sentLogErr.message}`);
       }
     } catch (err: any) {
       console.error(`[SMS Service] NaJiki dispatch failed:`, err);
       
-      const isHttpError = err.message.startsWith('HTTP_');
-      const isClientError = isHttpError && err.message.match(/HTTP_4\d\d/);
+      const status = /^HTTP_(\d{3}):/.exec(String(err.message))?.[1];
+      // Conflict can mean this key already identifies a different queued SMS;
+      // 408 and 429 may follow an ambiguous prior attempt. Never refund these
+      // without reconciling the provider record.
+      const isClientError = !!status && /^4\d\d$/.test(status) && !['408', '409', '429'].includes(status);
       
       // 7. Refund the wallet ONLY if it's a known HTTP error (e.g. 400 Bad Request)
       // Do NOT refund on network timeouts or 5xx, as the message might still be processing.
@@ -362,6 +366,7 @@ export async function sendSms({
         let refundBalance: number | undefined;
         if (refundErr) {
           console.error('[SMS Service] Failed to refund wallet after failed dispatch:', refundErr);
+          return { success: false, error: 'SMS was rejected but the wallet refund failed; manual review is required.' };
         } else if (refundResult) {
           const b = parseFloat(String((refundResult as { balance?: number | string }).balance ?? ''));
           if (Number.isFinite(b)) refundBalance = b;
@@ -370,8 +375,8 @@ export async function sendSms({
 
         // 8. Update the SMS log status to failed
         await supabaseAdmin
-          .schema('public')
-          .from('sms_messages')
+          .schema('kunity')
+          .from('sms_dispatch_log')
           .insert({
             tenant_id: tenantId,
             application_id: applicationId,
@@ -389,8 +394,8 @@ export async function sendSms({
 
       // 8. For network timeouts or 5xx, mark as 'unknown' or 'failed' but DO NOT refund to prevent abuse.
       await supabaseAdmin
-        .schema('public')
-        .from('sms_messages')
+        .schema('kunity')
+        .from('sms_dispatch_log')
         .insert({
           tenant_id: tenantId,
           application_id: applicationId,

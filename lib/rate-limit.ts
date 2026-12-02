@@ -17,6 +17,11 @@ if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) 
   }
 }
 
+// Limiters are keyed by caller-supplied identifiers (member ids, API keys,
+// phone numbers). An unauthenticated flood of distinct ids used to grow this
+// map without bound, which is a memory-exhaustion denial of service on the
+// whole app. Oldest entries are evicted once the cap is reached.
+const UNKNOWN_IDENTIFIER_CAP = 2_000;
 const createLimiter = (prefix: string, limit: number, windowSeconds: number = 60) => {
   return {
     // SECURITY: `limitOverride` lets callers tighten the limit per call-site.
@@ -49,6 +54,10 @@ const createLimiter = (prefix: string, limit: number, windowSeconds: number = 60
 
       // Local in-memory fallback
       const memKey = `${prefix}:${identifier}`;
+      if (memoryCache.size >= UNKNOWN_IDENTIFIER_CAP && !memoryCache.has(memKey)) {
+        const oldest = memoryCache.keys().next().value;
+        if (oldest !== undefined) memoryCache.delete(oldest);
+      }
       const tokenCount = memoryCache.get(memKey) || 0;
       if (tokenCount >= effectiveLimit) {
         return { success: false };

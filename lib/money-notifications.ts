@@ -190,6 +190,56 @@ async function dispatch(params: {
   }
 }
 
+
+/** Send the same receipt for a newly settled webhook or status-poll recovery.
+ * Never send on an already-processed result: the other settlement path owns it.
+ * Delivery is best effort and must not change the committed payment result.
+ */
+export async function notifySettledPayment(supabase: AnyClient, result: any, reference: string): Promise<void> {
+  if (!['Success recorded. Journal entries created.', 'Account activation successful'].includes(result?.message) || !result.payment_request_id) return;
+  try {
+    const { data, error } = await supabase.schema('kunity').from('payment_requests')
+      .select('amount,payment_type,internal_reference,organization_id,member_id,members(first_name,phone)')
+      .eq('id', result.payment_request_id).maybeSingle();
+    if (error || !data?.members) {
+      console.warn('[payment-sms] Could not load payment recipient', error?.message);
+      return;
+    }
+    const member = data.members as any;
+    if (!member.phone) { console.warn('[payment-sms] Member has no phone'); return; }
+    const activation = data.payment_type === 'account_activation' || String(data.internal_reference || '').startsWith('PAY-ACT-');
+    const repayment = String(data.payment_type || '').toLowerCase() === 'loan_repayment';
+    // Some repayments are held in savings when a loan cannot be identified.
+    // Never use an 'applied to your loan' template for that outcome.
+    if (repayment && !result.loan_id) {
+      console.warn('[payment-sms] Loan repayment held without a loan; receipt requires manual review');
+      return;
+    }
+    // A deposit receipt describes the amount actually credited, not the gross
+    // amount before processing fees. Do not make up a figure if absent.
+    const credited = Number(result.net_amount);
+    if (!activation && !repayment && (result.net_amount == null || !Number.isFinite(credited) || credited < 0)) {
+      console.warn('[payment-sms] Deposit net amount missing; receipt requires review');
+      return;
+    }
+    const receiptAmount = !activation && !repayment ? credited : data.amount;
+    const message = activation
+      ? 'Dear {{first_name}}, we have received your membership activation fee of UGX {{amount}}. TxRef: {{tx_ref}}. Thank you!'
+      : repayment
+      ? 'Dear {{first_name}}, your loan repayment of UGX {{amount}} has been received and applied to your loan. TxRef: {{tx_ref}}. Thank you!'
+      : 'UGX {{amount}} has been deposited into your SACCO account. Transaction ID: {{tx_ref}}.';
+    const sms = await sendSms({
+      tenantId: data.organization_id, recipientPhone: member.phone, message,
+      eventType: activation ? 'ACTIVATION_RECEIPT' : repayment ? 'LOAN_REPAYMENT_RECEIPT' : 'DEPOSIT_ALERT',
+      templateData: { first_name: member.first_name || 'Member', amount: formatUGX(receiptAmount), tx_ref: reference, payment_type: activation ? 'Account Activation Deposit' : repayment ? 'Loan Repayment' : 'Savings Deposit' },
+      idempotencyKey: `deposit-sms-${reference}`,
+    });
+    if (!sms.success) console.warn('[payment-sms] Receipt dispatch failed:', sms.error);
+  } catch (error) {
+    console.error('[payment-sms] Receipt dispatch failed:', error);
+  }
+}
+
 /**
  * Notify the member about the movement that just committed.
  * Never throws. Safe to await inside a request handler.
@@ -222,12 +272,12 @@ export async function notifyMoneyMovement(input: NotifyInput): Promise<NotifyOut
         supabase,
         organizationId: input.organizationId,
         memberId: input.memberId,
-        eventType: 'WITHDRAWAL_ALERT',
+        eventType: 'WITHDRAWAL_REQUESTED',
         // Keyed on the ledger entry: one message per movement, forever.
         key: `withdraw-sms-${entry || result.idempotency_key}`,
         message: (n) =>
-          `Dear ${n}, a withdrawal of UGX ${amount} has been processed from your SACCO account. ` +
-          `Your new balance is UGX ${balance}. Ref: ${entry.slice(0, 8).toUpperCase()}.`,
+          `Dear ${n}, your withdrawal request of UGX ${amount} was recorded. Mobile money payout is pending. ` +
+          `Your SACCO account balance is UGX ${balance}. Ref: ${entry.slice(0, 8).toUpperCase()}.`,
         templateData: (n) => ({
           first_name: n,
           amount,

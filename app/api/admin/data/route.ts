@@ -191,8 +191,8 @@ export async function POST(req: NextRequest) {
 
     // 3. Fetch SMS History Logs from DB for this tenant
     const { data: smsLogs } = await supabaseAdmin
-      .schema('public')
-      .from('sms_messages')
+      .schema('kunity')
+      .from('sms_dispatch_log')
       .select('*')
       .eq('tenant_id', orgId)
       .order('created_at', { ascending: false })
