@@ -70,6 +70,14 @@ const BUSINESS_RULES: Array<{ test: RegExp; status: number; message?: string }> 
     message: 'Your SACCO cannot pay out that amount right now. Nothing was deducted; please contact them.' },
   // Frozen / closed savings link.
   { test: /frozen or closed|cannot be withdrawn from|minimum balance/i, status: 403 },
+
+  // A payout with no destination is unpayable. This is a member-fixable input
+  // problem (they removed the override and have no number on record), so it must
+  // NOT fall through to the generic 500 that reads "try again" — retrying would
+  // never work.
+  { test: /no mobile money number is registered/i, status: 400,
+    message: 'No mobile money number is registered on your account. Please contact your SACCO to add one.' },
+  { test: /payout number must be 10 digits/i, status: 400 },
 ];
 
 /**

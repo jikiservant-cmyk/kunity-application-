@@ -97,6 +97,7 @@ const files = [
   '14_member_read_scope.sql',
   '15_close_outstanding_items.sql',
   '16_lock_school_registration_rpc.sql',
+  '17_withdrawal_destination_phone.sql',
 ];
 let applied = true;
 for (const f of files) {
@@ -216,8 +217,12 @@ console.log('\n-- withdrawal --');
   // Fresh member + account: this section asserts a CUMULATIVE daily total, so it
   // must not inherit the withdrawals the earlier section already made today.
   await db.exec(`
-    INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status)
-      VALUES ('22222222-0000-0000-0000-0000000000c7','${ORG}','M7','Dee','D','active');
+    -- phone is NOT optional in practice: a withdrawal with no destination
+    -- cannot be paid. File 17 refuses it up front rather than debiting and
+    -- refunding a minute later, so this fixture carries a real number like
+    -- every live member does.
+    INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status, phone)
+      VALUES ('22222222-0000-0000-0000-0000000000c7','${ORG}','M7','Dee','D','active','0771000007');
     INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
       VALUES ('44444444-0000-0000-0000-0000000000d7','${ORG}','22222222-0000-0000-0000-0000000000c7','Dee','SAV-D','liability',1000000,true,false);
     INSERT INTO kunity.member_savings (id, organization_id, member_id, savings_product_id, account_id, status)
@@ -269,8 +274,8 @@ console.log('\n-- withdrawal --');
 console.log('\n-- per-SACCO withdrawal switch --');
 {
   // ORG2 exists and has members but never enabled withdrawals.
-  await db.exec(`INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status)
-      VALUES ('22222222-0000-0000-0000-0000000000c9','${ORG2}','M9','Cara','C','active')
+  await db.exec(`INSERT INTO kunity.members (id, organization_id, member_number, first_name, last_name, status, phone)
+      VALUES ('22222222-0000-0000-0000-0000000000c9','${ORG2}','M9','Cara','C','active','0771000009')
       ON CONFLICT (id) DO NOTHING;
     INSERT INTO kunity.accounts (id, organization_id, member_id, name, code, account_category, cached_balance, is_active, is_system)
       VALUES ('44444444-0000-0000-0000-0000000000d9','${ORG2}','22222222-0000-0000-0000-0000000000c9','Cara','SAV-C','liability',1000000,true,false)
@@ -352,6 +357,32 @@ console.log('\n-- per-SACCO withdrawal switch --');
 
   const thawed = await F(1000, 'frozen-0002');
   record('unfreezing restores withdrawals', thawed.ok, thawed.err || '');
+
+  // ---- a withdrawal with no destination must be refused, not debited ------
+  // File 17 refuses when the member has no registered number AND supplied no
+  // override. Without that, the member is debited now and refunded a minute
+  // later by the dispatcher's safety net — correct, but baffling to the member.
+  await db.exec(`UPDATE kunity.members SET phone = NULL
+    WHERE id = '22222222-0000-0000-0000-0000000000c7'`);
+  const noDest = await F(1000, 'nodest-0001');
+  record('a withdrawal with no payout number is refused', !noDest.ok, noDest.err || '');
+  record('and the refusal says why', /no mobile money number/i.test(noDest.err || ''), noDest.err || '');
+
+  // ...but an explicit override still lets it through.
+  const overrideDest = await db.query(
+    `SELECT kunity.member_withdraw_atomic(
+       '22222222-0000-0000-0000-0000000000c7','${ORG}',
+       '44444444-0000-0000-0000-0000000000d7', 1000, 'nodest-0002',
+       NULL, NULL, NULL, '0779999999')`)
+    .then(() => ({ ok: true })).catch((e) => ({ ok: false, err: e.message }));
+  record('an explicitly chosen payout number is accepted', overrideDest.ok, overrideDest.err || '');
+  const paidTo = await one(`SELECT destination_phone FROM kunity.withdrawal_payouts
+    WHERE idempotency_key = 'nodest-0002'`);
+  record('and the payout row records the CHOSEN number',
+    paidTo?.destination_phone === '0779999999', String(paidTo?.destination_phone));
+
+  await db.exec(`UPDATE kunity.members SET phone = '0771000007'
+    WHERE id = '22222222-0000-0000-0000-0000000000c7'`);
 
   // ---- no float wallet must refuse, not invent a negative one ------------
   await db.exec(`UPDATE kunity.org_settings SET value = 'false'

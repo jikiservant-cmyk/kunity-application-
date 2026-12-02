@@ -198,6 +198,9 @@ export default function MemberDashboard() {
     return () => { cancelled = true; };
   }, [activeModal]);
   const [phoneInput, setPhoneInput] = useState('');
+  // Withdrawals pay the number registered with the SACCO by default. This is
+  // the opt-in for "pay a different number instead".
+  const [useCustomPayoutPhone, setUseCustomPayoutPhone] = useState(false);
   const [promptPayment, setPromptPayment] = useState<{
     id: string;
     amount: number;
@@ -733,7 +736,19 @@ export default function MemberDashboard() {
       }
       
       try {
-        const res = await fetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'withdraw', amount, accountId: wallet.id }) });
+        // Omit payoutPhone entirely unless the member opted in, so the server
+        // falls back to the registered number.
+        const chosenPhone = useCustomPayoutPhone ? phoneInput.trim() : null;
+        if (useCustomPayoutPhone && !/^0[0-9]{9}$/.test(chosenPhone || '')) {
+          alert("The payout number must be exactly 10 digits starting with 0 (e.g. 0772123456).");
+          setActionLoading(false);
+          return;
+        }
+        const res = await fetch('/api/member/transactions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'withdraw', amount, accountId: wallet.id, payoutPhone: chosenPhone })
+        });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
       } catch(e:any) {
         alert(e.message || 'Something went wrong. Please try again.');
@@ -1617,30 +1632,96 @@ export default function MemberDashboard() {
               <form onSubmit={performAction} style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
                 <div>
                   <label style={{ fontSize: 11, fontWeight: 800, color: '#A5927D', letterSpacing: '0.05em', marginBottom: 8, display: 'block', textTransform: 'uppercase' }}>
-                    Mobile Money Number
+                    {activeModal === 'withdraw' ? 'Payout Number' : 'Mobile Money Number'}
                   </label>
-                  <div style={{
-                    display: 'flex', alignItems: 'center', background: '#FCFAEE', borderRadius: 14,
-                    padding: '0 16px', height: 54, border: '1px solid #EAE0CC'
-                  }}>
-                    <Phone size={18} color="#A5927D" />
-                    <input
-                      type="tel"
-                      required
-                      value={phoneInput}
-                      onChange={e => setPhoneInput(e.target.value)}
-                      placeholder="07..."
-                      style={{
-                        background: 'transparent', border: 'none', outline: 'none', 
-                        width: '100%', padding: '0 12px', fontSize: 16, color: '#3A271C', fontWeight: 600
-                      }}
-                    />
-                  </div>
+
+                  {activeModal === 'withdraw' ? (
+                    <>
+                      {/* Default: the number the SACCO already has on record. The
+                          member has to opt IN to using a different one, so the
+                          common case cannot go wrong by accident. */}
+                      <div style={{
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                        background: '#FCFAEE', borderRadius: 14, padding: '0 16px', minHeight: 54,
+                        border: '1px solid #EAE0CC', gap: 12
+                      }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                          <Phone size={18} color="#A5927D" />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 700, color: '#3A271C', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {member?.phone || profile?.phone || 'No number on record'}
+                            </div>
+                            <div style={{ fontSize: 10, color: '#887563' }}>Registered with your SACCO</div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !useCustomPayoutPhone;
+                            setUseCustomPayoutPhone(next);
+                            if (!next) setPhoneInput('');
+                          }}
+                          style={{
+                            flexShrink: 0, height: 34, padding: '0 14px', borderRadius: 10,
+                            border: '1px solid #EAE0CC', cursor: 'pointer',
+                            background: useCustomPayoutPhone ? '#A76C47' : 'white',
+                            color: useCustomPayoutPhone ? 'white' : '#3A271C',
+                            fontSize: 11, fontWeight: 800
+                          }}
+                        >
+                          {useCustomPayoutPhone ? 'Use registered' : 'Change'}
+                        </button>
+                      </div>
+
+                      {useCustomPayoutPhone && (
+                        <div style={{
+                          display: 'flex', alignItems: 'center', background: '#FCFAEE', borderRadius: 14,
+                          padding: '0 16px', height: 54, border: '1px solid #EAE0CC', marginTop: 10
+                        }}>
+                          <Phone size={18} color="#A5927D" />
+                          <input
+                            type="tel"
+                            required
+                            autoFocus
+                            value={phoneInput}
+                            onChange={e => setPhoneInput(e.target.value)}
+                            placeholder="07... (number to pay)"
+                            style={{
+                              background: 'transparent', border: 'none', outline: 'none',
+                              width: '100%', padding: '0 12px', fontSize: 16, color: '#3A271C', fontWeight: 600
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      <div style={{ fontSize: 10, color: '#A5927D', marginTop: 8, lineHeight: 1.5 }}>
+                        Funds are sent to this number. Make sure it is the number you can access.
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{
+                      display: 'flex', alignItems: 'center', background: '#FCFAEE', borderRadius: 14,
+                      padding: '0 16px', height: 54, border: '1px solid #EAE0CC'
+                    }}>
+                      <Phone size={18} color="#A5927D" />
+                      <input
+                        type="tel"
+                        required
+                        value={phoneInput}
+                        onChange={e => setPhoneInput(e.target.value)}
+                        placeholder="07..."
+                        style={{
+                          background: 'transparent', border: 'none', outline: 'none',
+                          width: '100%', padding: '0 12px', fontSize: 16, color: '#3A271C', fontWeight: 600
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div>
                   <label style={{ fontSize: 11, fontWeight: 800, color: '#A5927D', letterSpacing: '0.05em', marginBottom: 8, display: 'block', textTransform: 'uppercase' }}>
-                    Select or Enter Amount (Min 2,000 UGX)
+                    Select or Enter Amount (Min 1,000 UGX)
                   </label>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
                     {[5000, 10000, 20000, 50000].map(amt => (
@@ -1667,7 +1748,7 @@ export default function MemberDashboard() {
                     <span style={{ fontSize: 14, fontWeight: 800, color: '#887563' }}>UGX</span>
                     <input
                       type="number"
-                      min="2000"
+                      min="1000"
                       required
                       value={amountInput}
                       onChange={e => setAmountInput(e.target.value)}
@@ -1701,7 +1782,7 @@ export default function MemberDashboard() {
                 
                 <div style={{ textAlign: 'center', fontSize: 11, color: '#A5927D', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}>
                   <span style={{ width: 14, height: 14, borderRadius: '50%', border: '1px solid #A5927D', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 9 }}>i</span>
-                  {activeModal === 'deposit' ? 'You will receive a PIN prompt on your phone.' : 'Funds will be sent directly to your phone.'}
+                  {activeModal === 'deposit' ? 'You will receive a PIN prompt on your phone.' : (useCustomPayoutPhone ? 'Funds will be sent to the number you entered.' : 'Funds will be sent to your registered number.')}
                 </div>
               </form>
             </div>
