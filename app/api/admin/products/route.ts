@@ -3,7 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAndTenant, assertTenantMatch } from '@/lib/admin-auth';
 import { apiLimiter } from '@/lib/rate-limit';
 import { logAudit } from '@/lib/audit-logger';
-import { validateSavingsProduct, validateLoanProduct } from '@/lib/product-rules';
+import { validateSavingsProduct, validateLoanProduct, validateLoanTerm } from '@/lib/product-rules';
 
 // SACCO admins list, create and activate/deactivate their own SACCO's savings and
 // loan products. Every query is scoped to the admin's tenant; the client never
@@ -51,7 +51,7 @@ export async function POST(req: NextRequest) {
           .select('id, name, interest_rate, min_balance, allows_withdrawals, deposit_frequency, is_active, created_at')
           .eq('organization_id', targetOrgId).is('deleted_at', null).order('created_at', { ascending: true }),
         supabaseAdmin.schema('kunity').from('loan_products')
-          .select('id, name, interest_rate, min_principal, max_principal, is_active, created_at')
+          .select('id, name, interest_rate, min_principal, max_principal, term_months, is_active, created_at')
           .eq('organization_id', targetOrgId).is('deleted_at', null).order('created_at', { ascending: true }),
       ]);
       if (savings.error || loans.error) {
@@ -85,7 +85,7 @@ export async function POST(req: NextRequest) {
       if (!v.ok) return NextResponse.json({ error: v.error }, { status: 400 });
       const { data, error } = await supabaseAdmin.schema('kunity').from('loan_products')
         .insert({ ...v.value, organization_id: targetOrgId, is_active: true })
-        .select('id, name, interest_rate, min_principal, max_principal, is_active')
+        .select('id, name, interest_rate, min_principal, max_principal, term_months, is_active')
         .single();
       if (error || !data) {
         console.error('[admin/products] create loan failed:', error);
@@ -95,6 +95,28 @@ export async function POST(req: NextRequest) {
         adminId: adminAuth.user.id, tenantId: targetOrgId, action: 'loan_product_created',
         entityType: 'loan_product', entityId: data.id, oldData: null, newData: v.value,
         ipAddress: ip, userAgent: ua,
+      });
+      return NextResponse.json({ success: true, product: data });
+    }
+
+    // Correct a product's term for future applications only. Existing loans
+    // keep the terms captured at application time; never rewrite contracts.
+    if (action === 'set_loan_term') {
+      const { productId } = body as { productId?: string };
+      if (typeof productId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(productId)) {
+        return NextResponse.json({ error: 'Invalid productId' }, { status: 400 });
+      }
+      const term = validateLoanTerm(body.termMonths);
+      if (!term.ok) return NextResponse.json({ error: term.error }, { status: 400 });
+      const { data, error } = await supabaseAdmin.schema('kunity').from('loan_products')
+        .update({ term_months: term.value }).eq('id', productId).eq('organization_id', targetOrgId)
+        .is('deleted_at', null).select('id, term_months').maybeSingle();
+      if (error) return NextResponse.json({ error: 'Could not update the loan term' }, { status: 500 });
+      if (!data) return NextResponse.json({ error: 'Product not found in your SACCO' }, { status: 404 });
+      await logAudit(supabaseAdmin, {
+        adminId: adminAuth.user.id, tenantId: targetOrgId, action: 'loan_product_term_updated',
+        entityType: 'loan_product', entityId: productId, oldData: null,
+        newData: { term_months: term.value }, ipAddress: ip, userAgent: ua,
       });
       return NextResponse.json({ success: true, product: data });
     }

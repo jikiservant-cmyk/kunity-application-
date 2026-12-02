@@ -15,7 +15,7 @@
 //   3. settle     sent            -> 'sent'   (+ provider_ref)
 //                 failed          -> 'failed' (+ failure_reason) and the debit
 //                                    is REVERSED by a compensating journal entry.
-//                 ambiguous/retry -> back to 'pending' for reconciliation.
+//                 ambiguous       -> stays 'sending' for reconciliation.
 //
 // The reversal is the part that matters for members. A payout that failed must
 // put the money back in the member's wallet, or the ledger says they withdrew
@@ -24,6 +24,7 @@
 
 import { sendPayout, fetchPayoutStatus, mapPayoutStatus, type PayoutResult } from './najiki-payout';
 import { resolveNajikiTenantCode } from './tenant-code';
+import { raiseAlert } from '../ops-alerts';
 
 export interface PayoutRow {
   id: string;
@@ -60,7 +61,7 @@ export interface DispatcherDeps {
 export interface PayoutOutcome {
   payoutId: string;
   reference: string | null;
-  outcome: 'sent' | 'failed' | 'retry';
+  outcome: 'sent' | 'failed' | 'retry' | 'needs_review';
   reversed: boolean;
   message: string;
 }
@@ -76,7 +77,10 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
   const { data: candidates, error } = await db
     .schema('kunity')
     .from('withdrawal_payouts')
-    .select('id')
+    // attempts is read here so the claim can increment it: it is the only
+    // durable evidence that we tried, and it is what lets a human tell "never
+    // attempted" from "attempted N times and never resolved".
+    .select('id, attempts')
     .eq('organization_id', organizationId)
     .eq('status', 'pending')
     .order('created_at', { ascending: true })
@@ -102,10 +106,16 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
         status: 'sending',
         claimed_at: new Date().toISOString(),
         claimed_by: 'kunity-payout-dispatcher',
+        // Older rows have no attempts value; treat that as 0 so the first
+        // claim reads 1 without needing a data migration.
+        attempts: Number((candidate as any).attempts ?? 0) + 1,
         updated_at: new Date().toISOString(),
       })
       .eq('id', candidate.id)
       .eq('status', 'pending') // the actual claim condition
+      // A stale candidate must not reset a count after another claim returned
+      // the row to pending (for example, because tenant config was missing).
+      .eq('attempts', Number((candidate as any).attempts ?? 0))
       // Belt-and-braces for the guard below: even a row parked in 'pending'
       // with a reconciliation marker is never claimable. Written as a plain
       // column filter rather than .or(), because the marker contains a colon
@@ -143,17 +153,53 @@ export async function settlePayout(
         provider: 'najiki',
         provider_ref: result.providerPayoutId || result.reference,
         sent_at: new Date().toISOString(),
-        attempts: 1,
         updated_at: new Date().toISOString(),
       })
       .eq('id', row.id);
 
+    if (error) {
+      // The first write may have committed despite a lost response, or a
+      // webhook may have settled the row concurrently. Never revert a terminal
+      // row to sending. A failed fallback must be alerted immediately because
+      // it will not appear in the review view.
+      const { data: parked, error: parkError } = await db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          failure_reason: 'unrecorded:provider_paid_write_failed',
+          ...(result.providerPayoutId || result.reference
+            ? { provider_ref: result.providerPayoutId || result.reference }
+            : {}),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id)
+        .eq('status', 'sending')
+        .select('id')
+        .maybeSingle();
+
+      await raiseAlert({
+        severity: 'critical',
+        code: 'payout_paid_record_write_failed',
+        message: 'Provider reported a paid payout but its sent write failed. Do not re-send; verify its current state and provider record.',
+        details: { payout_id: row.id, reference: result.reference, parked: !!parked, park_error: parkError?.message ?? null },
+      });
+      return {
+        payoutId: row.id,
+        reference: result.reference,
+        outcome: 'needs_review',
+        reversed: false,
+        message: `Provider reported payment, but recording sent failed (${error.message}). ` +
+          (parkError ? `Review marker also failed (${parkError.message}). ` : parked ? 'Review marker saved. ' : 'Row changed concurrently; verify its current state. ') +
+          'Do not re-send; verify the provider record and payout state.',
+      };
+    }
+
     return {
       payoutId: row.id,
       reference: result.reference,
-      outcome: error ? 'retry' : 'sent',
+      outcome: 'sent',
       reversed: false,
-      message: error ? `Could not record the sent payout: ${error.message}` : 'Payout sent',
+      message: 'Payout sent',
     };
   }
 
@@ -195,15 +241,20 @@ export async function settlePayout(
 
   // Ambiguous or non-terminal. NEVER retry blindly — the money may have moved.
   //
-  // The row goes back to 'pending' so reconciliation picks it up, and says so in
-  // failure_reason. It must NOT be marked 'failed': 'failed' is what triggers a
-  // debit reversal, and reversing a payout that may already have landed gives
-  // the member their money twice.
+  // The row stays in 'sending' (NOT 'pending') with
+  // failure_reason = 'unconfirmed:awaiting_reconciliation', and reconciliation
+  // polls NaJiki for the truth. 'sending' is also what keeps it out of
+  // claimNextPayout, which requires status 'pending' AND a null failure_reason —
+  // so the dispatcher cannot pick it up and send the money a second time.
+  //
+  // It must NOT be marked 'failed': 'failed' is what triggers a debit reversal,
+  // and reversing a payout that may already have landed gives the member their
+  // money twice.
   //
   // Note the queue has no 'unconfirmed' state, and adding one would mean
   // changing the status CHECK constraint on a table that is already live. The
-  // pending + reason pair is unambiguous to any reader and needs no migration.
-  // Status stays 'sending', NOT 'pending'. 'pending' is the claimable state, so
+  // sending + reason pair is unambiguous to any reader and needs no migration.
+  // 'pending' is the claimable state, so
   // putting an ambiguous payout back there means the very next worker run picks
   // it up and sends it again. 'sending' is not claimable, so the row parks until
   // reconciliation resolves it against NaJiki.
@@ -213,8 +264,12 @@ export async function settlePayout(
     .update({
       status: 'sending',
       provider: 'najiki',
-      provider_ref: result.providerPayoutId || result.reference,
-      attempts: 1,
+      // NEVER overwrite a reference we already hold with null. A retry that
+      // fails before reaching the provider would otherwise erase the only key
+      // that can reconcile the original attempt.
+      ...(result.providerPayoutId || result.reference
+        ? { provider_ref: result.providerPayoutId || result.reference }
+        : {}),
       failure_reason: 'unconfirmed:awaiting_reconciliation',
       updated_at: new Date().toISOString(),
     })
@@ -374,13 +429,42 @@ export async function reconcileUnconfirmedPayouts(
 
     // Reconciliation needs NaJiki's reference, not our idempotency key.
     const reference = (row as any).provider_ref;
+
     if (!reference) {
+      // Guard against a webhook or another reconciler changing the row since
+      // our SELECT. Never stamp an already settled row or hide a new reference.
+      const { data: escalated, error: escalationError } = await db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          failure_reason: 'unreconcilable:no_provider_reference',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id)
+        .eq('status', 'sending')
+        .eq('failure_reason', 'unconfirmed:awaiting_reconciliation')
+        .is('provider_ref', null)
+        .select('id')
+        .maybeSingle();
+
+      if (escalationError) {
+        await raiseAlert({
+          severity: 'critical',
+          code: 'payout_review_marker_write_failed',
+          message: 'Could not mark a payout with no provider reference for review. Do not re-send or reverse without verification.',
+          details: { payout_id: row.id, error: escalationError.message },
+        });
+      }
       outcomes.push({
         payoutId: row.id,
         reference: null,
-        outcome: 'retry',
+        outcome: escalationError ? 'retry' : 'needs_review',
         reversed: false,
-        message: 'No NaJiki reference recorded; cannot reconcile. Reversal was NOT attempted.',
+        message: escalationError
+          ? `Could not save review marker (${escalationError.message}); reconciliation will retry. Do not re-send or reverse without verification.`
+          : escalated
+            ? 'No provider reference; manual verification required. The debit was not reversed.'
+            : 'Payout changed concurrently; verify its current state.',
       });
       continue;
     }

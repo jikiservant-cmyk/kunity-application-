@@ -66,7 +66,15 @@ async function runPayouts(db: any): Promise<StageResult> {
 
   const orgIds = [...new Set<string>((queued || []).map((r: any) => String(r.organization_id)))];
   if (orgIds.length === 0) {
-    return { ok: true, organizations: 0, processed: 0, sent: 0, failed: 0, awaiting_reconciliation: 0 };
+    return {
+      ok: true,
+      organizations: 0,
+      processed: 0,
+      sent: 0,
+      failed: 0,
+      awaiting_reconciliation: 0,
+      needs_review: 0,
+    };
   }
 
   const outcomes: any[] = [];
@@ -93,6 +101,9 @@ async function runPayouts(db: any): Promise<StageResult> {
     sent: outcomes.filter((o) => o.outcome === 'sent').length,
     failed: outcomes.filter((o) => o.outcome === 'failed').length,
     awaiting_reconciliation: outcomes.filter((o) => o.outcome === 'retry').length,
+    // Reported apart from awaiting_reconciliation because these will NOT resolve
+    // by waiting: a human has to check the member's phone and the provider.
+    needs_review: outcomes.filter((o) => o.outcome === 'needs_review').length,
     errors: outcomes.filter((o) => o.outcome === 'error').length,
   };
 }
@@ -102,6 +113,7 @@ async function runHealth(db: any): Promise<StageResult> {
   return {
     ok: true,
     needs_review: health.needsReview,
+    stale_claimed: health.staleClaimed,
     oldest_pending_age_seconds: health.oldestPendingAgeSeconds,
     alerts: health.raised,
   };

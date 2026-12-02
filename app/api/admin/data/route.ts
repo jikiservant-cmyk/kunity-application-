@@ -240,6 +240,8 @@ export async function POST(req: NextRequest) {
       .from('loans')
       .select('*, members!inner(first_name, last_name, phone, organization_id)')
       .eq('members.organization_id', orgId)
+      .eq('organization_id', orgId)
+      .is('deleted_at', null)
       .order('created_at', { ascending: false });
 
     const tenantLoans = allTenantLoans || [];

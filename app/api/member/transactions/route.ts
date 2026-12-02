@@ -85,7 +85,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
     }
 
-    const { action, amount, accountId, loanId } = body;
+    const { action, amount, accountId, loanId, payoutPhone } = body;
 
     if (typeof action !== 'string' || !['withdraw', 'loan', 'repay'].includes(action)) {
       return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
@@ -123,6 +123,29 @@ export async function POST(req: NextRequest) {
     }
     if (action === 'repay' && (!loanId || !UUID_RE.test(String(loanId)))) {
       return NextResponse.json({ error: 'Invalid loanId' }, { status: 400 });
+    }
+
+    // ---- withdrawal destination ------------------------------------------
+    //
+    // The payout defaults to the phone the SACCO already has on the member's
+    // record. A member may CHOOSE to send it somewhere else, which is why this
+    // is optional rather than required: an empty value means "use my
+    // registered number", and the SQL falls back to it.
+    //
+    // Validated here the same way the member app validates it, because a
+    // malformed number would otherwise be accepted by the withdrawal and only
+    // fail later in the payout dispatcher — after the member's balance had
+    // already been debited.
+    let withdrawalPhone: string | null = null;
+    if (action === 'withdraw' && payoutPhone != null && String(payoutPhone).trim() !== '') {
+      const candidate = String(payoutPhone).trim();
+      if (!/^0[0-9]{9}$/.test(candidate)) {
+        return NextResponse.json(
+          { error: 'The payout number must be 10 digits starting with 0, e.g. 0772123456.' },
+          { status: 400 }
+        );
+      }
+      withdrawalPhone = candidate;
     }
     if (action === 'loan') {
       const productId = body.productId;
@@ -175,6 +198,10 @@ export async function POST(req: NextRequest) {
         p_actor_id: null,          // SQL defaults the actor to the member's own profile
         p_ip_address: ipAddress,
         p_user_agent: userAgent,
+        // NULL means "pay the number registered with the SACCO". The SQL
+        // deliberately ignores NULL and falls back to member.phone, so an
+        // older client that does not send this keeps working unchanged.
+        p_destination_phone: withdrawalPhone,
       });
       if (error) return memberMoneyError(error);
       result = data;

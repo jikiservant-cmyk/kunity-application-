@@ -3,7 +3,7 @@
 import { useState, Suspense, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
-import { Wallet, Loader2, Landmark } from 'lucide-react';
+import { Loader2, Landmark } from 'lucide-react';
 import Link from 'next/link';
 
 function AuthContent() {
@@ -36,7 +36,7 @@ function AuthContent() {
   const [nextOfKinPhone, setNextOfKinPhone] = useState('');
   const [orgId, setOrgId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(() => searchParams.get('expired') === '1' ? 'Your session has expired. Please sign in again.' : '');
   const [registeredUserId, setRegisteredUserId] = useState<string | null>(null);
 
   // Join-link registration: /auth?sacco=<code>. The code is resolved by the
@@ -323,7 +323,7 @@ function AuthContent() {
           <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-transparent via-amber-500 to-transparent opacity-80" />
           
           <div className="inline-flex items-center justify-center w-16 h-16 bg-white/10 border border-white/20 rounded-2xl mb-6">
-            <Wallet className="w-8 h-8" style={{ color: T.goldLt }} />
+            <img src="/icons/brand-mark.svg" alt="" width="48" height="48" style={{ borderRadius: 13 }} />
           </div>
           <h2 className="text-2xl font-bold text-white tracking-tight mb-2">
             {mode === 'login' ? 'Welcome Back' : (step === 1 ? 'Create Account' : 'Complete Your Details')}
@@ -338,7 +338,7 @@ function AuthContent() {
         <div className="p-8">
           <form onSubmit={handleAuth} className="flex flex-col gap-5">
             {error && (
-              <div className="p-4 bg-red-50 text-red-600 text-sm rounded-2xl border border-red-100 font-medium">
+              <div role="alert" className="p-4 bg-red-50 text-red-600 text-sm rounded-2xl border border-red-100 font-medium">
                 {error}
               </div>
             )}

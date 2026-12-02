@@ -147,6 +147,16 @@ await check('health: needs_review > 0 raises a critical alert', async () => {
   }
 });
 
+await check('health: stale claims raise a critical alert with safe instructions', async () => {
+  const s = silence();
+  try {
+    const r = await checkMoneyHealth(stubDb({ data: { needs_review: 1, stale_claimed: 1 }, error: null }));
+    assert.equal(r.staleClaimed, 1);
+    assert.ok(r.raised.includes('payouts_stale_claimed'));
+    assert.ok(s.lines.some((l) => l.includes('CRITICAL payouts_stale_claimed') && l.includes('Do not resend or reverse')));
+  } finally { s.restore(); }
+});
+
 await check('health: an old pending payout raises a warning', async () => {
   const s = silence();
   try {

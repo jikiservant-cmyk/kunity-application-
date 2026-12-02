@@ -71,18 +71,30 @@ export function validateSavingsProduct(input: {
   };
 }
 
+export function validateLoanTerm(input: unknown): Validation<number> {
+  const term = toNumber(input);
+  if (term === null || !Number.isInteger(term) || term < 1 || term > 360) {
+    return fail('Repayment term must be a whole number from 1 to 360 months.');
+  }
+  return { ok: true, value: term };
+}
+
 /** Maximum is optional: an empty maximum means the product has no upper limit (max_principal NULL). */
 export function validateLoanProduct(input: {
   name?: unknown;
   interestRate?: unknown;
   minAmount?: unknown;
   maxAmount?: unknown;
-}): Validation<{ name: string; interest_rate: number; min_principal: number; max_principal: number | null }> {
+  termMonths?: unknown;
+}): Validation<{ name: string; interest_rate: number; min_principal: number; max_principal: number | null; term_months: number }> {
   const name = cleanName(input.name);
   if (!name) return fail('Product name must be 2 to 60 characters.');
 
   const rate = validateRate(input.interestRate);
   if (!rate.ok) return rate;
+
+  const term = validateLoanTerm(input.termMonths);
+  if (!term.ok) return term;
 
   const minPrincipal = input.minAmount === undefined || input.minAmount === '' ? 0 : toNumber(input.minAmount);
   if (minPrincipal === null || minPrincipal < 0) return fail('Minimum loan amount cannot be negative.');
@@ -100,6 +112,7 @@ export function validateLoanProduct(input: {
     value: {
       name,
       interest_rate: rate.value,
+      term_months: term.value,
       min_principal: round2(minPrincipal),
       max_principal: maxPrincipal,
     },

@@ -39,17 +39,32 @@ export async function updateSession(request: NextRequest) {
             request,
           });
           uniqueCookies.forEach(({ name, value, options }) => {
-            const cookieOpts: any = { 
-              ...options, 
-              sameSite: isLocalhost ? 'lax' : 'none', 
+            const cookieOpts: any = {
+              ...options,
+              sameSite: isLocalhost ? 'lax' : 'none',
               secure: !isLocalhost,
               // Keep the login across browser restarts / PWA relaunches until
               // the member logs out — same 30-day life as the browser client.
               maxAge: 60 * 60 * 24 * 30,
             };
-            if (!isLocalhost) {
-              cookieOpts.partitioned = true;
-            }
+            // DO NOT SET `partitioned` HERE.
+            //
+            // This used to add Partitioned on every non-localhost response. A
+            // partitioned cookie is stored by the browser in a PER-TOP-LEVEL-SITE
+            // jar, and `document.cookie` cannot read it. The browser client in
+            // lib/supabase.ts never sets Partitioned, so the two writers disagreed:
+            //
+            //   * the middleware wrote sb-* cookies into the partitioned jar;
+            //   * the browser client could not see them, so
+            //     supabase.auth.getSession() returned null on /member;
+            //   * the dashboard showed "Your session has expired";
+            //   * signing in again re-created the same unreadable cookie, so the
+            //     error repeated forever, on every fresh login.
+            //
+            // A partitioned and an unpartitioned cookie of the same name are
+            // distinct cookies, so they did not overwrite each other either.
+            // Both writers must use identical attributes; lib/supabase.ts sets
+            // sameSite/secure and nothing else, so neither do we.
             supabaseResponse.cookies.set(name, value, cookieOpts);
           });
         },
@@ -90,10 +105,17 @@ export async function updateSession(request: NextRequest) {
               sameSite: isLocalhost ? 'lax' : 'none',
               secure: !isLocalhost
             };
-            if (!isLocalhost) {
-              cookieOpts.partitioned = true;
-            }
             redirectResponse.cookies.set(cookie.name, '', cookieOpts);
+            // Also clear the partitioned duplicate left behind by the old
+            // writer. Expiring needs the Partitioned attribute to match, or the
+            // browser treats it as a different cookie and leaves the stale copy
+            // in place — which is the jam an affected member is stuck in.
+            if (!isLocalhost) {
+              redirectResponse.cookies.set(cookie.name, '', {
+                ...cookieOpts,
+                partitioned: true,
+              });
+            }
           }
         });
         return redirectResponse;

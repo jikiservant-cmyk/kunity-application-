@@ -279,7 +279,11 @@ export async function POST(req: Request) {
     // account (or make a deposit) for any amount, e.g. UGX 1.
     const MEMBER_MIN_AMOUNTS: Record<string, number> = {
       account_activation: 5000,
-      deposit: 2000,
+      // A flat 1,000 for every member money-in path. This was 2,000, which
+      // silently refused a genuine small deposit while the UI offered the
+      // member nothing to explain it.
+      deposit: 1000,
+      loan_repayment: 1000,
     };
     if (isMemberCaller && numericAmount < (MEMBER_MIN_AMOUNTS[requestedType] ?? 0)) {
       return NextResponse.json(

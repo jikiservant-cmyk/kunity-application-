@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
+import InlineNotice from '@/components/InlineNotice';
 import ProductsSettings from './ProductsSettings';
 import WithdrawalSettings from './WithdrawalSettings';
 import AdminOverview, { type AdminConsoleTab } from './AdminOverview';
@@ -102,6 +103,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const [joinCode, setJoinCode] = useState('');
   const [joinLink, setJoinLink] = useState('');
   const [joinCodeBusy, setJoinCodeBusy] = useState(false);
+  const [confirmJoinRotation, setConfirmJoinRotation] = useState(false);
 
   // Tenant-Scoped Metrics
   const [stats, setStats] = useState({
@@ -127,6 +129,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const [members, setMembers] = useState<any[]>([]);
   const [pendingLoans, setPendingLoans] = useState<any[]>([]);
   const [allLoans, setAllLoans] = useState<any[]>([]);
+  const [confirmDisburseId, setConfirmDisburseId] = useState<string | null>(null);
   const [savingsProducts, setSavingsProducts] = useState<any[]>([]);
   const [recentTransactions, setRecentTransactions] = useState<any[]>([]);
   const [smsBalance, setSmsBalance] = useState(0);
@@ -154,6 +157,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
   // Buy SMS State
   const [showBuyModal, setShowBuyModal] = useState(false);
+  const [buyError, setBuyError] = useState('');
   const [buyAmount, setBuyAmount] = useState('25000');
   const [momoNumber, setMomoNumber] = useState('');
   const [isProcessingBuy, setIsProcessingBuy] = useState(false);
@@ -370,7 +374,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   };
 
   // Loan Underwriting Action Handler
-  const handleLoanAction = async (loanId: string, status: 'approved' | 'rejected', memberId: string, amount: number) => {
+  const handleLoanAction = async (loanId: string, status: 'approved' | 'rejected' | 'disbursed', memberId: string, amount: number) => {
     try {
       setProcessingLoanId(loanId);
       const { data: { session } } = await supabase.auth.getSession();
@@ -391,7 +395,8 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
       const data = await res.json();
       if (res.ok && data.success) {
-        setToastMessage({ type: 'success', text: `Loan request was successfully ${status}` });
+        setConfirmDisburseId(null);
+        setToastMessage({ type: 'success', text: data.message || `Loan request was successfully ${status}` });
         await fetchAdminData();
       } else {
         setToastMessage({ type: 'error', text: data.error || 'Loan action failed' });
@@ -480,6 +485,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   // Buy SMS Bundle Handler — mirrors the member portal checkout:
   // sheet → PIN overlay (pending) → success / failed, no toast-and-close.
   const openBuySheet = (amount?: number) => {
+    setBuyError('');
     if (typeof amount === 'number') setBuyAmount(String(amount));
     setShowBuyModal(true);
   };
@@ -487,31 +493,54 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const closeBuySheet = () => {
     if (isProcessingBuy) return;
     setShowBuyModal(false);
+    setBuyError('');
   };
 
   const handleBuySms = async () => {
+    setBuyError('');
     if (buyQuote === null || parsedBuyAmount === null) {
-      alert(buyBounds
+      setBuyError(buyBounds
         ? `Enter an amount between ${UGX(buyBounds.min)} and ${UGX(buyBounds.max)}.`
         : 'SMS pricing is unavailable right now. Please contact support.');
       return;
     }
 
     if (!momoNumber.trim()) {
-      alert('Please provide a phone number');
+      setBuyError('Please provide a phone number');
       return;
     }
     if (!isValidMomo(momoNumber)) {
-      alert('Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.');
+      setBuyError('Phone number must be exactly 10 digits starting with 0 (e.g. 0772123456) for Ugandan networks.');
       return;
     }
 
     setIsProcessingBuy(true);
 
+    // Show the waiting screen NOW, not after the network round trip.
+    //
+    // This is the whole difference between "the app hangs on the form" and "the
+    // app is visibly working". The topup request can take several seconds (it
+    // calls NaJiki synchronously), and until the response arrived this sheet
+    // stayed on screen with only a disabled button — so a purchase that had
+    // already moved money and credited the wallet looked like it had done
+    // nothing. The purchase was fine; only the feedback was missing.
+    //
+    // The overlay is replaced or dismissed once the response lands, so this is a
+    // pending state, never a claim that it succeeded.
+    setShowBuyModal(false);
+    setTopupPrompt({
+      credits: buyQuote.credits,
+      price: buyQuote.amount,
+      phone: momoNumber.trim(),
+      status: 'pending',
+    });
+
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) {
-        alert('Your session has expired. Please log in again.');
+        setToastMessage({ type: 'error', text: 'Your session has expired. Please log in again.' });
+        // Do not leave a "confirm on your phone" screen up when nothing was sent.
+        setTopupPrompt(null);
         return;
       }
 
@@ -543,10 +572,24 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         setMomoNumber('');
         void waitForTopupConfirmation(session.access_token, data.intentId || data.intent?.id);
       } else {
-        alert(data.error || 'Mobile money prompt failed');
+        // Same surface as the success/heartbeat states: the overlay the admin is
+        // already looking at, rather than a browser alert on top of it.
+        setTopupPrompt({
+          credits: buyQuote.credits,
+          price: buyQuote.amount,
+          phone: momoNumber.trim(),
+          status: 'failed',
+          message: data.error || 'Mobile money prompt failed',
+        });
       }
     } catch (err: any) {
-      alert('Error: ' + err.message);
+      setTopupPrompt({
+        credits: buyQuote.credits,
+        price: buyQuote.amount,
+        phone: momoNumber.trim(),
+        status: 'failed',
+        message: err?.message ? String(err.message) : 'The purchase could not be started.',
+      });
     } finally {
       setIsProcessingBuy(false);
     }
@@ -662,7 +705,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
                   alignItems: 'center', justifyContent: 'center',
                   border: '2px solid #F97316'
                 }}>
-                  <Phone size={44} color="#F97316" className="animate-bounce" />
+                  <Phone size={44} color="#F97316" />
                 </div>
               </div>
 
@@ -682,7 +725,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
                   <span style={{ fontSize: 13, fontWeight: 600, color: '#1C1917' }}>Payment request dispatched</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, textAlign: 'left' }}>
-                  <Loader2 size={16} className="animate-spin" style={{ color: '#F97316' }} />
+                  <Loader2 size={16} style={{ color: '#F97316', animation: 'kunitySmsSpin 1s linear infinite' }} />
                   <span style={{ fontSize: 13, fontWeight: 600, color: '#F97316' }}>Waiting for SIM PIN authentication...</span>
                 </div>
               </div>
@@ -847,7 +890,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
     return (
       <div style={{ minHeight: '100vh', backgroundColor: T.bg, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
         <div style={{ width: 54, height: 54, borderRadius: 20, background: `linear-gradient(135deg, ${T.cDeep} 0%, ${T.cMid} 100%)`, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: `0 8px 24px ${T.cMid}40` }}>
-          <Building2 size={28} color="white" className="animate-pulse" />
+          <Building2 size={28} color="white" />
         </div>
         <div style={{ textAlign: 'center' }}>
           <p style={{ fontFamily: 'var(--font-display), sans-serif', fontWeight: 800, fontSize: 18, color: T.text, margin: 0 }}>
@@ -917,7 +960,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
               title="Refresh live tenant data"
               aria-label="Refresh dashboard data"
             >
-              <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
+              <RefreshCw size={16} style={refreshing ? { animation: 'kunitySmsSpin 1s linear infinite' } : undefined} />
             </button>
             <button
               type="button"
@@ -1353,20 +1396,20 @@ New members become active automatically when they pay the activation fee. Declin
               <div>
                 <h3 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 900, color: T.text, margin: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
                   <CreditCard size={22} color={T.cMid} />
-                  <span>Pending Credit Underwriting</span>
+                  <span>Loan applications</span>
                 </h3>
                 <p style={{ fontSize: 12, color: T.sub, marginTop: 4, margin: 0 }}>
-                  Review micro-credit applications and authorize capital disbursements
+                  Review applications first. Approved loans are disbursed in a separate step.
                 </p>
               </div>
               <span style={{ fontSize: 12, fontWeight: 800, color: T.blue, backgroundColor: T.blueLt, padding: '4px 12px', borderRadius: 99 }}>
-                {pendingLoans.length} Request{pendingLoans.length !== 1 ? 's' : ''}
+                {pendingLoans.length} pending · {allLoans.filter((l: any) => l.status === 'approved').length} approved
               </span>
             </div>
 
-            {pendingLoans.length > 0 ? (
+            {(pendingLoans.length > 0 || allLoans.some((l: any) => l.status === 'approved')) ? (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 18 }}>
-                {pendingLoans.map((loan) => (
+                {[...pendingLoans, ...allLoans.filter((l: any) => l.status === 'approved')].map((loan) => (
                   <div key={loan.id} style={{
                     backgroundColor: T.card, borderRadius: 22, padding: 22,
                     border: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 16
@@ -1380,7 +1423,7 @@ New members become active automatically when they pay the activation fee. Declin
                           <span style={{ fontSize: 11, color: T.sub }}>Phone: {loan.members?.phone || 'N/A'}</span>
                         </div>
                         <span style={{ fontSize: 10, fontWeight: 800, padding: '3px 8px', borderRadius: 6, backgroundColor: 'rgba(22,119,255,0.1)', color: T.cMid }}>
-                          Pending
+                          {loan.status === 'approved' ? 'Approved · not disbursed' : 'Pending review'}
                         </span>
                       </div>
 
@@ -1392,37 +1435,33 @@ New members become active automatically when they pay the activation fee. Declin
                           </strong>
                         </div>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: T.sub, marginTop: 8 }}>
-                          <span>Duration: {loan.duration_months || 3} Months</span>
-                          <span>Interest: {loan.interest_rate || 5}%</span>
+                          <span>Duration: {loan.term_months != null && Number(loan.term_months) > 0 ? `${loan.term_months} months` : 'Not set'}</span>
+                          <span>Interest: {loan.interest_rate != null ? `${loan.interest_rate}%` : 'Not set'}</span>
                         </div>
                       </div>
                     </div>
 
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingTop: 10, borderTop: `1px solid ${T.border}` }}>
-                      <button
-                        onClick={() => handleLoanAction(loan.id, 'rejected', loan.member_id, parseFloat(loan.principal))}
-                        disabled={processingLoanId === loan.id}
-                        style={{
-                          padding: '10px', borderRadius: 12,
-                          backgroundColor: '#FAF9F6', border: `1px solid ${T.border}`,
-                          color: T.red, fontWeight: 800, fontSize: 13, cursor: 'pointer'
-                        }}
-                      >
-                        Decline
-                      </button>
-                      <button
-                        onClick={() => handleLoanAction(loan.id, 'approved', loan.member_id, parseFloat(loan.principal))}
-                        disabled={processingLoanId === loan.id}
-                        style={{
-                          padding: '10px', borderRadius: 12,
-                          backgroundColor: T.green, border: 'none',
-                          color: 'white', fontWeight: 800, fontSize: 13, cursor: 'pointer',
-                          boxShadow: `0 4px 12px ${T.green}30`
-                        }}
-                      >
-                        {processingLoanId === loan.id ? 'Disbursing...' : 'Disburse Capital'}
-                      </button>
-                    </div>
+                    {(loan.term_months == null || Number(loan.term_months) <= 0) && (
+                      <p role="alert" style={{ margin: 0, fontSize: 12, lineHeight: 1.5, color: T.red }}>
+                        This application has no repayment term. It cannot be disbursed until its terms are reviewed and corrected through an authorized process. Changing the product does not change this application.
+                      </p>
+                    )}
+                    {loan.status === 'pending' ? (
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingTop: 10, borderTop: `1px solid ${T.border}` }}>
+                        <button type="button" onClick={() => handleLoanAction(loan.id, 'rejected', loan.member_id, parseFloat(loan.principal))} disabled={processingLoanId === loan.id} style={{ padding: 10, borderRadius: 12, background: '#FAF9F6', border: `1px solid ${T.border}`, color: T.red, fontWeight: 800, cursor: 'pointer' }}>Decline</button>
+                        <button type="button" onClick={() => handleLoanAction(loan.id, 'approved', loan.member_id, parseFloat(loan.principal))} disabled={processingLoanId === loan.id || loan.term_months == null || Number(loan.term_months) <= 0} style={{ padding: 10, borderRadius: 12, background: T.green, border: 'none', color: 'white', fontWeight: 800, cursor: 'pointer' }}>{processingLoanId === loan.id ? 'Processing…' : 'Approve'}</button>
+                      </div>
+                    ) : confirmDisburseId === loan.id ? (
+                      <div role="group" aria-label="Confirm loan disbursement" style={{ padding: 14, borderRadius: 12, background: T.cardWarm, border: `1px solid ${T.border}` }}>
+                        <p style={{ margin: '0 0 12px', color: T.text, fontSize: 13, lineHeight: 1.5 }}>Credit {UGX(loan.principal)} to this member’s account? This moves money.</p>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <button type="button" disabled={processingLoanId === loan.id} onClick={() => handleLoanAction(loan.id, 'disbursed', loan.member_id, parseFloat(loan.principal))} style={{ padding: '10px 14px', borderRadius: 10, border: 0, background: T.green, color: 'white', fontWeight: 800, cursor: 'pointer' }}>{processingLoanId === loan.id ? 'Disbursing…' : 'Confirm disbursement'}</button>
+                          <button type="button" disabled={processingLoanId === loan.id} onClick={() => setConfirmDisburseId(null)} style={{ padding: '10px 14px', borderRadius: 10, border: `1px solid ${T.border}`, background: 'white', color: T.text, fontWeight: 800, cursor: 'pointer' }}>Cancel</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button type="button" disabled={processingLoanId === loan.id || loan.term_months == null || Number(loan.term_months) <= 0} onClick={() => setConfirmDisburseId(loan.id)} style={{ padding: 10, borderRadius: 12, background: T.green, border: 'none', color: 'white', fontWeight: 800, cursor: 'pointer' }}>Disburse to member account</button>
+                    )}
 
                   </div>
                 ))}
@@ -1431,10 +1470,10 @@ New members become active automatically when they pay the activation fee. Declin
               <div style={{ backgroundColor: T.card, borderRadius: 24, padding: 48, textAlign: 'center', border: `1px solid ${T.border}` }}>
                 <CheckCircle2 size={36} color={T.green} style={{ margin: '0 auto 12px' }} />
                 <h4 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 800, color: T.text, margin: 0 }}>
-                  No Pending Loan Applications
+                  No loans awaiting action
                 </h4>
                 <p style={{ fontSize: 13, color: T.sub, marginTop: 4, margin: 0 }}>
-                  All credit requests for this cooperative have been processed.
+                  There are no applications to review or approved loans awaiting disbursement.
                 </p>
               </div>
             )}
@@ -1534,7 +1573,7 @@ New members become active automatically when they pay the activation fee. Declin
                     }}
                   >
                     {exportingReport === key
-                      ? <Loader2 size={15} className="animate-spin" />
+                      ? <Loader2 size={15} style={{ animation: 'kunitySmsSpin 1s linear infinite' }} />
                       : <Download size={15} />}
                     {exportingReport === key ? 'Preparing…' : 'Download CSV'}
                   </button>
@@ -1604,14 +1643,20 @@ New members become active automatically when they pay the activation fee. Declin
                 <button onClick={copyJoinLink} disabled={!joinLink || joinCodeBusy} style={{ padding: '10px 16px', borderRadius: 12, border: 'none', background: T.cMid, color: '#fff', fontWeight: 800, cursor: joinLink ? 'pointer' : 'not-allowed', opacity: joinLink ? 1 : 0.5 }}>
                   Copy link
                 </button>
-                <button onClick={() => {
-                  if (window.confirm('Create a new join link? The current link will stop working immediately.')) {
-                    loadJoinCode('regenerate');
-                  }
-                }} disabled={!joinLink || joinCodeBusy} style={{ padding: '10px 16px', borderRadius: 12, border: `1px solid ${T.border}`, background: '#fff', color: T.text, fontWeight: 800, cursor: joinLink ? 'pointer' : 'not-allowed' }}>
+                <button type="button" onClick={() => setConfirmJoinRotation(true)} disabled={!joinLink || joinCodeBusy || confirmJoinRotation} style={{ padding: '10px 16px', borderRadius: 12, border: `1px solid ${T.border}`, background: '#fff', color: T.text, fontWeight: 800, cursor: joinLink ? 'pointer' : 'not-allowed' }}>
                   Regenerate
                 </button>
               </div>
+              {confirmJoinRotation && (
+                <div role="group" aria-labelledby="rotate-join-link-title" style={{ padding: '16px', borderRadius: 14, background: '#fff7ed', border: '1px solid #fed7aa' }}>
+                  <strong id="rotate-join-link-title" style={{ color: T.text, fontSize: 14 }}>Create a new join link?</strong>
+                  <p style={{ color: T.sub, fontSize: 13, lineHeight: 1.5, margin: '5px 0 12px' }}>The current link will stop working immediately. Members already registered won’t be affected.</p>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    <button type="button" disabled={joinCodeBusy} onClick={() => { setConfirmJoinRotation(false); void loadJoinCode('regenerate'); }} style={{ padding: '10px 16px', border: 0, borderRadius: 10, background: T.cMid, color: '#fff', fontWeight: 800, cursor: 'pointer' }}>Yes, create new link</button>
+                    <button type="button" onClick={() => setConfirmJoinRotation(false)} style={{ padding: '10px 16px', border: `1px solid ${T.border}`, borderRadius: 10, background: '#fff', color: T.text, fontWeight: 800, cursor: 'pointer' }}>Keep current link</button>
+                  </div>
+                </div>
+              )}
               {joinCode && <span style={{ fontSize: 11, color: T.ghost }}>Join code: {joinCode}</span>}
             </div>
 
@@ -1771,7 +1816,7 @@ New members become active automatically when they pay the activation fee. Declin
             background: '#F3E8D5', width: '100%', maxWidth: 400,
             borderTopLeftRadius: 36, borderTopRightRadius: 36,
             padding: '36px 28px 24px', animation: 'kunitySmsSheetUp 0.3s ease-out',
-            display: 'flex', flexDirection: 'column',
+            display: 'flex', flexDirection: 'column', maxHeight: '90dvh', overflowY: 'auto',
             boxShadow: '0 -10px 40px rgba(0,0,0,0.2)'
           }}>
             <div style={{ textAlign: 'center', marginBottom: 28, position: 'relative' }}>
@@ -1794,6 +1839,7 @@ New members become active automatically when they pay the activation fee. Declin
               onSubmit={(e) => { e.preventDefault(); handleBuySms(); }}
               style={{ display: 'flex', flexDirection: 'column', gap: 20 }}
             >
+              {buyError && <InlineNotice message={buyError} onDismiss={() => setBuyError('')} />}
               <div>
                 <label style={{ fontSize: 11, fontWeight: 800, color: '#A5927D', letterSpacing: '0.05em', marginBottom: 8, display: 'block', textTransform: 'uppercase' }}>
                   Mobile Money Number
@@ -1894,6 +1940,10 @@ New members become active automatically when they pay the activation fee. Declin
         @keyframes kunitySmsSheetUp {
           from { transform: translateY(100%); }
           to { transform: translateY(0); }
+        }
+        @keyframes kunitySmsSpin {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
         }
         @keyframes kunitySmsPulse {
           0% { transform: scale(0.9); opacity: 0.8; }

@@ -65,7 +65,7 @@ check('the settings tab no longer mentions issuing or seeing a key', () => {
   const settings = console_.slice(console_.indexOf("TAB 6: TENANT CONFIGURATION"), console_.indexOf('MODAL: MEMBER FULL DOSSIER'));
   assert.ok(settings.length > 200, 'settings tab slice not found');
   assert.doesNotMatch(settings, /api key/i);
-  assert.doesNotMatch(settings, /rotate/i);
+  assert.doesNotMatch(settings, /rotate.{0,30}(?:api|key)|(?:api|key).{0,30}rotate/i); // Join-link rotation is unrelated to API keys.
 });
 
 // ── 2. Admin data endpoint: no key, not even a presence flag ─────────────────

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">SaccoOs community mark</title>
+  <rect width="512" height="512" rx="122" fill="#743d2b"/>
+  <circle cx="256" cy="173" r="28" fill="#efc780"/>
+  <circle cx="161" cy="207" r="23" fill="#f8f0e3"/>
+  <circle cx="351" cy="207" r="23" fill="#f8f0e3"/>
+  <path d="M132 278c0 70 54 120 124 120s124-50 124-120" fill="none" stroke="#f8f0e3" stroke-width="32" stroke-linecap="round"/>
+  <path d="M198 265c12 33 31 49 58 49s46-16 58-49" fill="none" stroke="#efc780" stroke-width="29" stroke-linecap="round"/>
+</svg>

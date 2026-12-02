@@ -12,11 +12,11 @@
  * Its existence (with a fetch handler) plus the manifest satisfies the
  * browser's installability criteria.
  */
-const CACHE = 'kunity-shell-v1';
+const CACHE = 'kunity-shell-v2';
 const PRECACHE = [
   '/manifest.webmanifest',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
+  '/icons/icon-192.png?v=2',
+  '/icons/icon-512.png?v=2',
 ];
 
 self.addEventListener('install', (event) => {
