@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeNajikiBaseUrl, resolveNajikiBaseUrl } from '@/lib/najiki-url';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
+import { isKunityPlaceholderReference } from '@/lib/payments/reference-shape';
 
 /**
  * Replay the completion NaJiki would have delivered, using the values we already
@@ -156,6 +157,31 @@ export async function GET(
     }
     if (dbStatus === 'failed') {
       return NextResponse.json({ status: 'failed', source: 'ledger' });
+    }
+
+    // ---- Do not ask NaJiki about a reference it never issued ----------------
+    //
+    // Some rows carry a Kunity-generated placeholder rather than a provider
+    // reference (SACCO-DEP-…, KUNITY-DEP-…, SACCO-ACC-…). Those were created
+    // against a different provider, or never reached NaJiki at all.
+    //
+    // Forwarding one of those upstream asked NaJiki about a reference it has
+    // never heard of, on every poll, and the browser gave up waiting — the
+    // `499`s in the function log were this, not a slow provider.
+    //
+    // The row stays pending; only the pointless upstream call is skipped.
+    if (isKunityPlaceholderReference(intentId)) {
+      console.warn(
+        `[payments/status] ${intentId} is a Kunity placeholder, not a NaJiki reference; ` +
+          `not forwarding it upstream`
+      );
+      return NextResponse.json({
+        status: 'processing',
+        source: 'ledger',
+        note:
+          'This payment has no provider reference with NaJiki, so its status cannot be ' +
+          'confirmed automatically. It stays pending until reconciled manually.',
+      });
     }
 
     const apiUrl = resolveNajikiBaseUrl();

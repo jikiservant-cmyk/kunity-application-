@@ -44,10 +44,31 @@ export const DEPOSIT_RECONCILE_AFTER_MS = 5 * 60 * 1000;
 /** Give up asking after this long, and alert instead. */
 export const DEPOSIT_ABANDON_AFTER_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Stop polling a reference the provider no longer knows about.
+ *
+ * Production had 19 pending rows whose references NaJiki reports as `failed`,
+ * the oldest from 2026-07-04. Asking again every five minutes for months costs a
+ * provider call each time and tells us nothing new.
+ *
+ * Seven days is deliberately generous: a mobile-money payment is settled or
+ * dead well inside a week, and this only stops the *polling*. The row keeps its
+ * status and is surfaced for a human, never silently rewritten.
+ */
+export const DEPOSIT_REFERENCE_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Alert on an aged-out deposit once per this window, not once per tick.
+ *
+ * A warning every minute for an unrecoverable row trains operators to ignore the
+ * alerts that matter.
+ */
+export const DEPOSIT_STALE_ALERT_EVERY_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface DepositReconcileOutcome {
   requestId: string;
   reference: string | null;
-  outcome: 'settled' | 'still_pending' | 'mismatch' | 'abandoned' | 'skipped' | 'retry';
+  outcome: 'settled' | 'still_pending' | 'mismatch' | 'abandoned' | 'skipped' | 'retry' | 'stale';
   message: string;
 }
 
@@ -173,34 +194,74 @@ export async function reconcilePendingDeposits(
   }
   if (!rows?.length) return [];
 
-  const cutoffMs = Date.now() - olderThanMs;
-  const candidates = (rows as any[])
+  const now = Date.now();
+  const cutoffMs = now - olderThanMs;
+  const staleBeforeMs = now - DEPOSIT_REFERENCE_STALE_AFTER_MS;
+
+  const aged = (rows as any[]).filter((row) => {
+    const created = Date.parse(row.created_at);
+    // An unparseable timestamp is not a reason to skip money: treat it as old
+    // enough to look at, which is the safe direction.
+    return !Number.isFinite(created) || created <= cutoffMs;
+  });
+
+  // Old enough to have died. Still pending means the provider never gave a
+  // terminal answer that reached us; polling it again changes nothing.
+  const stale = aged.filter((row) => {
+    const created = Date.parse(row.created_at);
+    return Number.isFinite(created) && created < staleBeforeMs;
+  });
+
+  const candidates = aged
     .filter((row) => {
       const created = Date.parse(row.created_at);
-      // An unparseable timestamp is not a reason to skip money: treat it as old
-      // enough to look at, which is the safe direction.
-      return !Number.isFinite(created) || created <= cutoffMs;
+      return !Number.isFinite(created) || created >= staleBeforeMs;
     })
     .slice(0, max);
 
-  if (candidates.length === 0) return [];
+  const staleOutcomes: DepositReconcileOutcome[] = stale.map((row) => ({
+    requestId: row.id,
+    reference: row.internal_reference ?? null,
+    outcome: 'stale' as const,
+    message: `reference older than ${Math.round(
+      DEPOSIT_REFERENCE_STALE_AFTER_MS / 86_400_000
+    )} days and still pending; no longer polled, needs a human`,
+  }));
 
-  // Resolve the tenant once per organization, not once per row.
+  if (candidates.length === 0) return staleOutcomes;
+
+  // Resolve the tenant once per organization, but never bail out on all rows
+  // because of it.
+  //
+  // An earlier version returned `skipped` for every candidate when the lookup
+  // failed. That is correct about the failure and terrible about the money: one
+  // misconfigured org silently hides every stuck deposit it owns. Each row now
+  // carries its own skip reason so the tick can report a count instead of
+  // swallowing it.
   const tenant = await resolveNajikiTenantCode(db, organizationId);
+
+  const outcomes: DepositReconcileOutcome[] = [];
+
   if (!tenant.ok || !tenant.tenantCode) {
+    const reason = tenant.error ?? 'no tenant code resolved';
     console.error(
-      `[deposit-reconcile] org=${organizationId} cannot resolve a NaJiki tenant code ` +
-        `(${tenant.error ?? 'none'}); skipping ${candidates.length} pending deposit(s)`
+      `[deposit-reconcile] org=${organizationId} has no usable NaJiki tenant code ` +
+        `(${reason}); ${candidates.length} pending deposit(s) cannot be checked`
     );
+    await raiseAlert({
+      severity: 'warning',
+      code: 'deposit_tenant_unresolved',
+      message:
+        'A SACCO has pending deposits that cannot be reconciled because no NaJiki tenant code resolves. Those deposits will stay pending.',
+      details: { organizationId, pending_deposits: candidates.length, error: reason },
+    });
     return candidates.map((row: any) => ({
       requestId: row.id,
       reference: row.internal_reference,
       outcome: 'skipped' as const,
-      message: 'No NaJiki tenant code for this organization; cannot reconcile.',
+      message: `No NaJiki tenant code for this organization (${reason}); cannot reconcile.`,
     }));
   }
-
-  const outcomes: DepositReconcileOutcome[] = [];
 
   for (const row of candidates as any[]) {
     const reference = String(row.internal_reference);
@@ -302,6 +363,32 @@ export async function reconcilePendingDeposits(
         continue;
       }
 
+      // ---- DID THE LEDGER ACTUALLY MOVE? ------------------------------------
+      //
+      // process_najiki_webhook is idempotent: when the row is already settled it
+      // answers "Already processed" instead of crediting again. That answer has
+      // no `success` field, so `data.success === false` is false for BOTH
+      // "just settled" and "was already settled".
+      //
+      // Treating both as a fresh settlement sent the member a receipt for money
+      // that was credited long ago. Only `journal_entry_id` in this response
+      // proves THIS call wrote the entry.
+      const journalEntryId = data?.journal_entry_id ?? null;
+      const alreadyProcessed = String(data?.message ?? '').toLowerCase().includes('already processed');
+      const settledNow = journalEntryId !== null && !alreadyProcessed;
+
+      if (!settledNow) {
+        outcomes.push({
+          requestId: row.id,
+          reference,
+          outcome: 'skipped',
+          message: alreadyProcessed
+            ? 'ledger reports this deposit was already settled'
+            : 'ledger returned no journal entry; nothing credited',
+        });
+        continue;
+      }
+
       // A recovery may race the webhook; send the same receipt it would have.
       try {
         const { notifySettledPayment } = await import('../money-notifications');
@@ -312,7 +399,9 @@ export async function reconcilePendingDeposits(
         );
       }
 
-      console.log(`[deposit-reconcile] SETTLED request=${row.id} ref=${reference} amount=${expected}`);
+      console.log(
+        `[deposit-reconcile] SETTLED request=${row.id} ref=${reference} amount=${expected} entry=${journalEntryId}`
+      );
       outcomes.push({
         requestId: row.id,
         reference,
@@ -388,6 +477,23 @@ export async function reconcilePendingDeposits(
       outcome: 'still_pending',
       message: `provider state "${state || 'unknown'}"`,
     });
+  }
+
+  if (staleOutcomes.length > 0) {
+    console.warn(
+      `[deposit-reconcile] org=${organizationId} has ${staleOutcomes.length} reference(s) too old to ` +
+        `poll; they stay pending and need a human decision`
+    );
+    // One alert per organization per run, not one per row.
+    await raiseAlert({
+      severity: 'warning',
+      code: 'deposits_stale_references',
+      message:
+        'Pending deposits older than the polling window are no longer checked automatically. ' +
+        'Each needs a manual decision against the provider.',
+      details: { organizationId, count: staleOutcomes.length, request_ids: staleOutcomes.map((o) => o.requestId) },
+    });
+    outcomes.push(...staleOutcomes);
   }
 
   return outcomes;

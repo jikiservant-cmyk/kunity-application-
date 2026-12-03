@@ -167,6 +167,21 @@ async function runDeposits(db: any): Promise<StageResult> {
     }
   }
 
+  // `skipped` and `stale` are reported, not swallowed.
+  //
+  // The first version counted only settled/still_pending/mismatch/abandoned, so
+  // 19 deposits that could not be checked produced a response indistinguishable
+  // from a quiet, healthy run. A stage that silently does nothing is worse than
+  // one that fails loudly.
+  const skipped = outcomes.filter((o) => o.outcome === 'skipped');
+  const stale = outcomes.filter((o) => o.outcome === 'stale');
+  if (skipped.length > 0) {
+    console.warn(
+      `[cron tick] ${skipped.length} pending deposit(s) could not be checked: ` +
+        skipped.map((o) => `${o.requestId}: ${o.message}`).join(' | ').slice(0, 500)
+    );
+  }
+
   return {
     ok: true,
     organizations: orgIds.length,
@@ -175,6 +190,9 @@ async function runDeposits(db: any): Promise<StageResult> {
     still_pending: outcomes.filter((o) => o.outcome === 'still_pending').length,
     mismatched: outcomes.filter((o) => o.outcome === 'mismatch').length,
     abandoned: outcomes.filter((o) => o.outcome === 'abandoned').length,
+    skipped: skipped.length,
+    stale: stale.length,
+    needs_attention: skipped.length + stale.length,
     errors: outcomes.filter((o) => o.outcome === 'error').length,
   };
 }

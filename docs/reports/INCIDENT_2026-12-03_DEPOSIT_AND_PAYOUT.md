@@ -564,3 +564,94 @@ its own isolated stage. Rules it enforces:
 - The 57 historical pending deposits will begin reconciling on the next tick
   after deploy. Review the `[deposit-reconcile]` log lines rather than assuming
   they all settle.
+
+---
+
+# Addendum 5, 2026-12-03 21:45 — the reconciler ran, and exposed three bugs in itself
+
+The deploy landed and the reconciler immediately started working. Successes in
+the first minutes, all from the July backlog:
+
+| Reference | Amount | Created | Settled |
+|---|---|---|---|
+| `KUNITY-ACC-2E9BB35D` | 5,000 | 2026-07-04 | 18:40 |
+| `KUNITY-DEP-3D5B288A` | 2,000 | 2026-07-07 | 18:44 |
+| `KUNITY-DEP-428125BF` | 2,000 | 2026-07-08 | 18:46 |
+
+36 rows were updated after the merge. It was also **closing** rows — marking
+`failed` those NaJiki reported as failed.
+
+Five other rows it exercised were `KUNITY-DEP-…`, and those are why the
+`SACCO-…` backlog is diagnostic.
+
+## Finding A — every still-pending row is a SACCO- placeholder
+
+```
+status    prefix    count
+pending   SACCO      14
+pending   KUNITY      6
+pending   najiki_…    1
+```
+
+Every row that settled or closed was `KUNITY-…` (a real NaJiki reference). Every
+row still pending is `SACCO-…`. Those are **Kunity-generated placeholders** from
+an older provider path — they were never issued by NaJiki, so NaJiki cannot
+answer for them.
+
+The project's own audit (`AUDIT_2026-11-30.md`) records the cause: every tenant's
+`default_provider_id` pointed at **LivePay**, and `SACCO-DEP-1C1BD0ED` failed with
+*"LivePay network error: Static IP proxy CONNECT failed (HTTP/1.1 402)"*. Those
+deposits never reached a provider that could confirm them.
+
+## Finding B — the 499s were our own pointless round-trip
+
+`/api/payments/[intentId]` forwarded whatever reference it was given to
+`GET <najiki>/api/payments/<id>`. For a `SACCO-…` placeholder that asks NaJiki
+about a reference it has never issued — a request that cannot succeed — and the
+member's payment screen repeats it every three seconds. The `499`s were the
+browser timing out that loop.
+
+Fixed with `lib/payments/reference-shape.ts`: a placeholder short-circuits to the
+ledger's own answer and never goes upstream.
+
+## Finding C — a second receipt for an old settlement (money-visible)
+
+`process_najiki_webhook` is idempotent. When the row is already settled it returns
+`{"message":"Already processed", "journal_entry_id": …}` — **with no `success`
+field.** My check was `data.success === false`, which is false for both "just
+settled" and "was already settled", so both took the success path and the member
+was sent a receipt for money credited months earlier.
+
+Now only a response carrying a `journal_entry_id` without "Already processed"
+counts as a fresh settlement. Verified by sabotage: restoring the old check fails
+2 tests.
+
+## Other corrections
+
+- **A tenant-lookup failure no longer hides every row.** It returned `skipped`
+  for each candidate and the tick counted none of them, so 19 unchecked deposits
+  produced a response identical to a quiet healthy run. Skip reasons are now
+  counted, logged and alerted.
+- **Dead references are no longer polled forever.** Pending rows older than 7 days
+  are reported as `stale` and stop costing a provider call; the row keeps its
+  status and is surfaced for a human rather than silently rewritten.
+- **The 24 h alert can no longer fire every minute.**
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-reconciler-tests.mjs` | **14/14** (2 fail with the old settle check restored) |
+| `payment-reference-shape-tests.mjs` | 7/7 |
+| `tsc --noEmit` / `eslint` | 0 / 0 |
+| Full suite | **77 passed, 0 failed, 21 skipped, 1 known** |
+
+## Still outstanding
+
+- **The 19 `SACCO-…` pending rows cannot be settled automatically.** Their
+  provider is LivePay and the money may never have been captured. Each needs a
+  decision against the LivePay/NaJiki records, not a code change.
+- The 5,000 UGX deposit `e14b8abe` (17:25, `SACCO-DEP-3CF02547`) is one of them.
+- Cron 401s were still present at 21:45, eight minutes after the merge. The
+  `[cron tick] rejected (…)` log line distinguishes "not deployed yet" from
+  "`CRON_SECRET` missing in the Netlify runtime".
