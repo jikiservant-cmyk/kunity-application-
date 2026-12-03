@@ -15,9 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pin the toolchain to what the project actually runs. Node 22 here, not
+      # 20: the local/agent environment is 22 and the suite is verified there,
+      # so CI and the developer machine should agree. A version skew between
+      # them is how a suite "passes locally" and fails only on CI with no
+      # reproduction.
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       # npm ci, not npm install: a lockfile that does not match package.json
       # should fail the build rather than silently resolve to something else.

@@ -25,6 +25,7 @@
 
 import { readdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -79,22 +80,72 @@ function run(file) {
     const child = spawn(process.execPath, [path.join(testDir, file)], {
       cwd: root,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NODE_ENV: 'test' },
+      env: { ...process.env, NODE_ENV: 'test', NODE_OPTIONS: process.env.NODE_OPTIONS || NODE_OPTIONS },
     });
+    // The suite caps output; without this a chatty failing test can grow `out`
+    // until the runner itself runs out of memory.
+    const MAX_CAPTURE = 256 * 1024;
     let out = '';
-    child.stdout.on('data', (d) => (out += d));
-    child.stderr.on('data', (d) => (out += d));
+    const capture = (d) => {
+      if (out.length < MAX_CAPTURE) out += d.toString().slice(0, MAX_CAPTURE - out.length);
+    };
+    child.stdout.on('data', capture);
+    child.stderr.on('data', capture);
     const timer = setTimeout(() => child.kill('SIGKILL'), TIMEOUT_MS);
+    const timedOut = { value: false };
+    timer.unref?.();
     child.on('close', (code) => {
       clearTimeout(timer);
       resolve({ file, ok: code === 0, code, out });
     });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve({ file, ok: false, code: -1, out });
+    });
   });
+}
+
+/**
+ * Memory the box actually has, in MB. Many suites boot PGlite, which is WASM and
+ * does NOT return its heap to the OS on close() (see the note in
+ * payment-ledger-recovery-adversarial-tests.mjs). Each engine can hold on the
+ * order of 240 MB, so running every suite at once asks for ~9 GB.
+ *
+ * On a 4 GB machine that is an OOM kill, and an OOM kill surfaces as a failed
+ * suite with no usable message — which is exactly how a green local run and a
+ * red CI run can disagree about code that is identical.
+ */
+function totalMemoryMB() {
+  try {
+    return Math.floor(os.totalmem() / (1024 * 1024));
+  } catch {
+    return 1024;
+  }
 }
 
 const files = readdirSync(testDir)
   .filter((f) => f.endsWith('.mjs') && !f.startsWith('.'))
   .sort();
+
+// SERIAL BY NECESSITY, not by preference.
+//
+// 1. Several suites boot `next dev`. member-page-load-live-tests.mjs cleans up
+//    with `pkill -9 -f next-server`, which kills any other suite's server — so
+//    running them together makes them fail each other, non-deterministically.
+// 2. PGlite is WASM and never returns its heap to the OS on close(). 39 suites
+//    x ~240 MB is ~9 GB; a 4 GB box OOM-kills the runner, and an OOM kill is
+//    indistinguishable from a real failure in the summary.
+//
+// A memory-bounded pool was tried and made it worse (six suites failed instead
+// of one), which is the evidence for the first point. Serial costs wall-clock
+// (~4 min) and buys a result you can trust.
+//
+// The per-file heap cap below keeps one leaky suite from taking the runner down.
+const HEAP_MB = Math.max(512, Math.min(2048, Math.floor(totalMemoryMB() * 0.5)));
+const NODE_OPTIONS = `--max-old-space-size=${HEAP_MB}`;
+if (!quiet) {
+  console.log(`Running ${files.length} files serially (${totalMemoryMB()} MB RAM, ${HEAP_MB} MB heap each)`);
+}
 
 const results = [];
 for (const file of files) {
@@ -111,6 +162,18 @@ for (const file of files) {
   if (!r.ok && !quiet) {
     const tail = r.out.trim().split('\n').slice(-3).join('\n      ');
     if (tail) console.log(`      ${tail}`);
+  }
+  // In --quiet (CI), print WHY a file failed. Without this the CI log says only
+  // "FAIL <file>" and "Tests: failure", which is unactionable from the outside —
+  // you cannot fetch the log when the artifacts host is unreachable, and the
+  // only remaining option is guessing.
+  if (!r.ok && quiet) {
+    const out = (r.out || '').trim();
+    const lines = out.split('\n');
+    // Prefer the suite's own failure list when it printed one.
+    const start = lines.findIndex((l) => /^FAILURES:?$/i.test(l.trim()));
+    const meaningful = start >= 0 ? lines.slice(start, start + 8) : lines.slice(-12);
+    console.log(meaningful.map((l) => `      ${l}`).join('\n'));
   }
 }
 

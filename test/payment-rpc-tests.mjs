@@ -66,24 +66,55 @@ async function suite(textStatus) {
   console.log(`\n== ${label} ==`);
   let db = await setup(textStatus);
 
+  // Does this database's journal_line_type actually have the 'activation' label?
+  // Migration 27 writes line_type='activation'. The REAL baseline does not have
+  // that label (file 44 adds only 'penalty' and 'transfer'; production posts
+  // activation fees through file 40, which writes 'other'). A hand-edited
+  // fixture used to add the label, which made the assertions below pass against
+  // a schema that does not exist in production. Assert whichever world this
+  // database is actually in, so the test cannot report a fiction.
+  const hasActivationLabel = (await one(db, `
+    SELECT EXISTS (
+      SELECT 1 FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid
+      JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE n.nspname='kunity' AND t.typname='journal_line_type' AND e.enumlabel='activation'
+    ) AS present`)).present;
+
   await intent(db, 'ACT-1', 'account_activation', 5000);
   let r = await call(db, { ref: 'ACT-1', amount: 5000, type: 'account_activation' });
-  record(`[${label}] activation 5,000 succeeds`, r.message === 'Account activation successful', r.raised || r.message);
-  record(`[${label}] activation payment status is success`, (await status(db, 'ACT-1')) === 'success');
-  // Compare as numbers, not as formatted strings. kunity.journal_lines.debit is
-  // an unconstrained `numeric`, so SUM() formats as '5000', not '5000.00' -- and
-  // the exact-string form of this assertion could never pass against this schema.
-  // The invariant that matters is the amount and the balance, not the scale.
-  {
-    const totals = await one(db, `SELECT COALESCE(SUM(debit),0)::text d, COALESCE(SUM(credit),0)::text c FROM kunity.journal_lines`);
-    record(`[${label}] activation posts a balanced ledger entry (Dr cash 5,000 / Cr ACT_FEE 5,000)`,
-      Number(totals.d) === 5000 && Number(totals.c) === 5000,
-      `debit=${totals.d} credit=${totals.c}`);
+
+  if (hasActivationLabel) {
+    record(`[${label}] activation 5,000 succeeds`, r.message === 'Account activation successful', r.raised || r.message);
+    record(`[${label}] activation payment status is success`, (await status(db, 'ACT-1')) === 'success');
+    // Compare as numbers, not as formatted strings. kunity.journal_lines.debit is
+    // an unconstrained `numeric`, so SUM() formats as '5000', not '5000.00' -- and
+    // the exact-string form of this assertion could never pass against this schema.
+    // The invariant that matters is the amount and the balance, not the scale.
+    {
+      const totals = await one(db, `SELECT COALESCE(SUM(debit),0)::text d, COALESCE(SUM(credit),0)::text c FROM kunity.journal_lines`);
+      record(`[${label}] activation posts a balanced ledger entry (Dr cash 5,000 / Cr ACT_FEE 5,000)`,
+        Number(totals.d) === 5000 && Number(totals.c) === 5000,
+        `debit=${totals.d} credit=${totals.c}`);
+    }
+    record(`[${label}] activation credits the fee income account, not the member balance`,
+      Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE id='${ACC}'`)).b) === 0);
+    record(`[${label}] activation activates the member's account`, (await one(db, `SELECT is_active FROM kunity.accounts WHERE id='${ACC}'`)).is_active === true);
+    record(`[${label}] activation moves membership to active (trigger 25)`, (await one(db, `SELECT status FROM kunity.members`)).status === 'active');
+  } else {
+    // The documented defect, asserted as a defect. This is the real-baseline
+    // behaviour and must not be papered over: file 27 cannot post an activation
+    // fee against a database built from this repository. Production is not
+    // affected because file 40 replaces this function.
+    record(`[${label}] migration 27 cannot post an activation fee (no 'activation' enum label) -- documented defect, file 40 replaces it`,
+      /invalid input value for enum journal_line_type/.test(String(r.raised ?? '')),
+      String(r.raised ?? r.message).slice(0, 90));
+    record(`[${label}] the refused activation stays pending, so nothing half-posts`,
+      (await status(db, 'ACT-1')) === 'pending', await status(db, 'ACT-1'));
+    record(`[${label}] no ledger lines were written for the refused activation`,
+      Number((await one(db, `SELECT count(*)::int n FROM kunity.journal_lines`)).n) === 0);
+    record(`[${label}] the member's balance was not touched`,
+      Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE id='${ACC}'`)).b) === 0);
   }
-  record(`[${label}] activation credits the fee income account, not the member balance`,
-    Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE id='${ACC}'`)).b) === 0);
-  record(`[${label}] activation activates the member's account`, (await one(db, `SELECT is_active FROM kunity.accounts WHERE id='${ACC}'`)).is_active === true);
-  record(`[${label}] activation moves membership to active (trigger 25)`, (await one(db, `SELECT status FROM kunity.members`)).status === 'active');
 
   await intent(db, 'ACT-2', 'account_activation', 1000);
   r = await call(db, { ref: 'ACT-2', amount: 1000, type: 'account_activation' });
