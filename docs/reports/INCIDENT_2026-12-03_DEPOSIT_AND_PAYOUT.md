@@ -343,3 +343,102 @@ members to retry.
 | New `payment-insert-schema-tests.mjs` | 6/6, and 5/6 with the column removed |
 | Live column present | `information_schema.columns` → 1 row |
 | Plan-bearing insert | succeeded in a rolled-back transaction; 0 rows left behind |
+
+---
+
+# Addendum 3, 2026-12-03 — why payouts stalled: "not attempted" read as "maybe paid"
+
+## Both stranded payouts
+
+| | `2bef99dd` | `a3384f2b` |
+|---|---|---|
+| Amount | 2,500 UGX | 2,000 UGX |
+| Destination | 0744827730 | 0744827730 |
+| Claimed | 12:47:17 | 13:13:35 |
+| Escalated | 12:50:02 | 13:16:02 |
+| Elapsed | 165 s | **147 s** |
+| `provider_ref` | null | null |
+| Outcome | `unreconcilable:no_provider_reference` | same |
+
+`a3384f2b` was claimed and escalated **147 seconds later**. A payout send
+caps at 35 s (`AbortSignal.timeout(35000)`), so no provider call explains that
+gap. `RECONCILE_AFTER_MS` is 120 s, which fits the escalation almost exactly.
+
+Both were reversed by hand with `reverse_failed_payout(..., p_confirm_not_sent
+=> true)` once the member confirmed no money arrived:
+
+- member `SAV-922026`: 1,500 → **6,000**
+- sacco wallet `kun-sac`: 1,815.00 → **6,315.00**
+- journal balanced at 24,560 dr = 24,560 cr
+
+## The defect
+
+`sendPayout` refuses locally in several cases — missing `NAJIKI_API_URL`,
+missing `NAJIKI_API_KEY`, a URL ending in `/api`, or a failed local validation.
+Every one of those returned:
+
+```ts
+{ ok: false, ambiguous: false, status: 'unknown' }
+```
+
+and `mapPayoutStatus` ended with a catch-all meant for genuine ambiguity:
+
+```ts
+// No usable status at all: assume the money may have moved.
+return { status: 'pending', needsReconciliation: true };
+```
+
+So a payout that **provably never left the process** was recorded as *possibly
+paid*. `reconcileUnconfirmedPayouts` then polled NaJiki for a reference that had
+never been issued, found none, and escalated the row to
+`unreconcilable:no_provider_reference`.
+
+Reproduced directly against the real modules:
+
+```
+NAJIKI_API_URL missing
+  ok=false  ambiguous=false  status=unknown
+  -> mapPayoutStatus = {"status":"pending","needsReconciliation":true}
+```
+
+## Two configuration shapes, one inconsistency
+
+Deposits resolve the origin with `resolveNajikiBaseUrl()`, which **throws** on a
+missing or malformed value. Payouts built it inline:
+
+```ts
+const apiUrl = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
+```
+
+No guard, and no rejection of a `/api` suffix. A value of
+`https://host/api` therefore gives deposits a loud config error and gives
+payouts a silent request to `https://host/api/api/payouts`.
+
+**NaJiki config is never read from the database** — verified by grep. Only
+`kunity.org_settings.najiki.tenant_code` (per-org routing) lives there.
+Credentials come from the environment alone, for both paths.
+
+## The fix
+
+1. **`PayoutResult.attempted?: boolean`.** Every local refusal returns
+   `attempted: false`; anything that reaches NaJiki returns true. `undefined`
+   keeps the old conservative behaviour for older callers.
+2. **`mapPayoutStatus` checks `attempted === false` first** and returns
+   `{ status: 'failed', needsReconciliation: false }` — definitely unpaid, safe
+   to reverse immediately. Ambiguous and unknown sends stay reconciled.
+3. **One resolver.** `sendPayout` now calls `resolveNajikiBaseUrl()`, so deposits
+   and payouts fail identically on a malformed URL.
+4. **Log every refusal.** There was not one `console.error` in
+   `payout-dispatcher.ts`; the reason was dropped on the floor. Refused sends,
+   unconfirmed sends and reversed payouts are now logged with payout id, org,
+   amount, destination and the actual error.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint` on changed files | 0 errors |
+| New `payout-not-attempted-tests.mjs` | 7/7 |
+| Sabotage: old `mapPayoutStatus` restored | **4 failures**, then green again |
+| `SKIP_LIVE=1 npm test` | **73 passed, 0 failed, 21 skipped, 1 known** |

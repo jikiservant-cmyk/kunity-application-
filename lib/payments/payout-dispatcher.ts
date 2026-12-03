@@ -472,7 +472,31 @@ export async function dispatchPendingPayouts(
       },
     });
 
-    outcomes.push(await settlePayout(db, row, result));
+    // Say why. Before this, a refused send produced an error string that was
+    // wrapped in an outcome object and dropped: no log line, no alert, nothing
+    // to find. Diagnosing a stranded payout meant reading the source.
+    if (result.attempted === false) {
+      console.error(
+        `[payout-dispatcher] REFUSED BEFORE SENDING payout=${row.id} org=${organizationId} ` +
+        `amount=${row.amount} ${row.currency} destination=${row.destination_phone}: ${result.error}`
+      );
+    } else if (!result.ok) {
+      console.error(
+        `[payout-dispatcher] payout=${row.id} org=${organizationId} did not confirm: ` +
+        `status=${result.status} http=${result.httpStatus} ambiguous=${result.ambiguous} ` +
+        `error=${result.error ?? result.failureReason ?? 'none'}`
+      );
+    }
+
+    const outcome = await settlePayout(db, row, result);
+    if (outcome.outcome === 'failed') {
+      console.error(
+        `[payout-dispatcher] payout=${row.id} FAILED and reversed: ` +
+        `${outcome.reversed ? 'debit returned to member' : 'REVERSAL FAILED — manual correction required'} ` +
+        `(${outcome.message})`
+      );
+    }
+    outcomes.push(outcome);
   }
 
   return outcomes;

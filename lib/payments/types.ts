@@ -57,6 +57,22 @@ export interface PayoutResult {
    */
   duplicate?: boolean;
   duplicateCode?: string | null;
+  /**
+   * Whether a request was actually put on the wire.
+   *
+   * This is the distinction whose absence cost real money. A send that never
+   * left the process (missing URL/key, failed local validation) is DEFINITELY
+   * unpaid, so it can be reversed immediately. A send that reached NaJiki and
+   * never answered might have paid the member, so it must be reconciled.
+   *
+   * Before this flag both looked identical — `status: 'unknown'` — and the
+   * catch-all in mapPayoutStatus parked config errors as "the money may have
+   * moved". Two production withdrawals sat as unreconcilable for hours because
+   * of it, and nothing was logged to explain why.
+   *
+   * undefined means "unknown, assume attempted" so older callers stay safe.
+   */
+  attempted?: boolean;
 }
 
 export interface PaymentProvider {
