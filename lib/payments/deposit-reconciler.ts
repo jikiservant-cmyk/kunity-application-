@@ -275,7 +275,44 @@ export async function reconcilePendingDeposits(
     )} days and still pending; no longer polled, needs a human`,
   }));
 
-  if (candidates.length === 0) return staleOutcomes;
+  // EVERY exit path below must go through this, not `return ...`.
+  //
+  // Two early returns previously dropped staleOutcomes entirely: the "nothing
+  // left to poll" path and the "no tenant code" path. Production is exactly the
+  // first case — every one of the 19 pending rows is older than the window — so
+  // the stale alert was unreachable code and those deposits were invisible for
+  // the second time, by a different route.
+  const withStale = async (results: DepositReconcileOutcome[]): Promise<DepositReconcileOutcome[]> => {
+    if (staleOutcomes.length > 0) {
+      // The set changes only when a row ages past the window, and that is
+      // measured in days. Fire once per distinct size rather than on every tick:
+      // an alert every minute for rows that will never change is how a real
+      // alert gets ignored.
+      const signature = `${organizationId}:${staleOutcomes.length}`;
+      if (staleAlertSignatures.get(signature) !== staleOutcomes.length) {
+        staleAlertSignatures.set(signature, staleOutcomes.length);
+        console.warn(
+          `[deposit-reconcile] org=${organizationId} now has ${staleOutcomes.length} reference(s) too old to ` +
+            `poll; they stay pending and need a human decision`
+        );
+        await raiseAlert({
+          severity: 'warning',
+          code: 'deposits_stale_references',
+          message:
+            'Pending deposits older than the polling window are no longer checked automatically. ' +
+            'Each needs a manual decision against the provider.',
+          details: {
+            organizationId,
+            count: staleOutcomes.length,
+            request_ids: staleOutcomes.map((o) => o.requestId),
+          },
+        });
+      }
+    }
+    return [...results, ...staleOutcomes];
+  };
+
+  if (candidates.length === 0) return withStale([]);
 
   // Resolve the tenant once per organization, but never bail out on all rows
   // because of it.
@@ -302,12 +339,14 @@ export async function reconcilePendingDeposits(
         'A SACCO has pending deposits that cannot be reconciled because no NaJiki tenant code resolves. Those deposits will stay pending.',
       details: { organizationId, pending_deposits: candidates.length, error: reason },
     });
-    return candidates.map((row: any) => ({
-      requestId: row.id,
-      reference: row.internal_reference,
-      outcome: 'skipped' as const,
-      message: `No NaJiki tenant code for this organization (${reason}); cannot reconcile.`,
-    }));
+    return withStale(
+      candidates.map((row: any) => ({
+        requestId: row.id,
+        reference: row.internal_reference,
+        outcome: 'skipped' as const,
+        message: `No NaJiki tenant code for this organization (${reason}); cannot reconcile.`,
+      }))
+    );
   }
 
   for (const row of candidates as any[]) {
@@ -436,6 +475,46 @@ export async function reconcilePendingDeposits(
       const settledNow =
         !alreadyProcessed && (journalEntryId !== null || recordedWithoutJournal);
 
+      // ---- BUY_SMS is settled, but NOT recorded by the RPC -------------------
+      //
+      // The RPC sets status='success' and returns, leaving the credit to
+      // wallet_transactions on the application side. Our cron has no such step,
+      // so without this write the row is reported settled and then re-read as
+      // 'pending' on the next tick — forever.
+      //
+      // Narrow on purpose: only the exact "SMS top-up recorded" answer, only for
+      // a BUY_SMS row that is still pending. A deposit must never be closed on
+      // an SMS answer.
+      if (settledNow && recordedWithoutJournal) {
+        const isSmsTopUp = String(row.payment_type ?? '').toUpperCase() === 'BUY_SMS';
+        if (!isSmsTopUp) {
+          outcomes.push({
+            requestId: row.id,
+            reference,
+            outcome: 'skipped',
+            message: `ledger reported "${String(data?.message ?? '')}" for a ${row.payment_type} row; needs review`,
+          });
+          continue;
+        }
+        const nowIso = new Date().toISOString();
+        const { error: smsUpdateError } = await db
+          .schema('kunity')
+          .from('payment_requests')
+          .update({ status: 'success', completed_at: nowIso, updated_at: nowIso })
+          .eq('id', row.id)
+          .eq('status', 'pending');
+
+        if (smsUpdateError) {
+          outcomes.push({
+            requestId: row.id,
+            reference,
+            outcome: 'retry',
+            message: `could not mark the SMS top-up settled: ${smsUpdateError.message}`,
+          });
+          continue;
+        }
+      }
+
       if (!settledNow) {
         outcomes.push({
           requestId: row.id,
@@ -538,29 +617,5 @@ export async function reconcilePendingDeposits(
     });
   }
 
-  if (staleOutcomes.length > 0) {
-    // The set changes only when a row ages past the window, and that is measured
-    // in days, not minutes. Fire once per distinct size rather than on every
-    // tick: an alert every minute for rows that will never change is how a real
-    // alert gets ignored.
-    const signature = `${organizationId}:${staleOutcomes.length}`;
-    if (staleAlertSignatures.get(signature) !== staleOutcomes.length) {
-      staleAlertSignatures.set(signature, staleOutcomes.length);
-      console.warn(
-        `[deposit-reconcile] org=${organizationId} now has ${staleOutcomes.length} reference(s) too old to ` +
-          `poll; they stay pending and need a human decision`
-      );
-      await raiseAlert({
-        severity: 'warning',
-        code: 'deposits_stale_references',
-        message:
-          'Pending deposits older than the polling window are no longer checked automatically. ' +
-          'Each needs a manual decision against the provider.',
-        details: { organizationId, count: staleOutcomes.length, request_ids: staleOutcomes.map((o) => o.requestId) },
-      });
-    }
-    outcomes.push(...staleOutcomes);
-  }
-
-  return outcomes;
+  return withStale(outcomes);
 }

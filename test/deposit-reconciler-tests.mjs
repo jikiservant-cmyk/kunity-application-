@@ -94,7 +94,7 @@ const ROW = {
   currency: 'UGX',
   fee: '0',
   internal_reference: 'SACCO-DEP-3',
-  payment_type: 'savings',
+  payment_type: 'deposit',
   loan_id: null,
   status: 'pending',
   created_at: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
@@ -277,7 +277,8 @@ await check('a settled SMS top-up is accepted even though it writes no journal e
   // The RPC returns early for BUY_SMS: "SMS top-up recorded", no journal entry,
   // because those are credited application-side. Requiring a journal entry here
   // left every settled top-up permanently pending and re-polled forever.
-  const db = makeDb([ROW], { message: 'SMS top-up recorded', payment_request_id: ROW.id });
+  const sms = { ...ROW, payment_type: 'BUY_SMS' };
+  const db = makeDb([sms], { message: 'SMS top-up recorded', payment_request_id: sms.id });
   const out = await reconcilePendingDeposits(
     { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
     ORG,
@@ -311,6 +312,72 @@ await check('a row touched seconds ago by another worker is left alone', async (
     5
   );
   assert.equal(called, 0, 'a row another worker just handled must not be polled again');
+});
+
+await check('a settled SMS top-up is actually WRITTEN as success', async () => {
+  // The RPC leaves the credit to the application side ("SMS top-up recorded",
+  // no journal entry). If the reconciler only reports it, the row is re-read as
+  // pending on the next tick and re-polled forever.
+  const sms = { ...ROW, payment_type: 'BUY_SMS' };
+  const db = makeDb([sms], { message: 'SMS top-up recorded', payment_request_id: sms.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+  const wroteSuccess = db.calls.updates.some((u) => u.patch && u.patch.status === 'success');
+  assert.ok(wroteSuccess, 'the row must be marked success or it is re-polled forever');
+});
+
+await check('MONEY: an SMS-topup answer for a NON-SMS row is not trusted', async () => {
+  const db = makeDb([ROW], { message: 'SMS top-up recorded', payment_request_id: ROW.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'skipped');
+  assert.equal(db.calls.updates.length, 0, 'a deposit must never be closed on an SMS answer');
+});
+
+await check('MONEY: when every row is stale the alert still fires (the live case)', async () => {
+  // Production has exactly this shape: all 19 pending rows are older than the
+  // window, so `candidates` is empty. The stale path used to `return` past the
+  // alert, making it unreachable code.
+  const ancient = { ...ROW, created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString(),
+                    updated_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString() };
+  const out = await reconcilePendingDeposits(
+    { db: makeDb([ancient]), fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'failed' }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1);
+  assert.equal(out[0].outcome, 'stale');
+});
+
+await check('stale rows survive the no-tenant-code path too', async () => {
+  const ancient = { ...ROW, created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString(),
+                    updated_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString() };
+  const noTenantDb = {
+    schema: () => ({
+      from: (table) => {
+        const b = { select: () => b, eq: () => b, not: () => b, lt: () => b,
+          order: () => b, limit: () => b, update: () => b,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r) => Promise.resolve({ data: table === 'payment_requests' ? [ancient] : [], error: null }).then(r) };
+        return b;
+      },
+      rpc: () => Promise.resolve({ data: null, error: null }),
+    }),
+  };
+  const out = await reconcilePendingDeposits(
+    { db: noTenantDb, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success' }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1, 'a stale row must not be dropped when the tenant lookup fails');
+  assert.equal(out[0].outcome, 'stale');
 });
 
 await check('no pending rows means no provider calls at all', async () => {

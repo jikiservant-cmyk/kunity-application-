@@ -733,3 +733,59 @@ fact.
 | `payment-reference-shape-tests.mjs` | 7/7 |
 | Full suite | **78 passed, 0 failed, 21 skipped, 1 known** |
 | `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 7, 2026-12-03 — re-read of the reconciler, two more found
+
+Asked to check again. Two more faults, both found by tracing the **live shape** of
+production rather than the diff.
+
+Live state at the time of checking: `pending` **19**, `success` 9, `failed` 57, and
+**every one of the 19 pending rows is older than the 7-day polling window.**
+
+## F6 — the stale alert was unreachable code in exactly the live case
+
+`staleOutcomes` was built before the candidate list was trimmed, but two exits
+returned without it:
+
+```ts
+if (candidates.length === 0) return staleOutcomes;   // ok
+...
+if (!tenant.ok) return candidates.map(...);          // drops stale
+```
+
+The first is fine. The second silently swallowed them. But the deeper problem is
+that the live database is *precisely* the "everything is stale" shape, so the
+alert that matters most — "19 deposits are no longer being checked" — depended on
+a path that production never takes.
+
+Now every exit goes through one `withStale()` helper, including the no-tenant
+case. Verified by sabotage: restoring the bare early return fails 4 tests.
+
+## F7 — a matched SMS settlement was reported but never written
+
+`process_najiki_webhook` returns early for `BUY_SMS` — *"SMS top-up recorded"* — and
+sets `status='success'` itself, leaving the credit to `wallet_transactions` on the
+application side. The reconciler's cron has no such step.
+
+So the earlier fix reported `settled` without writing anything: the row stayed
+`pending`, was re-read on the next tick, and re-polled **forever**. A settlement
+that does not persist is not a settlement.
+
+Now the exact `"SMS top-up recorded"` answer for a `BUY_SMS` row still `pending`
+writes `status='success'` with `completed_at`. It is narrow on purpose: the same
+answer arriving for a deposit row is refused and surfaced as `skipped`, because a
+deposit must never be closed on an SMS answer.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-reconciler-tests.mjs` | **21/21** |
+| Sabotage: SMS write removed | 1 test fails |
+| Sabotage: stale early-return restored | 4 tests fail |
+| `deposit-timeout-budget-tests.mjs` | 5/5 |
+| `payment-reference-shape-tests.mjs` | 7/7 |
+| Full suite | **78 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
