@@ -1,0 +1,394 @@
+// ============================================================================
+// Deposit reconciliation — the collection-side counterpart of
+// reconcileUnconfirmedPayouts.
+//
+// WHY THIS EXISTS
+//
+//   Withdrawals had a reconciler. Deposits had NOTHING. A payment_requests row
+//   written at intent creation stays 'pending' unless a NaJiki webhook arrives
+//   and settles it. If that webhook is lost, never sent, or the member closes
+//   the tab mid-payment, the row sits at 'pending' forever and the member's
+//   money is invisible to kunity.
+//
+//   Production had 57 such rows. One was a real 5,000 UGX deposit created the
+//   same afternoon as three stuck payouts.
+//
+// HOW IT RESOLVES
+//
+//   NaJiki's GET /api/payments/:reference resolves a non-terminal payment
+//   against the provider before answering, so one call returns either a
+//   terminal state or a genuinely-still-in-flight one.
+//
+//   Settlement goes through kunity.process_najiki_webhook — the SAME RPC the
+//   webhook route calls. There is deliberately no second "credit the member"
+//   implementation: two ways to record a payment is how the two drift apart.
+//   The RPC is idempotent on the reference, so a reconciliation that races a
+//   webhook loses harmlessly.
+//
+// WHAT IT REFUSES TO DO
+//
+//   - It never invents a success. A provider state that is not explicitly
+//     successful stays pending for a later pass.
+//   - It never settles a row whose amount disagrees with the provider. A
+//     mismatch is an alert, not a credit.
+//   - It only looks at inbound rows; a withdrawal is not a deposit.
+// ============================================================================
+
+import { resolveNajikiBaseUrl } from '../najiki-url';
+import { raiseAlert } from '../ops-alerts';
+import { resolveNajikiTenantCode } from './tenant-code';
+
+/** How long a deposit must sit untouched before we ask NaJiki about it. */
+export const DEPOSIT_RECONCILE_AFTER_MS = 5 * 60 * 1000;
+
+/** Give up asking after this long, and alert instead. */
+export const DEPOSIT_ABANDON_AFTER_MS = 24 * 60 * 60 * 1000;
+
+export interface DepositReconcileOutcome {
+  requestId: string;
+  reference: string | null;
+  outcome: 'settled' | 'still_pending' | 'mismatch' | 'abandoned' | 'skipped' | 'retry';
+  message: string;
+}
+
+export interface ProviderDepositState {
+  ok: boolean;
+  httpStatus: number;
+  state?: string | null;
+  amount?: number | null;
+  currency?: string | null;
+  fee?: number | null;
+  error?: string;
+  raw?: unknown;
+}
+
+export interface DepositReconcileDeps {
+  /**
+   * Fetches the authoritative provider state for one reference.
+   * Injectable so the behaviour can be tested without the network.
+   */
+  fetchStatus?: (reference: string, tenantCode: string) => Promise<ProviderDepositState>;
+}
+
+/**
+ * Ask NaJiki what happened to one pending deposit.
+ *
+ * Mirrors app/api/payments/[intentId]/route.ts, including the tenantCode query
+ * parameter, because NaJiki scopes a payment lookup to the tenant that owns it.
+ */
+export async function defaultFetchDepositStatus(
+  reference: string,
+  tenantCode: string
+): Promise<ProviderDepositState> {
+  let apiUrl: string;
+  try {
+    apiUrl = resolveNajikiBaseUrl();
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[deposit-reconcile] cannot address NaJiki: ${message}`);
+    return { ok: false, httpStatus: 0, error: message };
+  }
+
+  const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
+  if (!apiKey) {
+    return { ok: false, httpStatus: 0, error: 'NAJIKI_API_KEY is not configured' };
+  }
+
+  try {
+    const response = await fetch(
+      `${apiUrl}/api/payments/${encodeURIComponent(reference)}?tenantCode=${encodeURIComponent(tenantCode)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+
+    const text = await response.text();
+    let body: Record<string, any> = {};
+    try {
+      body = text ? JSON.parse(text) : {};
+    } catch {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        error: `non-JSON answer (HTTP ${response.status})`,
+      };
+    }
+
+    // NaJiki has used both envelopes; accept either.
+    const data = (body.data && typeof body.data === 'object' ? body.data : body) as Record<string, any>;
+
+    return {
+      ok: response.ok,
+      httpStatus: response.status,
+      state: String(data.status ?? data.state ?? '').toLowerCase() || null,
+      amount: data.amount === undefined || data.amount === null ? null : Number(data.amount),
+      currency: (data.currency as string) ?? null,
+      fee: data.fee === undefined || data.fee === null ? null : Number(data.fee),
+      raw: body,
+    };
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, httpStatus: 0, error: message };
+  }
+}
+
+/**
+ * Reconcile stale pending deposits for one organization.
+ *
+ * Returns one outcome per row considered. Never throws for a single bad row.
+ */
+export async function reconcilePendingDeposits(
+  deps: DepositReconcileDeps & { db: any },
+  organizationId: string,
+  max = 5,
+  olderThanMs = DEPOSIT_RECONCILE_AFTER_MS
+): Promise<DepositReconcileOutcome[]> {
+  const { db } = deps;
+  const fetchStatus = deps.fetchStatus ?? defaultFetchDepositStatus;
+
+  // Only inbound collections. Narrowing is done with plain equality filters and
+  // the age/reference checks below, deliberately:
+  //
+  //   - `.not('internal_reference','is',null)` excludes rows with NO reference,
+  //     but those are exactly the deposits most at risk (created, never
+  //     addressable). Skipping them silently in SQL would hide them forever.
+  //   - filtering `created_at` in SQL relies on the database's clock and
+  //     timezone agreeing with the worker's. Comparing parsed timestamps in JS
+  //     removes that class of bug entirely and costs nothing at this volume.
+  const { data: rows, error } = await db
+    .schema('kunity')
+    .from('payment_requests')
+    .select('id, amount, currency, fee, internal_reference, payment_type, loan_id, status, created_at, phone_number')
+    .eq('organization_id', organizationId)
+    .eq('status', 'pending')
+    .eq('direction', 'inbound')
+    .order('created_at', { ascending: true })
+    .limit(max * 4);
+
+  if (error) {
+    console.error(`[deposit-reconcile] org=${organizationId} could not read pending deposits: ${error.message}`);
+    return [];
+  }
+  if (!rows?.length) return [];
+
+  const cutoffMs = Date.now() - olderThanMs;
+  const candidates = (rows as any[])
+    .filter((row) => {
+      const created = Date.parse(row.created_at);
+      // An unparseable timestamp is not a reason to skip money: treat it as old
+      // enough to look at, which is the safe direction.
+      return !Number.isFinite(created) || created <= cutoffMs;
+    })
+    .slice(0, max);
+
+  if (candidates.length === 0) return [];
+
+  // Resolve the tenant once per organization, not once per row.
+  const tenant = await resolveNajikiTenantCode(db, organizationId);
+  if (!tenant.ok || !tenant.tenantCode) {
+    console.error(
+      `[deposit-reconcile] org=${organizationId} cannot resolve a NaJiki tenant code ` +
+        `(${tenant.error ?? 'none'}); skipping ${candidates.length} pending deposit(s)`
+    );
+    return candidates.map((row: any) => ({
+      requestId: row.id,
+      reference: row.internal_reference,
+      outcome: 'skipped' as const,
+      message: 'No NaJiki tenant code for this organization; cannot reconcile.',
+    }));
+  }
+
+  const outcomes: DepositReconcileOutcome[] = [];
+
+  for (const row of candidates as any[]) {
+    const reference = String(row.internal_reference);
+    const expected = Number(row.amount);
+
+    const result = await fetchStatus(reference, tenant.tenantCode);
+
+    if (!result.ok) {
+      outcomes.push({
+        requestId: row.id,
+        reference,
+        outcome: 'retry',
+        message: `provider lookup failed (HTTP ${result.httpStatus}): ${result.error ?? 'no detail'}`,
+      });
+      continue;
+    }
+
+    const state = String(result.state ?? '').toLowerCase();
+
+    // ---- Terminal success --------------------------------------------------
+    if (state === 'success' || state === 'successful' || state === 'completed' || state === 'paid') {
+      // Amount check before crediting. A provider amount that disagrees with the
+      // intent is an alert, never a credit: settling it would put the wrong
+      // figure into the member's savings.
+      if (result.amount !== null && result.amount !== undefined) {
+        const providerAmount = Number(result.amount);
+        if (!Number.isFinite(providerAmount) || Math.abs(providerAmount - expected) > 0.009) {
+          console.error(
+            `[deposit-reconcile] AMOUNT MISMATCH request=${row.id} ref=${reference} ` +
+              `ours=${expected} provider=${result.amount}; refusing to settle`
+          );
+          await raiseAlert({
+            severity: 'critical',
+            code: 'deposit_amount_mismatch',
+            message:
+              'A provider-reported deposit amount does not match the recorded intent. Not settled; needs a human decision.',
+            details: { request_id: row.id, reference, recorded: expected, provider: result.amount },
+          });
+          outcomes.push({
+            requestId: row.id,
+            reference,
+            outcome: 'mismatch',
+            message: `provider amount ${result.amount} != recorded ${expected}`,
+          });
+          continue;
+        }
+      }
+
+      const fee =
+        result.fee !== null && result.fee !== undefined && Number.isFinite(Number(result.fee))
+          ? Number(result.fee)
+          : Number(row.fee) || 0;
+
+      if (fee > expected) {
+        outcomes.push({
+          requestId: row.id,
+          reference,
+          outcome: 'mismatch',
+          message: `provider fee ${fee} exceeds the amount ${expected}`,
+        });
+        continue;
+      }
+
+      // Settle through the same RPC the webhook uses. Idempotent on reference.
+      const { data, error: rpcError } = await db.schema('kunity').rpc('process_najiki_webhook', {
+        p_reference: reference,
+        p_status: 'success',
+        p_amount: expected,
+        p_fee: fee,
+        p_external_entity_id: null,
+        p_payment_type: row.payment_type,
+        p_payload: {
+          source: 'reconciled_by_cron',
+          reference,
+          currency: row.currency,
+          paymentType: row.payment_type,
+          loanId: row.loan_id,
+        },
+      });
+
+      if (rpcError) {
+        outcomes.push({
+          requestId: row.id,
+          reference,
+          outcome: 'retry',
+          message: `settle failed: ${rpcError.message}`,
+        });
+        continue;
+      }
+      if (data && data.success === false) {
+        // The RPC refusing is not a failure to retry blindly: it usually means a
+        // webhook already settled it, or a guard rejected it. Record, don't loop.
+        outcomes.push({
+          requestId: row.id,
+          reference,
+          outcome: 'skipped',
+          message: `ledger refused the settlement: ${String(data.error ?? 'no reason')}`,
+        });
+        continue;
+      }
+
+      // A recovery may race the webhook; send the same receipt it would have.
+      try {
+        const { notifySettledPayment } = await import('../money-notifications');
+        await notifySettledPayment(db as any, data, reference);
+      } catch (error: any) {
+        console.warn(
+          `[deposit-reconcile] receipt notification failed for ${reference}: ${error?.message ?? error}`
+        );
+      }
+
+      console.log(`[deposit-reconcile] SETTLED request=${row.id} ref=${reference} amount=${expected}`);
+      outcomes.push({
+        requestId: row.id,
+        reference,
+        outcome: 'settled',
+        message: `settled ${expected} ${row.currency} after provider confirmed success`,
+      });
+      continue;
+    }
+
+    // ---- Terminal failure --------------------------------------------------
+    if (state === 'failed' || state === 'cancelled' || state === 'canceled' || state === 'expired') {
+      const { error: failError } = await db
+        .schema('kunity')
+        .from('payment_requests')
+        .update({
+          status: 'failed',
+          failure_reason: `provider reported ${state} during reconciliation`,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id)
+        .eq('status', 'pending');
+
+      if (failError) {
+        outcomes.push({
+          requestId: row.id,
+          reference,
+          outcome: 'retry',
+          message: `could not record failure: ${failError.message}`,
+        });
+        continue;
+      }
+      outcomes.push({
+        requestId: row.id,
+        reference,
+        outcome: 'abandoned',
+        message: `provider reported ${state}; marked failed`,
+      });
+      continue;
+    }
+
+    // ---- Still in flight, or an unrecognised state -------------------------
+    // Anything we cannot positively call a success or a failure stays pending.
+    // Guessing here would either credit money that never arrived or write off a
+    // deposit that still might.
+    //
+    // A row pending far too long needs a human. Alert once per row per run; do
+    // not silently rot.
+    const age = Date.now() - Date.parse(row.created_at);
+    if (age > DEPOSIT_ABANDON_AFTER_MS) {
+      await raiseAlert({
+        severity: 'warning',
+        code: 'deposit_unreconcilable_age',
+        message: 'A deposit has been pending for over 24h and the provider still reports no terminal state.',
+        details: {
+          request_id: row.id,
+          reference,
+          state: state || 'unknown',
+          age_hours: Math.round(age / 3_600_000),
+        },
+      });
+      outcomes.push({
+        requestId: row.id,
+        reference,
+        outcome: 'abandoned',
+        message: `pending for ${Math.round(age / 3_600_000)}h; provider state "${state || 'unknown'}"`,
+      });
+      continue;
+    }
+
+    outcomes.push({
+      requestId: row.id,
+      reference,
+      outcome: 'still_pending',
+      message: `provider state "${state || 'unknown'}"`,
+    });
+  }
+
+  return outcomes;
+}

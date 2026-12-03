@@ -111,33 +111,72 @@ export async function verifyCronRequest(
   const mode = cronAuthMode();
 
   // QStash path. Tried first in qstash/transition modes.
+  //
+  // THE FALL-THROUGH IS THE POINT OF TRANSITION MODE.
+  //
+  //   An earlier version returned a hard 401 the moment a `upstash-signature`
+  //   header was present but did not verify. That made transition mode behave
+  //   exactly like require mode, and the bearer check below became unreachable
+  //   for any signed request.
+  //
+  //   Production showed the cost: the SAME endpoint answered 200 once and 401
+  //   five times over 30 seconds. The operator's CRON_SECRET matched perfectly,
+  //   but it was never compared — the signature failed first and killed the
+  //   request. Transition mode exists precisely so a broken or rotated signing
+  //   key cannot stop payouts while QStash is being wired up.
+  //
+  //   So every QStash failure below is a *reason to keep going*, never a
+  //   verdict. Only qstash mode (strict) is allowed to refuse outright.
   if (mode !== 'bearer') {
     const signature = req.headers.get('upstash-signature');
     if (signature) {
       const currentSigningKey = process.env.QSTASH_CURRENT_SIGNING_KEY;
       const nextSigningKey = process.env.QSTASH_NEXT_SIGNING_KEY;
+
+      // Each branch records why QStash verification did not succeed. In strict
+      // mode that reason is returned; in transition mode it is carried into the
+      // bearer fallback so the caller's log still shows BOTH attempts.
+      let qstashReason: string | null = null;
+
       if (!currentSigningKey) {
         // Misconfigured, not unauthorized. Distinct reason so an operator can
         // tell "keys missing" from "someone is forging requests".
-        return { ok: false, reason: 'qstash_signing_key_not_configured' };
+        qstashReason = 'qstash_signing_key_not_configured';
+      } else {
+        const url = publicUrlFor(req);
+        if (!url) {
+          qstashReason = 'qstash_destination_url_unknown';
+        } else {
+          try {
+            // Imported lazily so this module stays loadable in tests and in the
+            // bearer-only paths without the SDK present.
+            const { Receiver } = await import('@upstash/qstash');
+            const receiver = new Receiver({
+              currentSigningKey,
+              nextSigningKey: nextSigningKey || currentSigningKey,
+            });
+            const valid = await receiver.verify({ signature, body: rawBody, url });
+            if (valid) return { ok: true, via: 'qstash' };
+            qstashReason = 'qstash_signature_invalid';
+          } catch (err: any) {
+            qstashReason = `qstash_signature_invalid: ${err?.message ?? err}`;
+          }
+        }
       }
-      const url = publicUrlFor(req);
-      if (!url) return { ok: false, reason: 'qstash_destination_url_unknown' };
 
-      try {
-        // Imported lazily so this module stays loadable in tests and in the
-        // bearer-only paths without the SDK present.
-        const { Receiver } = await import('@upstash/qstash');
-        const receiver = new Receiver({
-          currentSigningKey,
-          nextSigningKey: nextSigningKey || currentSigningKey,
-        });
-        const valid = await receiver.verify({ signature, body: rawBody, url });
-        if (valid) return { ok: true, via: 'qstash' };
-        return { ok: false, reason: 'qstash_signature_invalid' };
-      } catch (err: any) {
-        return { ok: false, reason: `qstash_signature_invalid: ${err?.message ?? err}` };
+      // Strict mode: a signed request that does not verify is refused, full
+      // stop. No signature, no entry.
+      if (mode === 'qstash') {
+        return { ok: false, reason: qstashReason ?? 'qstash_signature_invalid' };
       }
+
+      // Transition mode: fall through to the bearer check, but keep the QStash
+      // failure visible in the log so a genuine misconfiguration is diagnosable
+      // rather than silently masked by a working secret.
+      if (cronAuthorized(req)) {
+        return { ok: true, via: 'bearer', reason: `qstash_unverified:${qstashReason}` };
+      }
+      return { ok: false, reason: `bearer_invalid (qstash: ${qstashReason})` };
     }
 
     // A QStash-only route refuses everything else. No signature, no entry.

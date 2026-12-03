@@ -442,3 +442,125 @@ Credentials come from the environment alone, for both paths.
 | New `payout-not-attempted-tests.mjs` | 7/7 |
 | Sabotage: old `mapPayoutStatus` restored | **4 failures**, then green again |
 | `SKIP_LIVE=1 npm test` | **73 passed, 0 failed, 21 skipped, 1 known** |
+
+---
+
+# Addendum 4, 2026-12-03 — three more faults, all in our own code
+
+A third withdrawal was made at 17:26 UTC (1,000 UGX to 0744827730) and got stuck
+exactly like the first two. Investigating it surfaced three separate defects.
+
+## Third payout: reversed
+
+| | |
+|---|---|
+| Amount | 1,000 UGX |
+| Claimed | 17:26:57 |
+| Escalated | 17:29:02 (**125 s**) |
+| `provider_ref` | null |
+| Outcome | `unreconcilable:no_provider_reference` |
+
+Reversed with `reverse_failed_payout(..., p_confirm_not_sent => true)` →
+`reversal_entry_id 228880cc-c5c4-4398-8ebd-8ffa9b1fa926`.
+
+Restored: member `SAV-922026` 5,000 → **6,000**; sacco wallet 5,315.00 →
+**6,315.00**; journal **11,000 dr = 11,000 cr**, imbalance 0.
+
+## Fault 1 — transition mode was not transition mode
+
+`lib/cron-auth.ts` returned a hard 401 the instant a `upstash-signature` header
+was present but did not verify:
+
+```ts
+if (valid) return { ok: true, via: 'qstash' };
+return { ok: false, reason: 'qstash_signature_invalid' };   // dead end
+```
+
+That `return` made the bearer comparison below it **unreachable for any signed
+request**, so `transition` behaved exactly like `require`.
+
+Production logs showed the symptom directly: `/api/cron/tick` answered `200`
+once and `401` five times over 30 seconds. `CRON_SECRET` was correct and
+identical on both sides — it was never compared.
+
+Fixed: every QStash failure in transition mode now falls through to the bearer
+check, and the QStash reason is carried in the result (`qstash_unverified:…`) so
+the tick route can log the masked misconfiguration instead of hiding it behind a
+working secret. Strict mode (`QSTASH_VERIFY=require`) still refuses outright.
+
+## Fault 2 — a 4xx from NaJiki was recorded as "maybe paid"
+
+A JSON error body has no `status` field, so `status` parsed to `'unknown'` and
+hit the catch-all:
+
+```ts
+// No usable status at all: assume the money may have moved.
+return { status: 'pending', needsReconciliation: true };
+```
+
+Measured before the fix:
+
+| NaJiki answer | Old mapping |
+|---|---|
+| 401 bad API key | pending / reconcile |
+| 400 bad payload | pending / reconcile |
+| 403 forbidden | pending / reconcile |
+| 404 wrong path | pending / reconcile |
+| 500 server error | pending / reconcile |
+
+Every one of them. A 401 or 400 never touches a wallet, yet all five were parked
+as possibly-paid and later escalated.
+
+The 125 s timing is the proof: a send caps at 35 s, so the provider answered in
+well under a second and refused. Nothing was in flight.
+
+Fixed: 4xx now returns `status: 'failed'` with the provider's own message, which
+the dispatcher reverses immediately. Three codes are deliberately excluded:
+
+| Excluded | Why |
+|---|---|
+| 408 | the send may still land |
+| 429 | the first attempt may be in flight |
+| **409** | **the idempotency replay** — it carries whether the earlier attempt paid or failed; reversing it pays a member twice |
+
+## Fault 3 — deposits had no reconciler at all
+
+`payment_requests` rows are written `pending` and only settle on a webhook.
+Nothing ever polled them. Production had **57 rows at `pending`, the oldest from
+July**, including a real 5,000 UGX deposit created at 17:25 on the same day.
+
+Withdrawals had `reconcileUnconfirmedPayouts`; deposits had nothing.
+
+Added `lib/payments/deposit-reconciler.ts` and wired it into `/api/cron/tick` as
+its own isolated stage. Rules it enforces:
+
+- Settles only through `kunity.process_najiki_webhook` — the same RPC the webhook
+  route uses, with the same idempotency. No second way to credit a member.
+- Never settles when the provider's amount disagrees with the intent; raises
+  `deposit_amount_mismatch` and leaves the row alone.
+- Never credits an unrecognised state, and never writes off one still in flight.
+- Alerts when a deposit has been pending over 24 h with no terminal state.
+- Age filtering is done in JS against the worker's clock, not in SQL, so a
+  database/runtime timezone disagreement cannot silently skip rows.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint` on all changed files | 0 errors |
+| `qstash-transition-fallthrough-tests.mjs` | 10/10 (**5 fail** with the old dead-end restored) |
+| `payout-http-refusal-tests.mjs` | 15/15 (**5 fail** with 4xx handling reverted) |
+| `deposit-reconciler-tests.mjs` | 9/9 |
+| `cron-tick-tests.mjs` | 10/10, extended to assert the deposits stage exists |
+| Full suite `SKIP_LIVE=1` | **76 passed, 0 failed, 21 skipped, 1 known** |
+
+## Still outstanding at time of writing
+
+- `NAJIKI_API_URL` in Netlify must be the **origin only** (no `/api` suffix).
+- If the payout send is genuinely 401-ing, `NAJIKI_API_KEY` is wrong on the
+  payout path even though deposits work — check the tick logs, which now print
+  the provider's own message.
+- The 57 historical pending deposits will begin reconciling on the next tick
+  after deploy. Review the `[deposit-reconcile]` log lines rather than assuming
+  they all settle.

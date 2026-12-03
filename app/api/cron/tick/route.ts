@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { dispatchPendingPayouts, reconcileUnconfirmedPayouts, recoverOrphanedPayouts } from '@/lib/payments/payout-dispatcher';
 import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth, raiseAlert } from '@/lib/ops-alerts';
+import { reconcilePendingDeposits, DEPOSIT_RECONCILE_AFTER_MS } from '@/lib/payments/deposit-reconciler';
 
 /**
  * The single scheduled entry point.
@@ -112,6 +113,72 @@ async function runPayouts(db: any): Promise<StageResult> {
   };
 }
 
+/**
+ * Reconcile stale pending deposits.
+ *
+ * Withdrawals had this and deposits did not, which is why 57 payment_requests
+ * rows had been sitting at 'pending' since July. A deposit whose webhook is lost
+ * is invisible money: the member paid and kunity never recorded it.
+ *
+ * Deliberately its own stage and its own try/catch: a NaJiki lookup that times
+ * out for collections must never stop a member from being paid out.
+ */
+async function runDeposits(db: any): Promise<StageResult> {
+  // Only organizations that actually have a stale pending deposit. Querying
+  // every org every minute would be wasted work.
+  //
+  // The age filter is applied here rather than in SQL so the comparison uses one
+  // clock (the worker's) instead of trusting that the database and the runtime
+  // agree on timezone.
+  const cutoff = Date.now() - DEPOSIT_RECONCILE_AFTER_MS;
+  const { data: open, error } = await db
+    .schema('kunity')
+    .from('payment_requests')
+    .select('organization_id, created_at')
+    .eq('status', 'pending')
+    .eq('direction', 'inbound');
+
+  if (error) throw new Error(`could not read pending deposits: ${error.message}`);
+
+  const orgIds = [
+    ...new Set<string>(
+      (open || [])
+        .filter((r: any) => {
+          const created = Date.parse(r.created_at);
+          return !Number.isFinite(created) || created <= cutoff;
+        })
+        .map((r: any) => String(r.organization_id))
+    ),
+  ];
+
+  const outcomes: any[] = [];
+  for (const orgId of orgIds) {
+    try {
+      // Small batch: this runs every minute, and each row costs one NaJiki call.
+      outcomes.push(...(await reconcilePendingDeposits({ db }, orgId, 5)));
+    } catch (err: any) {
+      await raiseAlert({
+        severity: 'critical',
+        code: 'deposit_stage_failed',
+        message: `Deposit reconciliation threw for organization ${orgId}. Pending deposits may stay unrecorded.`,
+        details: { organizationId: orgId, error: err?.message ?? String(err) },
+      });
+      outcomes.push({ organizationId: orgId, outcome: 'error', message: err?.message });
+    }
+  }
+
+  return {
+    ok: true,
+    organizations: orgIds.length,
+    processed: outcomes.length,
+    settled: outcomes.filter((o) => o.outcome === 'settled').length,
+    still_pending: outcomes.filter((o) => o.outcome === 'still_pending').length,
+    mismatched: outcomes.filter((o) => o.outcome === 'mismatch').length,
+    abandoned: outcomes.filter((o) => o.outcome === 'abandoned').length,
+    errors: outcomes.filter((o) => o.outcome === 'error').length,
+  };
+}
+
 async function runHealth(db: any): Promise<StageResult> {
   const health = await checkMoneyHealth(db);
   return {
@@ -137,6 +204,19 @@ async function run(req: NextRequest) {
   // be the only body consumer, which it is here.
   const rawBody = await req.text().catch(() => '');
   const auth = await verifyCronRequest(req, rawBody);
+
+  // Transition mode can succeed via the bearer secret while QStash verification
+  // failed. That is a working payout (good) and a broken signing configuration
+  // (must not be silent). Log it on every occurrence so the misconfiguration is
+  // fixed instead of masked by a valid secret forever.
+  if (auth.ok && auth.reason?.startsWith('qstash_unverified:')) {
+    console.warn(
+      `[cron tick] accepted via bearer, but QStash did not verify (${auth.reason.slice('qstash_unverified:'.length)}); ` +
+        `verify mode=${cronAuthMode()}. Signature failing while the secret works usually means ` +
+        `APP_BASE_URL does not match the signed destination, or the signing keys have rotated.`
+    );
+  }
+
   if (!auth.ok) {
     // Log the real reason (missing key vs forged signature) but never return it:
     // telling an attacker which check failed tells them what to fix.
@@ -167,6 +247,9 @@ async function run(req: NextRequest) {
 
   for (const [name, fn] of [
     ['payouts', runPayouts],
+    // Deposits before health, so health reports the queue after this run has
+    // already tried to settle anything stale.
+    ['deposits', runDeposits],
     ['health', runHealth],
     ['loan_reminders', runLoanReminders],
   ] as const) {
