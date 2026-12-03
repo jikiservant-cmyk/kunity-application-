@@ -136,5 +136,20 @@ export function memberMoneyResult(result: unknown): NextResponse {
     body.message = 'This request was already processed. No new transaction was made.';
   }
 
+  // A withdrawal debits the member inside SQL but the money leaves separately
+  // (see lib/payments/payout-dispatcher). Reporting a bare "success" hides that
+  // distinction, so state it explicitly: the client should say "on its way",
+  // never "paid", until the payout row reaches 'sent'.
+  //
+  // The RPC returns payout_status 'pending' because the dispatch happens after
+  // it commits. The route upgrades this to the dispatcher's real outcome.
+  const payoutStatus = record.payout_status;
+  if (typeof payoutStatus === 'string') {
+    body.payout = {
+      status: payoutStatus,
+      payoutId: typeof record.payout_id === 'string' ? record.payout_id : null,
+    };
+  }
+
   return NextResponse.json(body);
 }

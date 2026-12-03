@@ -103,8 +103,9 @@ export interface MoneyWatchResult {
  * Read kunity.payout_queue_health() and alert on anything a human must act on.
  *
  * Thresholds are deliberately conservative: a payout that has sat pending for
- * more than 15 minutes is already abnormal (a scheduler runs every minute), and
- * any needs_review row is by definition money that did not go out cleanly.
+ * more than 15 minutes is already abnormal (the withdrawal route dispatches
+ * inline, and a scheduler — where one is configured — runs every few minutes),
+ * and any needs_review row is by definition money that did not go out cleanly.
  */
 export async function checkMoneyHealth(
   db: SupabaseClient,
@@ -215,9 +216,18 @@ export async function checkMoneyHealth(
     await raiseAlert({
       severity: 'warning',
       code: 'payouts_pending_too_long',
+      // Do not claim the dispatcher "runs every minute". On 2026-12-03 it did
+      // not run at all: no scheduler was ever wired to /api/cron/tick, so a
+      // real withdrawal sat pending with attempts = 0 and this text would have
+      // sent an operator looking for a failing job that did not exist. State
+      // what is actually observed — the row is old and unclaimed — and let the
+      // attempts count say whether anything ever tried.
       message:
         `Oldest pending payout is ${Math.round(result.oldestPendingAgeSeconds / 60)} minute(s) old. ` +
-        `The dispatcher runs every minute, so either nothing is scheduling it or it is failing.`,
+        `A pending payout means the member has been debited and not paid. Check ` +
+        `kunity.withdrawal_payouts.attempts: 0 means nothing has ever tried to send it ` +
+        `(no scheduler on /api/cron/tick, or the withdrawal predates inline dispatch); ` +
+        `a non-zero count means a send is failing.`,
       details: { oldest_pending_age_seconds: result.oldestPendingAgeSeconds, threshold },
     });
     result.raised.push('payouts_pending_too_long');

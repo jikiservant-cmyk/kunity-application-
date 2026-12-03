@@ -9,7 +9,7 @@
  * Run: node --import ./test/lib/ts-resolve.mjs test/cron-tick-tests.mjs
  */
 import assert from 'node:assert/strict';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { register } from 'node:module';
 
 const SECRET = 'cron_test_secret_0123456789';
@@ -101,20 +101,27 @@ const fake = {
 
 globalThis.__FAKE_SUPABASE_CLIENT__ = fake;
 
-const stubUrl = pathToFileURL('/home/user/kunity-application-/test/lib/__stub-supabase.mjs').href;
+// Resolved from THIS file, never from a hardcoded checkout path (see
+// najiki-webhook-e2e-tests.mjs: an absolute path passes locally and fails on CI).
+const ROOT_DIR = new URL('../', import.meta.url); // repository root
+const REPO_ROOT = fileURLToPath(ROOT_DIR); // plain path; the loader concatenates it
+const stubUrl = new URL('test/lib/__stub-supabase.mjs', ROOT_DIR).href;
+const nextServerUrl = new URL('node_modules/next/server.js', ROOT_DIR).href;
 register(
   'data:text/javascript,' +
     encodeURIComponent(`
 import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL as pfu } from 'node:url';
-const ROOT = '/home/user/kunity-application-/';
+// The loader body runs as its own module, so it cannot read import.meta.url
+// of this file; the value is substituted in at build time.
+const ROOT = ${JSON.stringify(REPO_ROOT)};
 
 export async function resolve(specifier, context, nextResolve) {
   if (specifier === '@supabase/supabase-js') {
     return { url: ${JSON.stringify(stubUrl)}, shortCircuit: true };
   }
   if (specifier === 'next/server') {
-    return { url: ${JSON.stringify(pathToFileURL('/home/user/kunity-application-/node_modules/next/server.js').href)}, shortCircuit: true };
+    return { url: ${JSON.stringify(nextServerUrl)}, shortCircuit: true };
   }
 
   // The app uses the tsconfig path alias '@/...'. Node knows nothing about it.
@@ -136,6 +143,19 @@ export async function resolve(specifier, context, nextResolve) {
     return { url: pfu(base).href, shortCircuit: true };
   }
   return nextResolve(specifier, context);
+}
+
+// Next ships server.js as CommonJS. Resolving straight to the file discards CJS
+// named-export detection, so NextResponse would be undefined in the routes.
+export async function load(url, context, nextLoad) {
+  // Compare on the resolved tail, not the literal URL: Node canonicalises
+  // symlinks, so with a linked node_modules the loaded URL is the real path and
+  // a strict equality test silently never fires.
+  if (url.endsWith('/node_modules/next/server.js')) {
+    const r = await nextLoad(url, context);
+    return { ...r, format: 'commonjs' };
+  }
+  return nextLoad(url, context);
 }`),
   import.meta.url
 );

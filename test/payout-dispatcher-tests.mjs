@@ -21,6 +21,8 @@ const {
   settlePayout,
   dispatchPendingPayouts,
   reconcileUnconfirmedPayouts,
+  recoverOrphanedPayouts,
+  ORPHANED_CLAIM_AFTER_MS,
 } = await import('../lib/payments/payout-dispatcher.ts');
 
 const results = [];
@@ -38,6 +40,10 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
 
   const tableApi = (table) => {
     let filter = {};
+    const matchesFilter = (p) =>
+      Object.entries(filter).every(([k, v]) =>
+        v === null ? p[k] === null || p[k] === undefined : p[k] === v
+      );
     const api = {
       select: () => api,
       eq: (col, val) => { filter[col] = val; return api; },
@@ -48,9 +54,15 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
       maybeSingle: async () => {
         if (table === 'org_settings') return { data: null };
         if (table === 'organizations') return { data: null };
-        const hit = state.payouts.find((p) => Object.entries(filter).every(([k, v]) => p[k] === v));
+        const hit = state.payouts.find(matchesFilter);
         return { data: hit ? { ...hit } : null, error: null };
       },
+      // `select(...).eq(...).order(...).limit(...)` awaited without maybeSingle.
+      // The claim uses this shape AND passes an explicit payout id, so the fake
+      // must apply the filters exactly as PostgREST would — otherwise a test
+      // "proves" a targeted claim is targeted when it is not.
+      then: (resolve) =>
+        Promise.resolve({ data: state.payouts.filter(matchesFilter), error: null }).then(resolve),
       // Filter-accumulating update chain. Supports eq (equality) and is (null
       // test), which is what the claim condition and the reconciliation query
       // actually use.
@@ -73,7 +85,6 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
         };
         return chain;
       },
-      then: (resolve) => Promise.resolve({ data: state.payouts, error: null }).then(resolve),
     };
     return api;
   };
@@ -493,6 +504,146 @@ console.log('\n== round 22: an ambiguous send must NOT claim a provider verdict 
     !calls.some((c) => c.name === 'reverse_failed_payout'));
   record('the row stays parked as sending for reconciliation', out.reversed === false);
   record('it is reported as retry, not failed', out.outcome === 'retry', out.outcome);
+}
+
+// ---------------------------------------------------------------------------
+// Targeted dispatch.
+//
+// Live incident: a member withdrew UGX 2,500 and was debited, but the payout row
+// sat 'pending' with attempts = 0 forever because no scheduler was ever wired to
+// /api/cron/payouts. The withdrawal route now drains the payout it just created.
+//
+// The drain must be TARGETED. If it simply took the oldest pending row, one
+// stuck row at the head of the queue would starve every later withdrawal — the
+// same bug, permanently.
+// ---------------------------------------------------------------------------
+console.log('\n== targeted dispatch (the "wallet deducted, money never arrived" fix) ==');
+{
+  // The stuck row is OLDER, so an untargeted drain would claim it first.
+  const olderStuck = baseRow({
+    id: 'payout-stuck',
+    created_at: '2026-11-01T00:00:00Z',
+    status: 'pending',
+    failure_reason: 'unconfirmed:awaiting_reconciliation',
+  });
+  // The row this withdrawal just created is NEWER.
+  const fresh = baseRow({
+    id: 'payout-fresh',
+    created_at: '2026-11-02T00:00:00Z',
+    status: 'pending',
+    failure_reason: null,
+  });
+
+  const sent = [];
+  const db = makeDb({ payouts: [olderStuck, fresh] });
+  const outcomes = await dispatchPendingPayouts(
+    { db, sender: async (req) => { sent.push(req.idempotencyKey); return {
+      ok: true, ambiguous: false, status: 'success',
+      payoutId: 'np-2', reference: 'REF2', providerPayoutId: 'PP2',
+      amount: 5000, currency: 'UGX', failureReason: null, fundingStatus: 'backed',
+      httpStatus: 200, raw: {},
+    }; } },
+    'org-1',
+    1,
+    'payout-fresh'
+  );
+
+  record('a targeted dispatch sends the requested payout even when an older row is pending',
+    sent.includes('kunity-payout-payout-fresh'), JSON.stringify(sent));
+  record('it does not send the older stuck row',
+    !sent.includes('kunity-payout-payout-stuck'), JSON.stringify(sent));
+  record('the targeted payout reaches a terminal state', outcomes[0]?.outcome === 'sent', outcomes[0]?.outcome);
+
+  const stuckAfter = db.state.payouts.find((p) => p.id === 'payout-stuck');
+  record('the older stuck row is left untouched, not silently skipped or reversed',
+    stuckAfter.status === 'pending', stuckAfter.status);
+}
+{
+  const db = makeDb({ payouts: [baseRow({ id: 'payout-a', status: 'pending' })] });
+  const sent = [];
+  const outcomes = await dispatchPendingPayouts(
+    { db, sender: async (req) => { sent.push(req.idempotencyKey); return {
+      ok: true, ambiguous: false, status: 'success',
+      payoutId: 'np-3', reference: 'REF3', providerPayoutId: 'PP3',
+      amount: 5000, currency: 'UGX', failureReason: null, fundingStatus: 'backed',
+      httpStatus: 200, raw: {},
+    }; } },
+    'org-1',
+    1,
+    'payout-does-not-exist'
+  );
+  record('a targeted dispatch for an unknown/already-sent payout sends nothing',
+    sent.length === 0 && outcomes.length === 0, `${JSON.stringify(sent)} ${outcomes.length}`);
+
+  const otherAfter = db.state.payouts.find((p) => p.id === 'payout-a');
+  record('and it does not fall back to draining an unrelated pending payout',
+    otherAfter.status === 'pending', otherAfter.status);
+}
+
+// ---------------------------------------------------------------------------
+// Interrupted claims.
+//
+// The inline send runs inside an HTTP request, so the host can kill it mid-send.
+// The row is then 'sending' with failure_reason IS NULL — a shape reconciliation
+// never selects, because it only looks for 'unconfirmed:awaiting_reconciliation'.
+// Left alone, the member's money is in limbo with no automatic path out.
+// ---------------------------------------------------------------------------
+console.log('\n== a claim whose worker died can be recovered, and never re-sent ==');
+{
+  // Claimed moments ago: a send may still be running, so recovery must wait.
+  const justNow = new Date().toISOString();
+  const orphan = baseRow({
+    id: 'payout-orphan',
+    status: 'sending',
+    failure_reason: null,
+    created_at: justNow,
+    claimed_at: justNow,
+    updated_at: justNow,
+  });
+  const db = makeDb({ payouts: [orphan] });
+
+  // A row that was just claimed must NOT be touched: a send may still be running.
+  const tooSoon = await recoverOrphanedPayouts({ db }, 'org-1', 10);
+  record('a claim that is still in flight is left alone', tooSoon === 0, String(tooSoon));
+  record('and it keeps its null failure_reason',
+    db.state.payouts[0].failure_reason === null, String(db.state.payouts[0].failure_reason));
+
+  // Age past the window (simulated with a zero-length window): now it is marked.
+  const recovered = await recoverOrphanedPayouts({ db }, 'org-1', 10, 0);
+  record('an interrupted claim is marked for reconciliation', recovered === 1, String(recovered));
+  record('the marker is the one the reconciler already understands',
+    db.state.payouts[0].failure_reason === 'unconfirmed:awaiting_reconciliation',
+    String(db.state.payouts[0].failure_reason));
+  record('it stays sending, so it is still not claimable and cannot be re-sent',
+    db.state.payouts[0].status === 'sending', String(db.state.payouts[0].status));
+  record('recovery never calls the sender',
+    db.log.updates.every((u) => u.patch.status === undefined),
+    JSON.stringify(db.log.updates.map((u) => Object.keys(u.patch))));
+  record('recovery never calls reverse_failed_payout',
+    !db.log.rpc.some((c) => c.fn === 'reverse_failed_payout'),
+    JSON.stringify(db.log.rpc.map((c) => c.fn)));
+
+  const again = await recoverOrphanedPayouts({ db }, 'org-1', 10, 0);
+  record('running it again is a no-op (no double marking)', again === 0, String(again));
+
+  record('the recovery window is longer than any provider call we make (35s)',
+    ORPHANED_CLAIM_AFTER_MS > 35000, String(ORPHANED_CLAIM_AFTER_MS));
+}
+{
+  // A row that settled before recovery ran must not be re-marked.
+  const longAgo = new Date(Date.now() - 3600_000).toISOString();
+  const settled = baseRow({
+    id: 'payout-settled',
+    status: 'sent',
+    failure_reason: null,
+    created_at: longAgo,
+    claimed_at: longAgo,
+    updated_at: longAgo,
+  });
+  const db = makeDb({ payouts: [settled] });
+  const recovered = await recoverOrphanedPayouts({ db }, 'org-1', 10, 0);
+  record('a settled payout is never touched by recovery', recovered === 0, String(recovered));
+  record('and it stays sent', db.state.payouts[0].status === 'sent', String(db.state.payouts[0].status));
 }
 
 console.log(`\n${results.filter((r) => r.pass).length}/${results.length} passed`);

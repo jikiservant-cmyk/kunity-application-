@@ -791,6 +791,33 @@ export default function MemberDashboard() {
           body: JSON.stringify({ action: 'withdraw', amount, accountId: wallet.id, payoutPhone: chosenPhone })
         });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
+
+        // The wallet is debited first and the money is sent separately, so say
+        // which of the two actually happened. Silently closing the sheet let a
+        // member believe they had been paid when the payout had never left —
+        // the exact confusion behind "wallet deducted but money never arrived".
+        const body = await res.json().catch(() => null);
+        const payoutState = body?.payout?.status;
+        // A payout that was reversed must never be described as sent, even if a
+        // stale read reported 'sent': the reversal is the fact that matters.
+        const wasReversed = body?.result?.reversed === true;
+        if (wasReversed || payoutState === 'failed') {
+          // The server reverses the debit on a definite failure, so say so.
+          setNotice({
+            tone: 'error',
+            text: 'That payout could not be sent, so the amount has been returned to your wallet. Please contact your SACCO if it does not appear shortly.'
+          });
+        } else if (payoutState === 'sent') {
+          setNotice({
+            tone: 'success',
+            text: 'Withdrawal sent. The money is on its way to your Mobile Money — you will get a confirmation SMS.'
+          });
+        } else {
+          setNotice({
+            tone: 'success',
+            text: 'Withdrawal received and your payout is being processed. You will get a confirmation SMS as soon as the money is sent.'
+          });
+        }
       } catch(e:any) {
         showError(e.message || 'Something went wrong. Please try again.');
       }

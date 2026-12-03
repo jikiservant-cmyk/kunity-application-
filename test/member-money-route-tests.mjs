@@ -197,6 +197,14 @@ out.strayNotFoundWording = await status({ message: 'some internal thing was not 
 
 out.replay = await result({ success: true, replayed: true, new_balance: 100 });
 out.first = await result({ success: true, new_balance: 100 });
+// A withdrawal debits inside SQL, then pays out separately. The response must
+// not read as "done" while the payout is still queued.
+out.withdrawPending = await result({ success: true, payout_status: 'pending', payout_id: 'p-1', new_balance: 100 });
+out.withdrawSent = await result({ success: true, payout_status: 'sent', payout_id: 'p-1', new_balance: 100 });
+out.depositNoPayout = await result({ success: true, new_balance: 100 });
+// A reversed payout must be distinguishable from a sent one, because the member
+// app must never say "sent" for money that was put back.
+out.withdrawReversed = await result({ success: true, payout_status: 'failed', payout_id: 'p-2', reversed: true, new_balance: 100 });
 
 console.log('__JSON__' + JSON.stringify(out));
 }
@@ -272,6 +280,27 @@ record('a replayed result is marked replayed', mapped.replay.body.replayed === t
 record('a replayed result tells the client nothing new happened',
   /already processed/i.test(mapped.replay.body.message || ''));
 record('a first result is not marked replayed', mapped.first.body.replayed === false);
+
+// The live bug this pins down: a withdrawal returned a bare success while the
+// payout had never been sent, so nothing in the response told anyone the money
+// was still owed. The response now carries the payout state.
+record('a queued withdrawal exposes its payout status instead of reading as settled',
+  mapped.withdrawPending.body.payout?.status === 'pending',
+  JSON.stringify(mapped.withdrawPending.body.payout));
+record('the payout id is returned so the member can be traced',
+  mapped.withdrawPending.body.payout?.payoutId === 'p-1',
+  String(mapped.withdrawPending.body.payout?.payoutId));
+record('a settled withdrawal reports sent',
+  mapped.withdrawSent.body.payout?.status === 'sent',
+  String(mapped.withdrawSent.body.payout?.status));
+record('a reversed payout reports failed, not sent',
+  mapped.withdrawReversed.body.payout?.status === 'failed' &&
+    mapped.withdrawReversed.body.result?.reversed === true,
+  JSON.stringify({ status: mapped.withdrawReversed.body.payout?.status, reversed: mapped.withdrawReversed.body.result?.reversed }));
+
+record('a movement with no payout (a deposit, a repayment) gains no payout field',
+  mapped.depositNoPayout.body.payout === undefined,
+  JSON.stringify(mapped.depositNoPayout.body.payout));
 
 // ---------------------------------------------------------------------------
 const failed = results.filter((r) => !r).length;

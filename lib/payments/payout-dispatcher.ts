@@ -2,9 +2,23 @@
 // Withdrawal payout dispatcher
 //
 // kunity.member_withdraw_atomic debits the member and writes a row into
-// kunity.withdrawal_payouts with status 'pending'. Until now nothing ever
-// drained that queue, so a member could be debited and never paid. This is the
-// consumer.
+// kunity.withdrawal_payouts with status 'pending'. This is the consumer.
+//
+// TWO CALLERS, and why both exist:
+//
+//   1. /api/member/transactions — immediately after it creates a payout, it
+//      drains that ONE payout (targeted by id). Live evidence forced this: no
+//      scheduler was ever wired to /api/cron/tick or /api/cron/payouts, so a
+//      real UGX 2,500 withdrawal sat 'pending' with attempts = 0 and the money
+//      never moved. Settlement must not depend on an operator remembering to
+//      configure cron.
+//   2. /api/cron/payouts and /api/cron/tick — the backlog drain for rows left
+//      behind by an inline failure, an ambiguous send, or the withdrawal route
+//      timing out. Still the right way to run this at scale.
+//
+// Both paths are safe together because the claim is a conditional UPDATE on
+// (status = 'pending', attempts = the value just read) and the provider send
+// carries an idempotency key derived from the payout id.
 //
 // FLOW, and why each step is where it is:
 //
@@ -73,8 +87,12 @@ export interface PayoutOutcome {
  * without a separate advisory lock: only one UPDATE can move a row out of
  * 'pending'.
  */
-export async function claimNextPayout(db: any, organizationId: string): Promise<PayoutRow | null> {
-  const { data: candidates, error } = await db
+export async function claimNextPayout(
+  db: any,
+  organizationId: string,
+  payoutId?: string
+): Promise<PayoutRow | null> {
+  let candidatesQuery = db
     .schema('kunity')
     .from('withdrawal_payouts')
     // attempts is read here so the claim can increment it: it is the only
@@ -82,7 +100,14 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
     // attempted" from "attempted N times and never resolved".
     .select('id, attempts')
     .eq('organization_id', organizationId)
-    .eq('status', 'pending')
+    .eq('status', 'pending');
+
+  // Targeted claim: the member-facing withdrawal path drains the payout it just
+  // created rather than whatever happens to be oldest. Without this, one stuck
+  // row at the head of the queue would starve every later withdrawal.
+  if (payoutId) candidatesQuery = candidatesQuery.eq('id', payoutId);
+
+  const { data: candidates, error } = await candidatesQuery
     .order('created_at', { ascending: true })
     .limit(25);
 
@@ -287,16 +312,103 @@ export async function settlePayout(
 }
 
 /** Drain the queue for one organization. Bounded so a cron call cannot run forever. */
+/**
+ * How long a row may sit in 'sending' with NO failure_reason before it is
+ * treated as an interrupted claim.
+ *
+ * That shape is produced when a worker dies between claiming the row and
+ * recording an outcome — a process kill, a deploy, or (the case that matters
+ * here) the host terminating a request while it is talking to the provider.
+ * Before this, nothing ever looked at those rows: reconciliation selects only
+ * failure_reason = 'unconfirmed:awaiting_reconciliation', so a killed send left
+ * the member's money in limbo with no automatic path out.
+ *
+ * It is deliberately longer than any provider call we make (35 s) so a send that
+ * is merely slow is never polled while still in flight. Polling is read-only and
+ * safe to repeat — it never re-sends.
+ */
+export const ORPHANED_CLAIM_AFTER_MS = 2 * 60 * 1000;
+
+/**
+ * Move interrupted claims into the reconcilable state.
+ *
+ * This does NOT send, reverse, or change any amount. It only attaches the
+ * standard "awaiting reconciliation" marker to a row that already looks
+ * reconciled-by-nobody, after it has been untouched for long enough that no send
+ * can still be in progress. Reconciliation then polls NaJiki and drives it to a
+ * terminal state on a later pass.
+ *
+ * The update is conditional (sending + null reason + old enough), so it cannot
+ * overwrite a row that resolved in the meantime, and the marker it writes is
+ * exactly the one the reconciler already understands.
+ */
+export async function recoverOrphanedPayouts(
+  deps: DispatcherDeps,
+  organizationId: string,
+  max = 10,
+  olderThanMs = ORPHANED_CLAIM_AFTER_MS
+): Promise<number> {
+  const { db } = deps;
+  const cutoff = new Date(Date.now() - olderThanMs).toISOString();
+
+  const { data: orphans, error } = await db
+    .schema('kunity')
+    .from('withdrawal_payouts')
+    .select('id, claimed_at, updated_at, created_at')
+    .eq('organization_id', organizationId)
+    .eq('status', 'sending')
+    .is('failure_reason', null)
+    .order('updated_at', { ascending: true })
+    .limit(max);
+
+  if (error || !orphans?.length) return 0;
+
+  let marked = 0;
+  for (const row of orphans as any[]) {
+    const touched = row.claimed_at || row.updated_at || row.created_at;
+    const touchedMs = touched ? Date.parse(touched) : 0;
+    // Still in flight, or an unparseable timestamp we refuse to guess at.
+    if (!Number.isFinite(touchedMs) || touchedMs > Date.parse(cutoff)) continue;
+
+    const { data: updated, error: updateErr } = await db
+      .schema('kunity')
+      .from('withdrawal_payouts')
+      .update({
+        failure_reason: 'unconfirmed:awaiting_reconciliation',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', row.id)
+      .eq('status', 'sending') // never stomp a row that settled meanwhile
+      .is('failure_reason', null)
+      .select('id')
+      .maybeSingle();
+
+    if (!updateErr && updated) {
+      marked += 1;
+      await raiseAlert({
+        severity: 'warning',
+        code: 'payout_orphaned_claim_recovered',
+        message:
+          'A payout was claimed but never recorded an outcome (the worker or request died mid-send). ' +
+          'It has been marked for reconciliation. Nothing was re-sent or reversed.',
+        details: { payout_id: row.id, untouched_since: touched },
+      });
+    }
+  }
+  return marked;
+}
+
 export async function dispatchPendingPayouts(
   deps: DispatcherDeps,
   organizationId: string,
-  max = 10
+  max = 10,
+  payoutId?: string
 ): Promise<PayoutOutcome[]> {
   const { db } = deps;
   const outcomes: PayoutOutcome[] = [];
 
   for (let i = 0; i < max; i += 1) {
-    const row = await claimNextPayout(db, organizationId);
+    const row = await claimNextPayout(db, organizationId, payoutId);
     if (!row) break;
 
     if (!row.destination_phone) {

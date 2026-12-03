@@ -13,6 +13,7 @@ cumulative and carries a Round N section per pass. Start there.
 
 | File | What it covers |
 |---|---|
+| `INCIDENT_2026-12-03_DEPOSIT_AND_PAYOUT.md` | **Live incidents.** Deposit refused with a plan present; withdrawal debited but never paid (no scheduler). Includes the outstanding UGX 2,500. |
 | `SECURITY_PENTEST_REPORT.md` | Cumulative security record. Rounds 1–4. **Start here.** |
 | `AUDIT_2026-11-30.md` | Full application audit: routes, RLS, money paths. |
 | `MONEY_ENGINE_PENTEST_REPORT.md` | Money engine attack surfaces. |
