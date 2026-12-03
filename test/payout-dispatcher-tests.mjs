@@ -38,6 +38,10 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
 
   const tableApi = (table) => {
     let filter = {};
+    const matchesFilter = (p) =>
+      Object.entries(filter).every(([k, v]) =>
+        v === null ? p[k] === null || p[k] === undefined : p[k] === v
+      );
     const api = {
       select: () => api,
       eq: (col, val) => { filter[col] = val; return api; },
@@ -48,9 +52,15 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
       maybeSingle: async () => {
         if (table === 'org_settings') return { data: null };
         if (table === 'organizations') return { data: null };
-        const hit = state.payouts.find((p) => Object.entries(filter).every(([k, v]) => p[k] === v));
+        const hit = state.payouts.find(matchesFilter);
         return { data: hit ? { ...hit } : null, error: null };
       },
+      // `select(...).eq(...).order(...).limit(...)` awaited without maybeSingle.
+      // The claim uses this shape AND passes an explicit payout id, so the fake
+      // must apply the filters exactly as PostgREST would — otherwise a test
+      // "proves" a targeted claim is targeted when it is not.
+      then: (resolve) =>
+        Promise.resolve({ data: state.payouts.filter(matchesFilter), error: null }).then(resolve),
       // Filter-accumulating update chain. Supports eq (equality) and is (null
       // test), which is what the claim condition and the reconciliation query
       // actually use.
@@ -73,7 +83,6 @@ function makeDb({ payouts = [], rpcResult = { reversed: true }, tenantCode = 'ku
         };
         return chain;
       },
-      then: (resolve) => Promise.resolve({ data: state.payouts, error: null }).then(resolve),
     };
     return api;
   };
@@ -493,6 +502,80 @@ console.log('\n== round 22: an ambiguous send must NOT claim a provider verdict 
     !calls.some((c) => c.name === 'reverse_failed_payout'));
   record('the row stays parked as sending for reconciliation', out.reversed === false);
   record('it is reported as retry, not failed', out.outcome === 'retry', out.outcome);
+}
+
+// ---------------------------------------------------------------------------
+// Targeted dispatch.
+//
+// Live incident: a member withdrew UGX 2,500 and was debited, but the payout row
+// sat 'pending' with attempts = 0 forever because no scheduler was ever wired to
+// /api/cron/payouts. The withdrawal route now drains the payout it just created.
+//
+// The drain must be TARGETED. If it simply took the oldest pending row, one
+// stuck row at the head of the queue would starve every later withdrawal — the
+// same bug, permanently.
+// ---------------------------------------------------------------------------
+console.log('\n== targeted dispatch (the "wallet deducted, money never arrived" fix) ==');
+{
+  // The stuck row is OLDER, so an untargeted drain would claim it first.
+  const olderStuck = baseRow({
+    id: 'payout-stuck',
+    created_at: '2026-11-01T00:00:00Z',
+    status: 'pending',
+    failure_reason: 'unconfirmed:awaiting_reconciliation',
+  });
+  // The row this withdrawal just created is NEWER.
+  const fresh = baseRow({
+    id: 'payout-fresh',
+    created_at: '2026-11-02T00:00:00Z',
+    status: 'pending',
+    failure_reason: null,
+  });
+
+  const sent = [];
+  const db = makeDb({ payouts: [olderStuck, fresh] });
+  const outcomes = await dispatchPendingPayouts(
+    { db, sender: async (req) => { sent.push(req.idempotencyKey); return {
+      ok: true, ambiguous: false, status: 'success',
+      payoutId: 'np-2', reference: 'REF2', providerPayoutId: 'PP2',
+      amount: 5000, currency: 'UGX', failureReason: null, fundingStatus: 'backed',
+      httpStatus: 200, raw: {},
+    }; } },
+    'org-1',
+    1,
+    'payout-fresh'
+  );
+
+  record('a targeted dispatch sends the requested payout even when an older row is pending',
+    sent.includes('kunity-payout-payout-fresh'), JSON.stringify(sent));
+  record('it does not send the older stuck row',
+    !sent.includes('kunity-payout-payout-stuck'), JSON.stringify(sent));
+  record('the targeted payout reaches a terminal state', outcomes[0]?.outcome === 'sent', outcomes[0]?.outcome);
+
+  const stuckAfter = db.state.payouts.find((p) => p.id === 'payout-stuck');
+  record('the older stuck row is left untouched, not silently skipped or reversed',
+    stuckAfter.status === 'pending', stuckAfter.status);
+}
+{
+  const db = makeDb({ payouts: [baseRow({ id: 'payout-a', status: 'pending' })] });
+  const sent = [];
+  const outcomes = await dispatchPendingPayouts(
+    { db, sender: async (req) => { sent.push(req.idempotencyKey); return {
+      ok: true, ambiguous: false, status: 'success',
+      payoutId: 'np-3', reference: 'REF3', providerPayoutId: 'PP3',
+      amount: 5000, currency: 'UGX', failureReason: null, fundingStatus: 'backed',
+      httpStatus: 200, raw: {},
+    }; } },
+    'org-1',
+    1,
+    'payout-does-not-exist'
+  );
+  record('a targeted dispatch for an unknown/already-sent payout sends nothing',
+    sent.length === 0 && outcomes.length === 0, `${JSON.stringify(sent)} ${outcomes.length}`);
+
+  const otherAfter = db.state.payouts.find((p) => p.id === 'payout-a');
+  record('and it does not fall back to draining an unrelated pending payout',
+    otherAfter.status === 'pending', otherAfter.status);
 }
 
 console.log(`\n${results.filter((r) => r.pass).length}/${results.length} passed`);

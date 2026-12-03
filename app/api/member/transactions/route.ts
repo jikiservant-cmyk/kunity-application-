@@ -208,6 +208,120 @@ export async function POST(req: NextRequest) {
       if (error) return memberMoneyError(error);
       result = data;
 
+      // -------------------------------------------------------- dispatch ----
+      // The RPC debited the member and queued a kunity.withdrawal_payouts row
+      // in 'pending' — atomically, so the ledger and the queue cannot disagree.
+      // Something must then drain that queue, or the member is debited and never
+      // paid.
+      //
+      // Until now the ONLY drainer was /api/cron/payouts (and /api/cron/tick).
+      // Nothing was scheduled against either on this deployment, so a live
+      // withdrawal sat in 'pending' with attempts = 0 forever. That is exactly
+      // what a member reports as "wallet deducted but money never arrived".
+      //
+      // So the request that creates the payout now also drains it. This does not
+      // replace the scheduler — it makes the common case independent of one,
+      // and it is safe either way:
+      //   • the claim is a conditional UPDATE (pending -> sending) that also
+      //     matches the attempts count, so a cron running at the same moment
+      //     cannot double-send;
+      //   • the send uses an idempotency key derived from the payout id, so a
+      //     retry by either path is deduplicated by NaJiki;
+      //   • a failure here must never fail the withdrawal: the money has already
+      //     moved and the queue row is visible. It is caught and reported.
+      //
+      // Targeted at THIS payout (max = 1, explicit id) so the member waits only
+      // for their own send, and so one stuck row at the head of the queue cannot
+      // starve later withdrawals.
+      try {
+        const { dispatchPendingPayouts, reconcileUnconfirmedPayouts } = await import(
+          '@/lib/payments/payout-dispatcher'
+        );
+        const payoutId = (result as any)?.payout_id ? String((result as any).payout_id) : undefined;
+
+        // Preflight. A payout left 'sending' by an interrupted request cannot be
+        // claimed again (that is what prevents a double payment). Targeted claims
+        // filter on this id AND status = 'pending', so such a row simply will not
+        // match — no special handling needed, and no risk of it starving later
+        // withdrawals.
+        //
+        // This read only avoids a pointless dispatcher round-trip when something
+        // else (a scheduler, or a retry of the same request) already settled it
+        // between the RPC committing and this line.
+        let alreadySettled = false;
+        if (payoutId) {
+          const { data: own } = await supabaseAdminLocal
+            .schema('kunity')
+            .from('withdrawal_payouts')
+            .select('id, status')
+            .eq('id', payoutId)
+            .maybeSingle();
+
+          if ((own as any)?.status && (own as any).status !== 'pending') {
+            console.info(
+              `[member/transactions] payout ${payoutId} is already '${(own as any).status}'; not sending again`
+            );
+            alreadySettled = true;
+          }
+        }
+
+        const outcomes = alreadySettled
+          ? []
+          : await dispatchPendingPayouts(
+              { db: supabaseAdminLocal },
+              member.organization_id,
+              1,
+              payoutId
+            );
+
+        const mine = outcomes.find((o: any) => o.payoutId === (result as any)?.payout_id);
+        if (mine) {
+          console.info(`[member/transactions] payout ${mine.payoutId} -> ${mine.outcome}`);
+
+          // An ambiguous send parks in 'sending' and only reconciliation can
+          // resolve it. With no scheduler running it would sit there forever, so
+          // this request nudges reconciliation — but only for its own ambiguous
+          // payout, and only one row. It will normally report "too recent to
+          // poll" (the row is seconds old), which is the correct answer; the
+          // value is that each later withdrawal drains an older stuck row.
+          // A scheduler remains the proper fix.
+          if (mine.outcome === 'retry') {
+            try {
+              await reconcileUnconfirmedPayouts(
+                { db: supabaseAdminLocal },
+                member.organization_id,
+                1
+              );
+            } catch (reconcileErr) {
+              console.warn(
+                '[member/transactions] inline payout reconciliation failed:',
+                errorMessage(reconcileErr, '')
+              );
+            }
+          }
+
+          // Reflect what actually happened, not what the RPC predicted. The RPC
+          // commits before any send, so it can only ever say 'pending'.
+          //   sent    -> 'sent'      the provider accepted it
+          //   failed  -> 'failed'    the debit was reversed
+          //   retry   -> 'sending'   ambiguous; reconciliation resolves it
+          const observed =
+            mine.outcome === 'sent'
+              ? 'sent'
+              : mine.outcome === 'failed'
+                ? 'failed'
+                : 'sending';
+          result = { ...(result as any), payout_status: observed, reversed: mine.reversed };
+        }
+      } catch (dispatchErr) {
+        // The withdrawal is committed; the row stays 'pending' for the scheduler
+        // and for reconciliation. Never surface this as a failed withdrawal.
+        console.error(
+          '[member/transactions] inline payout dispatch failed (payout left pending):',
+          errorMessage(dispatchErr, '')
+        );
+      }
+
     } else if (action === 'loan') {
       const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_apply_loan_for_product', {
         p_member_id: member.id,

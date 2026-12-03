@@ -236,7 +236,34 @@ export async function POST(req: Request) {
     if (isMemberCaller && requestedType === 'deposit') {
       const selected = body.savingsMembershipId;
       if (typeof selected !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selected)) {
-        return NextResponse.json({ error: 'Choose a savings plan before depositing.' }, { status: 400, headers: corsHeaders });
+        // Do NOT tell the member to "choose a savings plan" here. They almost
+        // certainly did choose one: the member app's own guard refuses an empty
+        // selection (with different wording) before it ever calls this route, so
+        // a missing id means the request reached us without the field. Blaming
+        // the selection sent us hunting a data problem that did not exist.
+        //
+        // A stale client bundle is the realistic cause: it posts this route
+        // without savingsMembershipId. Report it as such, and log enough to
+        // tell a stale client from a genuine data problem.
+        console.warn(
+          '[payments/intent] deposit intent arrived without a usable savingsMembershipId',
+          {
+            memberId: finalMemberId,
+            organizationId: finalOrganizationId,
+            receivedType: typeof selected,
+            receivedValue: typeof selected === 'string' ? selected.slice(0, 64) : null,
+            userAgent: req.headers.get('user-agent')?.slice(0, 160) ?? null,
+          }
+        );
+        return NextResponse.json(
+          {
+            error:
+              'Your app is out of date — it did not send the savings plan with this deposit. ' +
+              'Please close the app completely and open it again, then retry. No money was taken.',
+            code: 'DEPOSIT_PLAN_NOT_SENT',
+          },
+          { status: 400, headers: corsHeaders }
+        );
       }
       const { data: membership, error: membershipError } = await supabaseAdminLocal2
         .schema('kunity').from('member_savings')

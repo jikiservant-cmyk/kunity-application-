@@ -2,9 +2,23 @@
 // Withdrawal payout dispatcher
 //
 // kunity.member_withdraw_atomic debits the member and writes a row into
-// kunity.withdrawal_payouts with status 'pending'. Until now nothing ever
-// drained that queue, so a member could be debited and never paid. This is the
-// consumer.
+// kunity.withdrawal_payouts with status 'pending'. This is the consumer.
+//
+// TWO CALLERS, and why both exist:
+//
+//   1. /api/member/transactions — immediately after it creates a payout, it
+//      drains that ONE payout (targeted by id). Live evidence forced this: no
+//      scheduler was ever wired to /api/cron/tick or /api/cron/payouts, so a
+//      real UGX 2,500 withdrawal sat 'pending' with attempts = 0 and the money
+//      never moved. Settlement must not depend on an operator remembering to
+//      configure cron.
+//   2. /api/cron/payouts and /api/cron/tick — the backlog drain for rows left
+//      behind by an inline failure, an ambiguous send, or the withdrawal route
+//      timing out. Still the right way to run this at scale.
+//
+// Both paths are safe together because the claim is a conditional UPDATE on
+// (status = 'pending', attempts = the value just read) and the provider send
+// carries an idempotency key derived from the payout id.
 //
 // FLOW, and why each step is where it is:
 //
@@ -73,8 +87,12 @@ export interface PayoutOutcome {
  * without a separate advisory lock: only one UPDATE can move a row out of
  * 'pending'.
  */
-export async function claimNextPayout(db: any, organizationId: string): Promise<PayoutRow | null> {
-  const { data: candidates, error } = await db
+export async function claimNextPayout(
+  db: any,
+  organizationId: string,
+  payoutId?: string
+): Promise<PayoutRow | null> {
+  let candidatesQuery = db
     .schema('kunity')
     .from('withdrawal_payouts')
     // attempts is read here so the claim can increment it: it is the only
@@ -82,7 +100,14 @@ export async function claimNextPayout(db: any, organizationId: string): Promise<
     // attempted" from "attempted N times and never resolved".
     .select('id, attempts')
     .eq('organization_id', organizationId)
-    .eq('status', 'pending')
+    .eq('status', 'pending');
+
+  // Targeted claim: the member-facing withdrawal path drains the payout it just
+  // created rather than whatever happens to be oldest. Without this, one stuck
+  // row at the head of the queue would starve every later withdrawal.
+  if (payoutId) candidatesQuery = candidatesQuery.eq('id', payoutId);
+
+  const { data: candidates, error } = await candidatesQuery
     .order('created_at', { ascending: true })
     .limit(25);
 
@@ -290,13 +315,14 @@ export async function settlePayout(
 export async function dispatchPendingPayouts(
   deps: DispatcherDeps,
   organizationId: string,
-  max = 10
+  max = 10,
+  payoutId?: string
 ): Promise<PayoutOutcome[]> {
   const { db } = deps;
   const outcomes: PayoutOutcome[] = [];
 
   for (let i = 0; i < max; i += 1) {
-    const row = await claimNextPayout(db, organizationId);
+    const row = await claimNextPayout(db, organizationId, payoutId);
     if (!row) break;
 
     if (!row.destination_phone) {
