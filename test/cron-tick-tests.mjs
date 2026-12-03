@@ -226,6 +226,9 @@ await check('an empty queue is a clean 200 and does no work', async () => {
   assert.equal(body.success, true);
   assert.equal(body.stages.payouts.processed, 0);
   assert.equal(body.stages.health.ok, true);
+  // The deposit stage must be present and healthy even with nothing to do.
+  assert.equal(body.stages.deposits.ok, true, 'a quiet deposit sweep must not fail the tick');
+  assert.equal(body.stages.deposits.organizations, 0);
 });
 
 await check('all three stages run, in order payouts -> health -> reminders', async () => {
@@ -238,6 +241,9 @@ await check('all three stages run, in order payouts -> health -> reminders', asy
   const res = await GET(req());
   const body = await res.json();
   assert.ok('payouts' in body.stages && 'health' in body.stages && 'loan_reminders' in body.stages);
+  // Deposits were added as their own stage between payouts and health. A lost
+  // reconciliation stage is money that silently stays invisible.
+  assert.ok('deposits' in body.stages, 'the deposit reconciler must run on every tick');
   assert.equal(body.stages.loan_reminders.ok, true);
 });
 

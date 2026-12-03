@@ -254,6 +254,70 @@ export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
   }
 
   const status = String(body.status ?? '').toLowerCase();
+
+  // ---- A 4xx is a REFUSAL, not an unknown ------------------------------------
+  //
+  // NaJiki answers a bad API key (401), a bad payload (400), a forbidden tenant
+  // (403) or a wrong path (404) with a JSON error body and no `status` field.
+  // That used to parse to status 'unknown', which mapPayoutStatus treats as
+  // "the money may have moved" — so a request NaJiki rejected outright got
+  // parked as possibly-paid and later escalated to unreconcilable, while the
+  // member stayed debited.
+  //
+  //   401/403  the request was never authorised, so no wallet was touched
+  //   400/422  the payload was rejected before any debit
+  //   404/405  nothing is listening at that path (usually a /api suffix bug)
+  //
+  // All of them are definite. Three codes are NOT, and each one is excluded for
+  // a specific reason:
+  //
+  //   408 Request Timeout  the send may still land
+  //   429 Too Many Requests  the first attempt may be in flight
+  //   409 Conflict         THIS IS THE IDEMPOTENCY REPLAY. NaJiki answers a
+  //                        repeated idempotencyKey with 409 plus a `code` that
+  //                        says whether the earlier attempt PAID or FAILED.
+  //                        Treating 409 as a refusal would reverse a member
+  //                        whose money has already left — a double payment.
+  //                        It must reach the duplicate block below.
+  //
+  // 5xx is also not definite: a server error can happen after the debit.
+  const NOT_A_REFUSAL = [408, 409, 429];
+  const nonRetryable4xx =
+    response.status >= 400 &&
+    response.status < 500 &&
+    !NOT_A_REFUSAL.includes(response.status);
+
+  if (nonRetryable4xx) {
+    const reason =
+      (body.error as string) ||
+      (body.message as string) ||
+      (body.failureReason as string) ||
+      `NaJiki refused the payout (HTTP ${response.status})`;
+
+    console.error(
+      `[najiki-payout] NaJiki REFUSED the payout (HTTP ${response.status}): ${reason}. ` +
+        `No transfer was made; the request can be reversed immediately.`
+    );
+
+    return {
+      ...buildPayoutResult({
+        status: 'failed',
+        httpStatus: response.status,
+        amount: Number(body.amount ?? req.amount),
+      }),
+      ok: false,
+      ambiguous: false,
+      // Attempted: we did reach NaJiki. But it refused, so this is a definite
+      // failure rather than an unknown outcome.
+      attempted: true,
+      failureReason: reason,
+      error: reason,
+      reference: (body.reference as string) ?? null,
+      providerPayoutId: (body.providerPayoutId as string) ?? null,
+      raw: body,
+    };
+  }
+
   const result: PayoutResult = {
     ok: response.ok && status === 'success',
     // NaJiki sends `ambiguous` explicitly when the provider call timed out after

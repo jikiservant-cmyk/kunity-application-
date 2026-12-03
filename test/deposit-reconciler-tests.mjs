@@ -1,0 +1,214 @@
+/**
+ * Deposits needed a reconciler and had none.
+ *
+ * WHY THIS FILE EXISTS
+ *
+ *   payment_requests rows are written as 'pending' when a NaJiki intent is
+ *   created. They only become 'success' when a webhook arrives. If that webhook
+ *   is lost, the member closes the tab, or NaJiki never sends it, the row stays
+ *   'pending' forever.
+ *
+ *   Production had 57 such rows. One was a real 5,000 UGX deposit created the
+ *   same afternoon as three stuck payouts. The member's money was invisible to
+ *   kunity and nothing was ever going to look at it again.
+ *
+ *   Withdrawals had reconcileUnconfirmedPayouts. Deposits had nothing.
+ *
+ * WHAT THESE CHECKS PIN DOWN
+ *
+ *   - A confirmed success is settled through the SAME RPC the webhook uses, and
+ *     the member is notified.
+ *   - An amount that disagrees with the provider is NEVER settled. Crediting the
+ *     wrong figure into savings is worse than leaving it pending.
+ *   - A provider failure marks the row failed; it does not sit pending forever.
+ *   - "Still in flight" and any unrecognised state stay pending. The reconciler
+ *     must never invent a success OR write off money still on its way.
+ */
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+
+register(new URL('./lib/ts-resolve-hooks.mjs', import.meta.url));
+
+const { reconcilePendingDeposits, DEPOSIT_RECONCILE_AFTER_MS } =
+  await import('../lib/payments/deposit-reconciler.ts');
+
+let passed = 0;
+let failed = 0;
+const check = async (name, fn) => {
+  try {
+    await fn();
+    console.log(`  ok - ${name}`);
+    passed++;
+  } catch (e) {
+    console.log(`  FAIL - ${name}\n      ${e.message}`);
+    failed++;
+  }
+};
+
+const ORG = '486ef96a-7073-4d62-8183-1135b55ff072';
+
+/**
+ * A minimal stand-in for the Supabase client. It records every call so the
+ * assertions can check what the reconciler ASKED for, not just what it returned.
+ */
+function makeDb(rows) {
+  const calls = { updates: [], rpcs: [] };
+  const filterState = {};
+
+  const fromBuilder = (table) => {
+    const builder = {
+      select: () => builder,
+      eq: (col, val) => { filterState[col] = val; return builder; },
+      in: () => builder,
+      not: () => builder,
+      lt: () => builder,
+      order: () => builder,
+      limit: () => builder,
+      update: (patch) => { calls.updates.push({ table, patch, id: filterState.id }); return builder; },
+      // .select('id').maybeSingle() is how the tenant resolver reads org_settings.
+      // It must answer with a tenant, or reconciliation stops before any lookup.
+      maybeSingle: () => Promise.resolve({
+        data: table === 'org_settings' ? { value: 'kun-sac' } : null,
+        error: null,
+      }),
+      then: (resolve) => resolve({ data: rows, error: null }),
+    };
+    return builder;
+  };
+
+  return {
+    calls,
+    schema: () => ({
+      from: fromBuilder,
+      rpc: (name, args) => {
+        calls.rpcs.push({ name, args });
+        return Promise.resolve({ data: { success: true, journal_entry_id: 'je-1' }, error: null });
+      },
+    }),
+  };
+}
+
+const ROW = {
+  id: 'e14b8abe-0690-4c10-941f-0207f6f981c1',
+  amount: '5000',
+  currency: 'UGX',
+  fee: '0',
+  internal_reference: 'SACCO-DEP-3',
+  payment_type: 'savings',
+  loan_id: null,
+  status: 'pending',
+  created_at: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+  phone_number: '0744827730',
+};
+
+const run = (rows, providerState) =>
+  reconcilePendingDeposits(
+    { db: makeDb(rows), fetchStatus: async () => providerState },
+    ORG,
+    5
+  );
+
+console.log('deposit reconciliation');
+
+await check('a confirmed success is settled through process_najiki_webhook', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1);
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+  assert.equal(db.calls.rpcs.length, 1, 'must settle exactly once');
+  assert.equal(db.calls.rpcs[0].name, 'process_najiki_webhook');
+  assert.equal(db.calls.rpcs[0].args.p_reference, 'SACCO-DEP-3');
+  assert.equal(db.calls.rpcs[0].args.p_amount, 5000);
+  assert.equal(db.calls.rpcs[0].args.p_status, 'success');
+});
+
+await check('MONEY: an amount mismatch is NEVER settled', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 999999, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'mismatch');
+  assert.equal(db.calls.rpcs.length, 0, 'crediting the wrong amount is worse than leaving it pending');
+});
+
+await check('MONEY: a fee larger than the amount is not settled', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 6000 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'mismatch');
+  assert.equal(db.calls.rpcs.length, 0);
+});
+
+await check('a provider failure marks the row failed, so it stops sitting pending', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'failed' }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'abandoned');
+  assert.equal(db.calls.updates.length, 1);
+  assert.equal(db.calls.updates[0].patch.status, 'failed');
+  assert.equal(db.calls.rpcs.length, 0, 'a failed deposit must never be credited');
+});
+
+await check('a still-pending deposit stays pending — never guessed either way', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'processing' }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'still_pending');
+  assert.equal(db.calls.rpcs.length, 0);
+  assert.equal(db.calls.updates.length, 0);
+});
+
+await check('an unrecognised state stays pending rather than being credited', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'banana' }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'still_pending');
+  assert.equal(db.calls.rpcs.length, 0);
+});
+
+await check('a provider lookup failure is a retry, not a settlement', async () => {
+  const db = makeDb([ROW]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: false, httpStatus: 503, error: 'unavailable' }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'retry');
+  assert.equal(db.calls.rpcs.length, 0);
+});
+
+await check('no pending rows means no provider calls at all', async () => {
+  let calls = 0;
+  const out = await reconcilePendingDeposits(
+    { db: makeDb([]), fetchStatus: async () => { calls++; return { ok: true, httpStatus: 200, state: 'success' }; } },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 0);
+  assert.equal(calls, 0);
+});
+
+await check('the default threshold is 5 minutes, not zero', async () => {
+  assert.equal(DEPOSIT_RECONCILE_AFTER_MS, 5 * 60 * 1000);
+});
+
+console.log(`\n${passed} checks passed${failed ? `, ${failed} FAILED` : ''}`);
+if (failed) process.exit(1);
