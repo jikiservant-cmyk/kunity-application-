@@ -36,6 +36,7 @@ const state = {
   rpcCalls: [],
   rpcHandlers: {},
   payoutsQueue: [],
+  pendingDeposits: [],
   updates: [],
 };
 
@@ -84,6 +85,11 @@ const fake = {
         }
         if (table === 'withdrawal_payouts') {
           return Promise.resolve({ data: state.payoutsQueue, error: null }).then(res);
+        }
+        // The deposit stage reads payment_requests. Without this the fake always
+        // returned an empty table, so every deposit assertion was vacuous.
+        if (table === 'payment_requests') {
+          return Promise.resolve({ data: state.pendingDeposits, error: null }).then(res);
         }
         return Promise.resolve({ data: [], error: null }).then(res);
       },
@@ -175,6 +181,7 @@ const reset = () => {
   state.rpcCalls = [];
   state.rpcHandlers = {};
   state.payoutsQueue = [];
+  state.pendingDeposits = [];
   state.updates = [];
 };
 
@@ -213,6 +220,40 @@ await check('POST is accepted with the same secret as GET', async () => {
 });
 
 // ------------------------------------------------------------------- stages --
+await check('the tick reports skipped deposits instead of looking healthy', async () => {
+  reset();
+  // A pending deposit with no resolvable tenant code: the reconciler must report
+  // it, and the tick must surface the count. Before this, 19 unchecked deposits
+  // produced a response identical to a quiet run.
+  state.payoutsQueue = [];
+  state.rpcHandlers.payout_queue_health = () => ({ data: { needs_review: 0 }, error: null });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: null });
+  state.pendingDeposits = [
+    {
+      id: 'dep-1',
+      organization_id: 'org-1',
+      amount: '5000',
+      currency: 'UGX',
+      fee: '0',
+      internal_reference: 'SACCO-DEP-1',
+      payment_type: 'deposit',
+      loan_id: null,
+      status: 'pending',
+      direction: 'inbound',
+      created_at: '2026-07-03T13:25:02Z',
+      updated_at: '2026-07-03T13:25:02Z',
+    },
+  ];
+  const res = await GET(req());
+  const body = await res.json();
+  const deposits = body.stages.deposits;
+  assert.ok(deposits, 'the deposits stage must be in the response');
+  assert.ok(
+    deposits.skipped + deposits.stale > 0 || deposits.stale > 0,
+    `an unreconcilable deposit must be visible in the stage counts: ${JSON.stringify(deposits)}`
+  );
+});
+
 await check('an empty queue is a clean 200 and does no work', async () => {
   reset();
   state.rpcHandlers.payout_queue_health = () => ({

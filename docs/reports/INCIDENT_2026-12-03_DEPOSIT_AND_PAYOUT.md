@@ -789,3 +789,58 @@ deposit must never be closed on an SMS answer.
 | `payment-reference-shape-tests.mjs` | 7/7 |
 | Full suite | **78 passed, 0 failed, 21 skipped, 1 known** |
 | `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 8, 2026-12-03 — a third check: no new faults, but the tests were lying
+
+Searched again, this time through the consumers of the new `failed` mapping and
+the live database's constraints. No new money-path fault was found. What was
+found is more uncomfortable: **two test suites were asserting nothing.**
+
+## Verified, not assumed
+
+| Question | Method | Result |
+|---|---|---|
+| Is the payout reversal still guarded? | read `settlePayout` in full | `p_confirm_not_sent` only on `failed`; the comment's "exactly one input" claim is now stale, but the guard is correct because `attempted === false` and 4xx refusals both prove no transfer |
+| Does the live RPC match the code's expectations? | `pg_get_function_arguments` | identical signature, all defaults present |
+| Are the exact strings right? | `substring(prosrc from 'Already processed')` | `"Already processed"` and `"SMS top-up recorded"` present **byte-for-byte** |
+| Can alerting break a stage? | read `raiseAlert` | always logs, never throws, 5 s timeout on the webhook |
+| Is the reconciler's hot query indexed? | `pg_indexes` | no `(status, direction)` index, but the table is 85 rows; at 10^5 rows this needs one — noted, not urgent |
+| What is the real open work? | direct count | **19 pending inbound, 18 outside the window, 1 inside**, payouts 0 |
+
+## F8 — the tests were vacuous, twice
+
+**`cron-tick-tests.mjs`** stubbed `payment_requests` as an empty table. The new
+deposits stage therefore always reported `organizations: 0`, and every assertion
+about it would have passed against *any* implementation, including one that did
+nothing at all. The fake now returns real rows, and a new test asserts that a
+pending deposit which cannot be reconciled shows up in the stage counts. Sabotage:
+zeroing those counts fails it.
+
+**`deposit-reconciler-tests.mjs`** was passing for the same class of reason before
+Addendum 6/7 — the fixtures were tidy and none of them were old. The new
+`deposit-live-shape-tests.mjs` builds the *actual* production shape (18 ancient
+`SACCO-` placeholders, 1 live reference) and asserts observable behaviour:
+
+- all 18 stale rows are reported, none dropped
+- only the live reference costs a provider call (**1 call per tick**, not 19)
+- a placeholder is never sent upstream even if the provider would "confirm" it
+- nothing is settled out of the placeholder backlog
+
+## Also fixed while looking
+
+Three edits in this round silently failed to apply and I did not notice until a
+test failed for the wrong reason. Every subsequent edit asserts the anchor text was
+found and prints `changed: True` before being trusted.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-live-shape-tests.mjs` | **5/5** |
+| `deposit-reconciler-tests.mjs` | 21/21 |
+| `cron-tick-tests.mjs` | **11/11** (sabotage on the counts fails 1) |
+| `deposit-timeout-budget-tests.mjs` | 5/5 |
+| Full suite | **79 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
