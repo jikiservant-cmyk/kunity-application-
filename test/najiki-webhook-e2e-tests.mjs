@@ -93,7 +93,12 @@ const fakeClient = {
 // Module loading. @supabase/supabase-js is replaced so the route uses the fake
 // client; everything else is the real application source.
 // ---------------------------------------------------------------------------
-const stubUrl = pathToFileURL('/home/user/kunity-application-/test/lib/__stub-supabase.mjs').href;
+// Everything below resolves from THIS file, never from a hardcoded checkout
+// path: an absolute path passes on one machine and fails on CI with
+// ENOENT .../node_modules/next/server.js.
+const ROOT = new URL('../', import.meta.url); // repository root
+const stubUrl = new URL('test/lib/__stub-supabase.mjs', ROOT).href;
+const nextServerUrl = new URL('node_modules/next/server.js', ROOT).href;
 const { register } = await import('node:module');
 register(
   'data:text/javascript,' +
@@ -104,10 +109,25 @@ export async function resolve(specifier, context, nextResolve) {
   }
   // Next's package has no "exports" map that Node's ESM resolver accepts for
   // the extensionless specifier used in app source; point at the real file.
+  // The load hook below restores the CommonJS format: resolving straight to a
+  // .js file otherwise discards named-export detection, so importing
+  // NextResponse by name silently yields undefined.
   if (specifier === 'next/server') {
-    return { url: ${JSON.stringify(pathToFileURL('/home/user/kunity-application-/node_modules/next/server.js').href)}, shortCircuit: true };
+    return { url: ${JSON.stringify(nextServerUrl)}, shortCircuit: true };
   }
   return nextResolve(specifier, context);
+}
+
+// See the note in resolve(): without this the routes' named imports are undefined.
+export async function load(url, context, nextLoad) {
+  // Compare on the resolved tail, not the literal URL: Node canonicalises
+  // symlinks, so with a linked node_modules the loaded URL is the real path and
+  // a strict equality test silently never fires.
+  if (url.endsWith('/node_modules/next/server.js')) {
+    const r = await nextLoad(url, context);
+    return { ...r, format: 'commonjs' };
+  }
+  return nextLoad(url, context);
 }`),
   import.meta.url
 );
