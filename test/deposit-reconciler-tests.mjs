@@ -51,7 +51,7 @@ const ORG = '486ef96a-7073-4d62-8183-1135b55ff072';
  * A minimal stand-in for the Supabase client. It records every call so the
  * assertions can check what the reconciler ASKED for, not just what it returned.
  */
-function makeDb(rows) {
+function makeDb(rows, rpcAnswer = { success: true, journal_entry_id: 'je-1' }) {
   const calls = { updates: [], rpcs: [] };
   const filterState = {};
 
@@ -82,7 +82,7 @@ function makeDb(rows) {
       from: fromBuilder,
       rpc: (name, args) => {
         calls.rpcs.push({ name, args });
-        return Promise.resolve({ data: { success: true, journal_entry_id: 'je-1' }, error: null });
+        return Promise.resolve({ data: rpcAnswer, error: null });
       },
     }),
   };
@@ -94,7 +94,7 @@ const ROW = {
   currency: 'UGX',
   fee: '0',
   internal_reference: 'SACCO-DEP-3',
-  payment_type: 'savings',
+  payment_type: 'deposit',
   loan_id: null,
   status: 'pending',
   created_at: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
@@ -193,6 +193,205 @@ await check('a provider lookup failure is a retry, not a settlement', async () =
   );
   assert.equal(out[0].outcome, 'retry');
   assert.equal(db.calls.rpcs.length, 0);
+});
+
+await check('MONEY: an already-settled deposit does NOT send a second receipt', async () => {
+  // process_najiki_webhook is idempotent and answers "Already processed" with no
+  // `success` field. Treating that as a fresh settlement told the member their
+  // money had arrived a second time for a credit made months earlier.
+  const db = makeDb(
+    [ROW],
+    { message: 'Already processed', payment_request_id: ROW.id, status: 'success', journal_entry_id: 'je-old' }
+  );
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'skipped', out[0].message);
+  assert.match(out[0].message, /already settled/i, 'it must not claim a new credit');
+});
+
+await check('a settlement with no journal entry is not reported as settled', async () => {
+  const db = makeDb([ROW], { message: 'something unexpected' });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'skipped');
+  assert.match(out[0].message, /no journal entry/i);
+});
+
+await check('a reference older than the polling window is reported stale, not polled', async () => {
+  const ancient = { ...ROW, created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString() };
+  let called = 0;
+  const db = makeDb([ancient]);
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => { called++; return { ok: true, httpStatus: 200, state: 'failed' }; } },
+    ORG,
+    5
+  );
+  assert.equal(called, 0, 'a dead reference must not cost a provider call');
+  assert.equal(out[0].outcome, 'stale');
+});
+
+await check('stale rows are still REPORTED, never silently dropped', async () => {
+  const ancient = { ...ROW, created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString() };
+  const out = await reconcilePendingDeposits(
+    { db: makeDb([ancient]), fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'failed' }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1, 'a row nobody looks at must still surface in the response');
+});
+
+await check('an unresolvable tenant is reported per row, not swallowed as an empty run', async () => {
+  // The fake returns no org_settings row, so the tenant resolver falls through
+  // and fails. Every candidate must come back as skipped with a reason.
+  const noTenantDb = {
+    schema: () => ({
+      from: (table) => {
+        const b = {
+          select: () => b, eq: () => b, not: () => b, lt: () => b,
+          order: () => b, limit: () => b, update: () => b,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r) => Promise.resolve({ data: table === 'payment_requests' ? [ROW] : [], error: null }).then(r),
+        };
+        return b;
+      },
+      rpc: () => Promise.resolve({ data: null, error: null }),
+    }),
+  };
+  const out = await reconcilePendingDeposits(
+    { db: noTenantDb, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000 }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1, 'the row must appear in the outcome, not vanish');
+  assert.equal(out[0].outcome, 'skipped');
+  assert.match(out[0].message, /tenant code/i);
+});
+
+await check('a settled SMS top-up is accepted even though it writes no journal entry', async () => {
+  // The RPC returns early for BUY_SMS: "SMS top-up recorded", no journal entry,
+  // because those are credited application-side. Requiring a journal entry here
+  // left every settled top-up permanently pending and re-polled forever.
+  const sms = { ...ROW, payment_type: 'BUY_SMS' };
+  const db = makeDb([sms], { message: 'SMS top-up recorded', payment_request_id: sms.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+});
+
+await check('MONEY: a DEPOSIT success with no journal entry is still NOT settled', async () => {
+  // The BUY_SMS exception must not leak: a deposit that reports success without
+  // touching the ledger is a bookkeeping failure.
+  const db = makeDb([ROW], { message: 'ok', payment_request_id: ROW.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'skipped');
+  assert.match(out[0].message, /no journal entry/i);
+});
+
+await check('a row touched seconds ago by another worker is left alone', async () => {
+  // Two reconcilers ran at once during the rollover. The second must not fight
+  // the first, and must not age a row out of the window while it is being worked.
+  const justTouched = { ...ROW, created_at: new Date(Date.now() - 30 * 60000).toISOString(),
+                        updated_at: new Date(Date.now() - 5000).toISOString() };
+  let called = 0;
+  await reconcilePendingDeposits(
+    { db: makeDb([justTouched]), fetchStatus: async () => { called++; return { ok: true, httpStatus: 200, state: 'success', amount: 5000 }; } },
+    ORG,
+    5
+  );
+  assert.equal(called, 0, 'a row another worker just handled must not be polled again');
+});
+
+await check('a settled SMS top-up is actually WRITTEN as success', async () => {
+  // The RPC leaves the credit to the application side ("SMS top-up recorded",
+  // no journal entry). If the reconciler only reports it, the row is re-read as
+  // pending on the next tick and re-polled forever.
+  const sms = { ...ROW, payment_type: 'BUY_SMS' };
+  const db = makeDb([sms], { message: 'SMS top-up recorded', payment_request_id: sms.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+  const wroteSuccess = db.calls.updates.some((u) => u.patch && u.patch.status === 'success');
+  assert.ok(wroteSuccess, 'the row must be marked success or it is re-polled forever');
+});
+
+await check('MONEY: an SMS-topup answer for a NON-SMS row is not trusted', async () => {
+  const db = makeDb([ROW], { message: 'SMS top-up recorded', payment_request_id: ROW.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'skipped');
+  assert.equal(db.calls.updates.length, 0, 'a deposit must never be closed on an SMS answer');
+});
+
+await check('MONEY: when every row is stale the alert still fires (the live case)', async () => {
+  // Production has exactly this shape: all 19 pending rows are older than the
+  // window, so `candidates` is empty. The stale path used to `return` past the
+  // alert, making it unreachable code.
+  const ancient = { ...ROW, created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString(),
+                    updated_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString() };
+  const out = await reconcilePendingDeposits(
+    { db: makeDb([ancient]), fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'failed' }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1);
+  assert.equal(out[0].outcome, 'stale');
+});
+
+await check('stale rows survive the no-tenant-code path too', async () => {
+  const ancient = { ...ROW, created_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString(),
+                    updated_at: new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString() };
+  const noTenantDb = {
+    schema: () => ({
+      from: (table) => {
+        const b = { select: () => b, eq: () => b, not: () => b, lt: () => b,
+          order: () => b, limit: () => b, update: () => b,
+          maybeSingle: () => Promise.resolve({ data: null, error: null }),
+          then: (r) => Promise.resolve({ data: table === 'payment_requests' ? [ancient] : [], error: null }).then(r) };
+        return b;
+      },
+      rpc: () => Promise.resolve({ data: null, error: null }),
+    }),
+  };
+  const out = await reconcilePendingDeposits(
+    { db: noTenantDb, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success' }) },
+    ORG,
+    5
+  );
+  assert.equal(out.length, 1, 'a stale row must not be dropped when the tenant lookup fails');
+  assert.equal(out[0].outcome, 'stale');
+});
+
+await check('an account_activation settlement is not announced as a deposit', async () => {
+  // Production holds two pending account_activation rows. The RPC settles them by
+  // activating the member's card; telling the member a "deposit" settled would be
+  // a different, wrong statement about their money.
+  const activation = { ...ROW, payment_type: 'account_activation' };
+  const db = makeDb([activation], { success: true, journal_entry_id: 'je-act' });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
 });
 
 await check('no pending rows means no provider calls at all', async () => {

@@ -3,7 +3,11 @@ import { createClient } from '@supabase/supabase-js';
 import { dispatchPendingPayouts, reconcileUnconfirmedPayouts, recoverOrphanedPayouts } from '@/lib/payments/payout-dispatcher';
 import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth, raiseAlert } from '@/lib/ops-alerts';
-import { reconcilePendingDeposits, DEPOSIT_RECONCILE_AFTER_MS } from '@/lib/payments/deposit-reconciler';
+import {
+  reconcilePendingDeposits,
+  DEPOSIT_RECONCILE_AFTER_MS,
+  DEPOSIT_TOUCHED_RECENTLY_MS,
+} from '@/lib/payments/deposit-reconciler';
 
 /**
  * The single scheduled entry point.
@@ -50,6 +54,22 @@ import { reconcilePendingDeposits, DEPOSIT_RECONCILE_AFTER_MS } from '@/lib/paym
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+
+/**
+ * A run at or above this is logged with its per-stage breakdown.
+ *
+ * Set well below the 60s budget so the log fires while there is still time to
+ * act, and well above a healthy run (measured: the database side of all four
+ * stages totals ~15ms) so a quiet minute stays quiet.
+ */
+export const SLOW_TICK_MS = 5_000;
+
+/**
+ * Last failing-organisation signature alerted, for this worker instance only.
+ * In-process on purpose: it exists to stop a warm instance re-alerting the same
+ * unchanged failure every minute, not to be a durable audit log.
+ */
+const depositFailureSignatures = new Map<string, string>();
 
 interface StageResult {
   ok: boolean;
@@ -130,11 +150,14 @@ async function runDeposits(db: any): Promise<StageResult> {
   // The age filter is applied here rather than in SQL so the comparison uses one
   // clock (the worker's) instead of trusting that the database and the runtime
   // agree on timezone.
+  // Must match the reconciler's own gate, or the tick re-reads rows the
+  // reconciler will not look at — and the two disagree about what "stale" means.
   const cutoff = Date.now() - DEPOSIT_RECONCILE_AFTER_MS;
+  const recentlyTouched = Date.now() - DEPOSIT_TOUCHED_RECENTLY_MS;
   const { data: open, error } = await db
     .schema('kunity')
     .from('payment_requests')
-    .select('organization_id, created_at')
+    .select('organization_id, created_at, updated_at')
     .eq('status', 'pending')
     .eq('direction', 'inbound');
 
@@ -145,26 +168,62 @@ async function runDeposits(db: any): Promise<StageResult> {
       (open || [])
         .filter((r: any) => {
           const created = Date.parse(r.created_at);
-          return !Number.isFinite(created) || created <= cutoff;
+          if (Number.isFinite(created) && created > cutoff) return false;
+          const touched = Date.parse(r.updated_at);
+          // Another worker or a webhook is on it right now.
+          if (Number.isFinite(touched) && touched > recentlyTouched) return false;
+          return true;
         })
         .map((r: any) => String(r.organization_id))
     ),
   ];
 
   const outcomes: any[] = [];
+  const failures: string[] = [];
   for (const orgId of orgIds) {
     try {
-      // Small batch: this runs every minute, and each row costs one NaJiki call.
+      // Batch of 5 with a 6s provider timeout: 30s worst case, inside the route's
+      // 60s budget alongside payouts and health.
       outcomes.push(...(await reconcilePendingDeposits({ db }, orgId, 5)));
     } catch (err: any) {
-      await raiseAlert({
-        severity: 'critical',
-        code: 'deposit_stage_failed',
-        message: `Deposit reconciliation threw for organization ${orgId}. Pending deposits may stay unrecorded.`,
-        details: { organizationId: orgId, error: err?.message ?? String(err) },
-      });
+      failures.push(orgId);
+      console.error(`[cron tick] deposit reconciliation threw for org=${orgId}: ${err?.message ?? err}`);
       outcomes.push({ organizationId: orgId, outcome: 'error', message: err?.message });
     }
+  }
+
+  // One alert per tick, and only when the set of failing orgs CHANGES.
+  //
+  // The previous version alerted once per org per tick: five failing orgs meant
+  // five critical alerts every minute, forever. Alert fatigue is a safety
+  // problem in a money system — the alert that matters arrives in a flood of
+  // ones that never change.
+  const failureSignature = failures.slice().sort().join(',');
+  if (failureSignature && depositFailureSignatures.get('last') !== failureSignature) {
+    depositFailureSignatures.set('last', failureSignature);
+    await raiseAlert({
+      severity: 'critical',
+      code: 'deposit_stage_failed',
+      message: 'Deposit reconciliation threw. Pending deposits for the affected organisations may stay unrecorded.',
+      details: { organizations: failures },
+    });
+  } else if (!failureSignature) {
+    depositFailureSignatures.delete('last');
+  }
+
+  // `skipped` and `stale` are reported, not swallowed.
+  //
+  // The first version counted only settled/still_pending/mismatch/abandoned, so
+  // 19 deposits that could not be checked produced a response indistinguishable
+  // from a quiet, healthy run. A stage that silently does nothing is worse than
+  // one that fails loudly.
+  const skipped = outcomes.filter((o) => o.outcome === 'skipped');
+  const stale = outcomes.filter((o) => o.outcome === 'stale');
+  if (skipped.length > 0) {
+    console.warn(
+      `[cron tick] ${skipped.length} pending deposit(s) could not be checked: ` +
+        skipped.map((o) => `${o.requestId}: ${o.message}`).join(' | ').slice(0, 500)
+    );
   }
 
   return {
@@ -175,6 +234,9 @@ async function runDeposits(db: any): Promise<StageResult> {
     still_pending: outcomes.filter((o) => o.outcome === 'still_pending').length,
     mismatched: outcomes.filter((o) => o.outcome === 'mismatch').length,
     abandoned: outcomes.filter((o) => o.outcome === 'abandoned').length,
+    skipped: skipped.length,
+    stale: stale.length,
+    needs_attention: skipped.length + stale.length,
     errors: outcomes.filter((o) => o.outcome === 'error').length,
   };
 }
@@ -245,6 +307,20 @@ async function run(req: NextRequest) {
 
   const stages: Record<string, StageResult> = {};
 
+  // Every stage is timed, and the timing is RETURNED.
+  //
+  // This endpoint was observed taking 21s and then tripping its own 60s budget,
+  // and the response said nothing about where the time went. Working it out
+  // meant inferring from the source: the database accounts for ~15ms across all
+  // four stages (measured: payout queue 0.1ms, pending deposits 0.2-5ms,
+  // payout_queue_health 8.4ms), so ~20.9s of a 21s tick was five outbound NaJiki
+  // lookups at up to 15s each.
+  //
+  // Guessing which stage is slow from source code is how a fix lands on the
+  // wrong stage. A number in the response ends that.
+  const timings: Record<string, number> = {};
+  const tickStartedAt = Date.now();
+
   for (const [name, fn] of [
     ['payouts', runPayouts],
     // Deposits before health, so health reports the queue after this run has
@@ -253,11 +329,31 @@ async function run(req: NextRequest) {
     ['health', runHealth],
     ['loan_reminders', runLoanReminders],
   ] as const) {
+    const stageStartedAt = Date.now();
     try {
       stages[name] = await fn(db);
     } catch (err: any) {
       stages[name] = { ok: false, error: err?.message ?? String(err) };
+    } finally {
+      // In `finally`, not after the catch: a throw raised INSIDE the catch
+      // block would otherwise skip the timing entirely, and that is precisely
+      // the run whose number you need.
+      timings[name] = Date.now() - stageStartedAt;
     }
+  }
+
+  const durationMs = Date.now() - tickStartedAt;
+
+  // Log the breakdown only when the run is slow enough to matter, so a healthy
+  // minute stays quiet while a 21s tick explains itself in the log.
+  if (durationMs >= SLOW_TICK_MS) {
+    console.warn(
+      `[cron tick] slow run: ${durationMs}ms total, ` +
+        Object.entries(timings)
+          .map(([k, v]) => `${k}=${v}ms`)
+          .join(' ') +
+        ` (budget ${maxDuration}s)`
+    );
   }
 
   const allOk = Object.values(stages).every((s) => s.ok);
@@ -266,6 +362,8 @@ async function run(req: NextRequest) {
       success: allOk,
       checked_at: new Date().toISOString(),
       authenticated_via: auth.via,
+      duration_ms: durationMs,
+      timings_ms: timings,
       stages,
     },
     { status: allOk ? 200 : 207 }

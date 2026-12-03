@@ -36,6 +36,7 @@ const state = {
   rpcCalls: [],
   rpcHandlers: {},
   payoutsQueue: [],
+  pendingDeposits: [],
   updates: [],
 };
 
@@ -84,6 +85,11 @@ const fake = {
         }
         if (table === 'withdrawal_payouts') {
           return Promise.resolve({ data: state.payoutsQueue, error: null }).then(res);
+        }
+        // The deposit stage reads payment_requests. Without this the fake always
+        // returned an empty table, so every deposit assertion was vacuous.
+        if (table === 'payment_requests') {
+          return Promise.resolve({ data: state.pendingDeposits, error: null }).then(res);
         }
         return Promise.resolve({ data: [], error: null }).then(res);
       },
@@ -175,6 +181,7 @@ const reset = () => {
   state.rpcCalls = [];
   state.rpcHandlers = {};
   state.payoutsQueue = [];
+  state.pendingDeposits = [];
   state.updates = [];
 };
 
@@ -213,6 +220,77 @@ await check('POST is accepted with the same secret as GET', async () => {
 });
 
 // ------------------------------------------------------------------- stages --
+await check('the tick reports skipped deposits instead of looking healthy', async () => {
+  reset();
+  // A pending deposit with no resolvable tenant code: the reconciler must report
+  // it, and the tick must surface the count. Before this, 19 unchecked deposits
+  // produced a response identical to a quiet run.
+  state.payoutsQueue = [];
+  state.rpcHandlers.payout_queue_health = () => ({ data: { needs_review: 0 }, error: null });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({ data: null, error: null });
+  state.pendingDeposits = [
+    {
+      id: 'dep-1',
+      organization_id: 'org-1',
+      amount: '5000',
+      currency: 'UGX',
+      fee: '0',
+      internal_reference: 'SACCO-DEP-1',
+      payment_type: 'deposit',
+      loan_id: null,
+      status: 'pending',
+      direction: 'inbound',
+      created_at: '2026-07-03T13:25:02Z',
+      updated_at: '2026-07-03T13:25:02Z',
+    },
+  ];
+  const res = await GET(req());
+  const body = await res.json();
+  const deposits = body.stages.deposits;
+  assert.ok(deposits, 'the deposits stage must be in the response');
+  assert.ok(
+    deposits.skipped + deposits.stale > 0 || deposits.stale > 0,
+    `an unreconcilable deposit must be visible in the stage counts: ${JSON.stringify(deposits)}`
+  );
+});
+
+await check('the response says where the time went', async () => {
+  // The endpoint was seen at 21s and reporting NOTHING about which stage was
+  // slow. Every stage must now carry a number, and the four must not exceed the
+  // total, so "it is slow" is no longer an unfalsifiable statement.
+  reset();
+  const res = await GET(req());
+  const body = await res.json();
+
+  for (const stage of ['payouts', 'deposits', 'health', 'loan_reminders']) {
+    assert.equal(typeof body.timings_ms?.[stage], 'number', `${stage} must be timed`);
+    assert.ok(body.timings_ms[stage] >= 0);
+  }
+  assert.equal(typeof body.duration_ms, 'number');
+  const sum = Object.values(body.timings_ms).reduce((a, b) => a + b, 0);
+  assert.ok(
+    sum <= body.duration_ms,
+    `stage timings (${sum}ms) must not exceed the total (${body.duration_ms}ms)`
+  );
+});
+
+await check('a stage that THROWS still reports its stage as failed', async () => {
+  // NOTE ON WHAT THIS PROVES: timing survives an ordinary stage throw even
+  // without `finally`, because the assignment sits after the catch. Two sabotage
+  // attempts confirmed that, so this test is NOT evidence for `finally`.
+  //
+  // `finally` earns its place for a narrower case: an exception raised INSIDE
+  // the catch block. Asserting that here would mean making the catch block itself
+  // throw, which is not a reachable production state. So the guard is `finally`
+  // in the route plus this honest note — not a test claiming coverage it lacks.
+  reset();
+  state.rpcHandlers.run_loan_overdue_sweep = new Error('boom');
+  const res = await GET(req());
+  const body = await res.json();
+  assert.equal(body.stages.loan_reminders.ok, false, 'the failing stage must be reported as failed');
+  assert.equal(typeof body.timings_ms.loan_reminders, 'number');
+});
+
 await check('an empty queue is a clean 200 and does no work', async () => {
   reset();
   state.rpcHandlers.payout_queue_health = () => ({

@@ -564,3 +564,437 @@ its own isolated stage. Rules it enforces:
 - The 57 historical pending deposits will begin reconciling on the next tick
   after deploy. Review the `[deposit-reconcile]` log lines rather than assuming
   they all settle.
+
+---
+
+# Addendum 5, 2026-12-03 21:45 — the reconciler ran, and exposed three bugs in itself
+
+The deploy landed and the reconciler immediately started working. Successes in
+the first minutes, all from the July backlog:
+
+| Reference | Amount | Created | Settled |
+|---|---|---|---|
+| `KUNITY-ACC-2E9BB35D` | 5,000 | 2026-07-04 | 18:40 |
+| `KUNITY-DEP-3D5B288A` | 2,000 | 2026-07-07 | 18:44 |
+| `KUNITY-DEP-428125BF` | 2,000 | 2026-07-08 | 18:46 |
+
+36 rows were updated after the merge. It was also **closing** rows — marking
+`failed` those NaJiki reported as failed.
+
+Five other rows it exercised were `KUNITY-DEP-…`, and those are why the
+`SACCO-…` backlog is diagnostic.
+
+## Finding A — every still-pending row is a SACCO- placeholder
+
+```
+status    prefix    count
+pending   SACCO      14
+pending   KUNITY      6
+pending   najiki_…    1
+```
+
+Every row that settled or closed was `KUNITY-…` (a real NaJiki reference). Every
+row still pending is `SACCO-…`. Those are **Kunity-generated placeholders** from
+an older provider path — they were never issued by NaJiki, so NaJiki cannot
+answer for them.
+
+The project's own audit (`AUDIT_2026-11-30.md`) records the cause: every tenant's
+`default_provider_id` pointed at **LivePay**, and `SACCO-DEP-1C1BD0ED` failed with
+*"LivePay network error: Static IP proxy CONNECT failed (HTTP/1.1 402)"*. Those
+deposits never reached a provider that could confirm them.
+
+## Finding B — the 499s were our own pointless round-trip
+
+`/api/payments/[intentId]` forwarded whatever reference it was given to
+`GET <najiki>/api/payments/<id>`. For a `SACCO-…` placeholder that asks NaJiki
+about a reference it has never issued — a request that cannot succeed — and the
+member's payment screen repeats it every three seconds. The `499`s were the
+browser timing out that loop.
+
+Fixed with `lib/payments/reference-shape.ts`: a placeholder short-circuits to the
+ledger's own answer and never goes upstream.
+
+## Finding C — a second receipt for an old settlement (money-visible)
+
+`process_najiki_webhook` is idempotent. When the row is already settled it returns
+`{"message":"Already processed", "journal_entry_id": …}` — **with no `success`
+field.** My check was `data.success === false`, which is false for both "just
+settled" and "was already settled", so both took the success path and the member
+was sent a receipt for money credited months earlier.
+
+Now only a response carrying a `journal_entry_id` without "Already processed"
+counts as a fresh settlement. Verified by sabotage: restoring the old check fails
+2 tests.
+
+## Other corrections
+
+- **A tenant-lookup failure no longer hides every row.** It returned `skipped`
+  for each candidate and the tick counted none of them, so 19 unchecked deposits
+  produced a response identical to a quiet healthy run. Skip reasons are now
+  counted, logged and alerted.
+- **Dead references are no longer polled forever.** Pending rows older than 7 days
+  are reported as `stale` and stop costing a provider call; the row keeps its
+  status and is surfaced for a human rather than silently rewritten.
+- **The 24 h alert can no longer fire every minute.**
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-reconciler-tests.mjs` | **14/14** (2 fail with the old settle check restored) |
+| `payment-reference-shape-tests.mjs` | 7/7 |
+| `tsc --noEmit` / `eslint` | 0 / 0 |
+| Full suite | **77 passed, 0 failed, 21 skipped, 1 known** |
+
+## Still outstanding
+
+- **The 19 `SACCO-…` pending rows cannot be settled automatically.** Their
+  provider is LivePay and the money may never have been captured. Each needs a
+  decision against the LivePay/NaJiki records, not a code change.
+- The 5,000 UGX deposit `e14b8abe` (17:25, `SACCO-DEP-3CF02547`) is one of them.
+- Cron 401s were still present at 21:45, eight minutes after the merge. The
+  `[cron tick] rejected (…)` log line distinguishes "not deployed yet" from
+  "`CRON_SECRET` missing in the Netlify runtime".
+
+---
+
+# Addendum 6, 2026-12-03 22:xx — auditing the deposit endpoint found five more faults
+
+Asked to re-check the endpoint and confirm it was clean. It was not. Production
+data was the evidence each time.
+
+## F1 — the stage could overrun the function budget
+
+`/api/cron/tick` declares `maxDuration = 60`. The deposit stage ran once per
+organisation, `batch = 5` rows each, with a **15 s** per-call timeout:
+
+```
+5 x 15 s = 75 s   >   60 s
+```
+
+One organisation could consume the entire route, and a tick killed at the
+platform limit loses the stages behind it — **including payouts**. Measured real
+latency is 2–4 s per row (settlements at 18:39:13 → :16 → :18), so 15 s was never
+earning its keep. Now 6 s: 5 x 6 = 30 s, half the budget, with arithmetic tests
+that fail if either constant drifts.
+
+## F2 — `BUY_SMS` settlements were invisible to the reconciler
+
+`process_najiki_webhook` returns early for `BUY_SMS` — *"SMS top-up recorded"* —
+**without writing a journal entry**, because those are credited application-side.
+The new settle detection required a journal entry, so every settled SMS top-up
+would have stayed pending and been re-polled forever.
+
+The exception is honoured for exactly that message and **not** for deposits: a
+deposit reporting success with no ledger entry is a bookkeeping failure and stays
+pending. Both cases are pinned by tests.
+
+## F3 — two reconcilers fought over the same rows
+
+The rollout overlapped deploys, so two instances reconciled at once. A row one
+had just touched could not settle for the other, and it aged through the polling
+window while it was being worked. Rows touched within 2 minutes are now skipped
+by **both** the tick and the reconciler, from one shared constant so they cannot
+disagree about what "stale" means.
+
+## F4 — alert floods, on both paths
+
+- `deposit_stage_failed`: one **critical** per failing organisation per tick. Five
+  failing orgs meant five criticals **every minute, forever**.
+- `deposits_stale_references`: fired per organisation on **every tick**, for a set
+  of rows that changes in days.
+
+Alert fatigue is a safety problem in a money system. Both are now deduplicated on
+the set of failing organisations / stale counts, per worker instance.
+
+## F5 — the member status endpoint had no timeout
+
+`GET /api/payments/[intentId]` called NaJiki with **no `AbortSignal`**. The member's
+payment screen polls every 3 seconds, so a provider that never answers leaves
+requests hanging until the browser gives up — which is what a `499` in the
+function log actually means. Now bounded at 8 s; a fresh poll is already on its
+way by then.
+
+## Corrected claim from Addendum 5
+
+Addendum 5 said the `499`s *were* the placeholder round-trip. That was overstated.
+The placeholder short-circuit is genuinely right — asking NaJiki about a reference
+it never issued cannot succeed — but `499` is a **client** timeout, and the
+unbounded `fetch` (F5) plus a possibly overrunning tick (F1) are at least as
+likely. Both are now fixed; the provenance of every 499 is not provable after the
+fact.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-reconciler-tests.mjs` | **17/17** |
+| `deposit-timeout-budget-tests.mjs` | 5/5 (**2 fail** with the old 15 s timeout) |
+| `payment-reference-shape-tests.mjs` | 7/7 |
+| Full suite | **78 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 7, 2026-12-03 — re-read of the reconciler, two more found
+
+Asked to check again. Two more faults, both found by tracing the **live shape** of
+production rather than the diff.
+
+Live state at the time of checking: `pending` **19**, `success` 9, `failed` 57, and
+**every one of the 19 pending rows is older than the 7-day polling window.**
+
+## F6 — the stale alert was unreachable code in exactly the live case
+
+`staleOutcomes` was built before the candidate list was trimmed, but two exits
+returned without it:
+
+```ts
+if (candidates.length === 0) return staleOutcomes;   // ok
+...
+if (!tenant.ok) return candidates.map(...);          // drops stale
+```
+
+The first is fine. The second silently swallowed them. But the deeper problem is
+that the live database is *precisely* the "everything is stale" shape, so the
+alert that matters most — "19 deposits are no longer being checked" — depended on
+a path that production never takes.
+
+Now every exit goes through one `withStale()` helper, including the no-tenant
+case. Verified by sabotage: restoring the bare early return fails 4 tests.
+
+## F7 — a matched SMS settlement was reported but never written
+
+`process_najiki_webhook` returns early for `BUY_SMS` — *"SMS top-up recorded"* — and
+sets `status='success'` itself, leaving the credit to `wallet_transactions` on the
+application side. The reconciler's cron has no such step.
+
+So the earlier fix reported `settled` without writing anything: the row stayed
+`pending`, was re-read on the next tick, and re-polled **forever**. A settlement
+that does not persist is not a settlement.
+
+Now the exact `"SMS top-up recorded"` answer for a `BUY_SMS` row still `pending`
+writes `status='success'` with `completed_at`. It is narrow on purpose: the same
+answer arriving for a deposit row is refused and surfaced as `skipped`, because a
+deposit must never be closed on an SMS answer.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-reconciler-tests.mjs` | **21/21** |
+| Sabotage: SMS write removed | 1 test fails |
+| Sabotage: stale early-return restored | 4 tests fail |
+| `deposit-timeout-budget-tests.mjs` | 5/5 |
+| `payment-reference-shape-tests.mjs` | 7/7 |
+| Full suite | **78 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 8, 2026-12-03 — a third check: no new faults, but the tests were lying
+
+Searched again, this time through the consumers of the new `failed` mapping and
+the live database's constraints. No new money-path fault was found. What was
+found is more uncomfortable: **two test suites were asserting nothing.**
+
+## Verified, not assumed
+
+| Question | Method | Result |
+|---|---|---|
+| Is the payout reversal still guarded? | read `settlePayout` in full | `p_confirm_not_sent` only on `failed`; the comment's "exactly one input" claim is now stale, but the guard is correct because `attempted === false` and 4xx refusals both prove no transfer |
+| Does the live RPC match the code's expectations? | `pg_get_function_arguments` | identical signature, all defaults present |
+| Are the exact strings right? | `substring(prosrc from 'Already processed')` | `"Already processed"` and `"SMS top-up recorded"` present **byte-for-byte** |
+| Can alerting break a stage? | read `raiseAlert` | always logs, never throws, 5 s timeout on the webhook |
+| Is the reconciler's hot query indexed? | `pg_indexes` | no `(status, direction)` index, but the table is 85 rows; at 10^5 rows this needs one — noted, not urgent |
+| What is the real open work? | direct count | **19 pending inbound, 18 outside the window, 1 inside**, payouts 0 |
+
+## F8 — the tests were vacuous, twice
+
+**`cron-tick-tests.mjs`** stubbed `payment_requests` as an empty table. The new
+deposits stage therefore always reported `organizations: 0`, and every assertion
+about it would have passed against *any* implementation, including one that did
+nothing at all. The fake now returns real rows, and a new test asserts that a
+pending deposit which cannot be reconciled shows up in the stage counts. Sabotage:
+zeroing those counts fails it.
+
+**`deposit-reconciler-tests.mjs`** was passing for the same class of reason before
+Addendum 6/7 — the fixtures were tidy and none of them were old. The new
+`deposit-live-shape-tests.mjs` builds the *actual* production shape (18 ancient
+`SACCO-` placeholders, 1 live reference) and asserts observable behaviour:
+
+- all 18 stale rows are reported, none dropped
+- only the live reference costs a provider call (**1 call per tick**, not 19)
+- a placeholder is never sent upstream even if the provider would "confirm" it
+- nothing is settled out of the placeholder backlog
+
+## Also fixed while looking
+
+Three edits in this round silently failed to apply and I did not notice until a
+test failed for the wrong reason. Every subsequent edit asserts the anchor text was
+found and prints `changed: True` before being trusted.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-live-shape-tests.mjs` | **5/5** |
+| `deposit-reconciler-tests.mjs` | 21/21 |
+| `cron-tick-tests.mjs` | **11/11** (sabotage on the counts fails 1) |
+| `deposit-timeout-budget-tests.mjs` | 5/5 |
+| Full suite | **79 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 9, 2026-12-03 — a fourth check: I broke the member's screen
+
+Searched again, this time into paths I had never audited: the create path's data
+shape, the alert loops, and what the member's screen actually receives.
+
+## F9 — my own timeout turned a slow provider into a 500
+
+Addendum 6 added `AbortSignal.timeout(8_000)` to the provider call in
+`GET /api/payments/[intentId]` — correct, because the call was previously
+unbounded.
+
+But the route wrapped **everything** in one try/catch ending in:
+
+```ts
+console.error("Error fetching payment status:", err);
+return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+```
+
+So the moment that timeout fired, a provider that was merely slow produced
+**`500 Internal server error`** on the screen the member is watching while their
+money is in flight. Before the timeout it hung; after it, it lies.
+
+A timeout means *we do not know yet*, not *we are broken*. The screen already
+polls every 3 s. Now a transport failure answers `200 { status: 'processing',
+source: 'provider_unreachable' }` and the poll continues; only a non-transport
+throw still reaches the 500.
+
+The classification lives in `lib/payments/provider-status.ts` because it could not
+be tested inside the route (which needs auth and a database) — which is exactly
+why it went unnoticed. Sabotage: making the classifier return `false` fails 6 of
+its 11 tests.
+
+## F10 — activations and SMS top-ups got a "deposit settled" receipt
+
+`notifySettledPayment` fired for **any** row that settled. Production has 2 pending
+`account_activation` rows (oldest 2026-07-04) and 4 `BUY_SMS` rows. An activation is
+settled by the RPC activating the member's card; announcing a *deposit* for it is a
+wrong statement about their money. Receipts now go only to `deposit`/`savings`
+rows; everything else is logged as settled without a deposit receipt.
+
+## F11 — my sabotage tests were not all real
+
+Checked the sabotage for F9 and found the first attempt removed a fast path that
+the message regex already covered, so the tests still passed. That is a **false
+green on the evidence I use to claim verification**. Redone against the actual
+decision point: 6 of 11 fail.
+
+Note the general lesson, which has now bitten three rounds running: a passing
+sabotage check only proves the test is real if the sabotage removes the decision,
+not one branch of it.
+
+## Verified, not assumed
+
+| Question | Result |
+|---|---|
+| Does the live RPC still activate members? (audit said the live copy was broken) | `prosrc` touches `member_savings`, sets `is_active`, handles `account_activation` — the live function has all three |
+| Live RPC signature | identical to the migration, defaults intact |
+| Where do the new `failed` rows come from? | the reconciler marking provider-reported failures — no `journal_entry_id` was ever set, so no phantom credits |
+| Pending rows by type | 13 deposit, 4 BUY_SMS, 2 account_activation — all inbound, all handled by the reconciler's branches |
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `provider-status-classification-tests.mjs` | **11/11** (6 fail when the classifier is disabled) |
+| `deposit-reconciler-tests.mjs` | **22/22** |
+| `deposit-live-shape-tests.mjs` | 5/5 |
+| `cron-tick-tests.mjs` | 11/11 |
+| Full suite | **80 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 10, 2026-12-03 — why the tick takes 21 seconds (measured, not inferred)
+
+The question was: `/api/cron/tick` shows 21s in the QStash log, and 45s RETRY
+entries behind it. Where does the time go?
+
+## The database is not it — measured
+
+| Stage's query | Execution time |
+|---|---|
+| `withdrawal_payouts` where status in (pending, sending) | **0.104 ms** |
+| `payment_requests` pending inbound (the tick's own read) | **5.132 ms** |
+| the reconciler's batch read (`... order by created_at limit 20`) | **0.186 ms** |
+| `payout_queue_health()` RPC | **8.398 ms** |
+
+All four stages' database work totals **~15 ms**. A 21s tick therefore spends
+**~20.99s outside the database**, and the only outbound calls in the whole route
+are the NaJiki status lookups in the deposits stage.
+
+## The arithmetic that matters
+
+```
+batch limit in the reconciler      5 rows
+provider timeout per row          15 s   (deployed `main`)
+commit timeout per row             6 s   (PR #25, unmerged)
+worst case, main                  75 s   against a 60 s function budget
+```
+
+Five lookups at even 4 s each is 20 s. That is the 21 s.
+
+## Which five rows — and why they never change
+
+Live `payment_requests`, ordered exactly as the reconciler orders them
+(`created_at ASC`, `limit max*4`, then `slice(0, max)`):
+
+| pos | reference | created |
+|---|---|---|
+| 1 | `najiki_1783179265172_4605451d` | 2026-07-04 |
+| 2 | `KUNITY-DEP-0FF6E87D` | 2026-10-06 |
+| 3 | `KUNITY-DEP-112538C3` | 2026-10-06 |
+| 4 | `KUNITY-BUY-416C0C0E` | 2026-10-15 |
+| 5 | `KUNITY-BUY-416C771B` | 2026-10-15 |
+
+**The same five rows have been polled on every tick since October.** `slice(0, 5)`
+takes the oldest five and stops, so the queue behind it — including
+`SACCO-DEP-3CF02547` from 2026-12-03, the one row whose status is genuinely
+ambiguous — is never reached.
+
+Deployed `main` has no 7-day reference cutoff (`DEPOSIT_REFERENCE_STALE_AFTER_MS`
+is in PR #25, unmerged), so those dead references are re-polled forever:
+dead reference → slow lookup → 21s tick → 60s wall → QStash RETRY → repeat.
+
+## The correction to my own answer
+
+I earlier said "the deposits stage is the slow one." That was inference from the
+source, presented with more confidence than the evidence supported — I had not
+measured anything, and the endpoint reported no timings at all. I also framed the
+tick as "the payouts endpoint", which is wrong: `/api/cron/tick` runs four stages,
+and payouts is stage 1 and exits on an empty queue in **0.104 ms**.
+
+So the fix is not to trust the reasoning, it is to make the reasoning
+unnecessary: **every stage is now timed, the breakdown is returned in the
+response, and a run over 5s logs its own breakdown** with the 60s budget
+alongside it.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `cron-tick-tests.mjs` | **13/13** |
+| Sabotage: remove the timing assignment | **fails** — *"payouts must be timed"* |
+| Sabotage: move the timing out of `finally` | 13/13 — **this test is NOT evidence for `finally`** |
+| Full suite | 80 passed, 0 failed, 21 skipped, 1 known |
+| `tsc` / `eslint` | 0 / 0 |
+
+The second sabotage is recorded rather than hidden. Timing survives an ordinary
+stage throw without `finally` because the assignment sits after the catch;
+`finally` only matters if the catch block itself throws. The test name now says
+what it actually proves.
