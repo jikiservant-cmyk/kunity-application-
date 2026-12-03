@@ -40,6 +40,11 @@ const record = (name, pass, detail = '') => {
   console.log(`  ${pass ? '\u2705 PASS' : '\u274c FAIL'}  ${name}${detail ? ` \u2014 ${detail}` : ''}`);
 };
 const one = async (db, sql) => (await db.query(sql)).rows[0];
+// Only the failure text is ever read (a name regex or a .slice() of the message).
+// Keeping the ERROR OBJECT alive - it carries PGlite's whole query/stack frame -
+// for 17 engines is what made the heap grow until the OOM killer took the
+// process (observed as `signal=SIGKILL`, intermittently, partway through).
+const errText = (e) => String(e?.message ?? e).slice(0, 300);
 
 /** Base schema + the live-only columns, then migration 39 applied once. */
 // Every setup() opens a real Postgres (WASM) engine. PGlite's close() does not
@@ -89,6 +94,16 @@ async function setup({ applyMigration = true } = {}) {
     VALUES ('${ORG}',NULL,'Activation Fee Income','ACT_FEE','income',true,true);
   `);
   if (applyMigration) await db.exec(read(MIGRATION));
+  // Mark the engine released when its block calls close(). Without this the
+  // counter only ever grows, and the guard above would fire on a suite that is
+  // actually using far fewer engines at once.
+  const originalClose = db.close.bind(db);
+  db.close = async () => {
+    try { await originalClose(); } finally {
+      const at = OPEN_DBS.indexOf(db);
+      if (at >= 0) OPEN_DBS.splice(at, 1);
+    }
+  };
   return db;
 }
 
@@ -98,7 +113,7 @@ const call = async (db, { ref, status = 'success', amount, type, fee = 0, payloa
       `SELECT kunity.process_najiki_webhook('${ref}','${status}',${amount},'${member}','${type}','${payload}'::jsonb,${fee}) AS r`
     )).rows[0].r;
   } catch (e) {
-    return { raised: e.message };
+    return { raised: errText(e) };
   }
 };
 const intent = (db, ref, type, amount, { org = ORG, member = M, currency = 'UGX' } = {}) => db.exec(
@@ -144,10 +159,11 @@ console.log('\n== A1. An organization created AFTER the migration ==');
     ('${NEW_ORG}','22222222-0000-0000-0000-0000000000f9',5000,'UGX','pending','account_activation','NEW-ACT','inbound','najiki',md5(random()::text || clock_timestamp()::text))`);
   const act = await db.query(
     `SELECT kunity.process_najiki_webhook('NEW-ACT','success',5000,'22222222-0000-0000-0000-0000000000f9','account_activation','{}'::jsonb,0) AS r`
-  ).then(r => r.rows[0].r).catch(e => ({ raised: e.message }));
+  ).then(r => r.rows[0].r).catch(e => ({ raised: errText(e) }));
   record('A1 activation on a new org is possible without hand-seeding ACT_FEE',
     act.message === 'Account activation successful',
     JSON.stringify(act).slice(0, 220));
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -166,7 +182,7 @@ console.log('\n== A2. Duplicate self-provisioning of the cash account ==');
       VALUES ('${NEW_ORG}', NULL, 'Organizational Mobile Money Wallet', 'SYS-WALLET-01', 'asset', true, true)`);
     loser = 'inserted';
   } catch (e) {
-    loser = e.message;
+    loser = errText(e);
   }
   record('A2 the second concurrent provision cannot create a second cash pool',
     /accounts_one_system_per_code|duplicate key/i.test(String(loser)), String(loser).slice(0, 120));
@@ -181,6 +197,7 @@ console.log('\n== A2. Duplicate self-provisioning of the cash account ==');
   const i1 = await one(db, `SELECT kunity._org_income_account('${NEW_ORG}','ACT_FEE','Activation Fee Income') AS id`);
   const i2 = await one(db, `SELECT kunity._org_income_account('${NEW_ORG}','ACT_FEE','Activation Fee Income') AS id`);
   record('A2 the income helper is idempotent', i1.id === i2.id && !!i1.id, `${i1.id}/${i2.id}`);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -207,6 +224,7 @@ console.log('\n== A3. A member with no usable savings link ==');
     (await one(db, `SELECT cached_balance::text b FROM kunity.accounts WHERE code='ORPHAN-1'`)).b === '500.00');
   record('A3 the soft-deleted account stayed at zero',
     Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE code='GONE-1'`)).b) === 0);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -227,6 +245,7 @@ console.log('\n== A4. Suspended / rejected members ==');
     r.message === 'Success recorded. Journal entries created.', JSON.stringify(r).slice(0, 160));
   record('A4 ...and it does NOT reactivate the suspended membership',
     (await one(db, `SELECT status FROM kunity.members WHERE id='${SUS}'`)).status === 'suspended');
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -248,6 +267,7 @@ console.log('\n== A5. The same webhook delivered twice ==');
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
     WHERE n.nspname='kunity' AND p.proname='process_najiki_webhook_pre_currency_hardening'`);
   record('A5 the engine still takes a row lock before posting (no lost update)', locked.has_lock === true);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -274,6 +294,7 @@ console.log('\n== A6. A second, separate activation payment ==');
     Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE code='A6-CARD'`)).b) === 0);
   record('A6 the second fee is booked to income, not to the member',
     (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference='A6-ACT-2'`)).c === 1);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -309,6 +330,7 @@ console.log('\n== A6b. A NOT-YET-ACTIVATED member deposits ==');
     (await one(db, `SELECT is_active FROM kunity.accounts WHERE code='FROZEN-1'`)).is_active === false);
   record('A6b and the membership stays pending',
     (await one(db, `SELECT status FROM kunity.members WHERE id='${FROZEN}'`)).status === 'pending');
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -337,6 +359,7 @@ console.log('\n== A13. Paying the activation fee while SUSPENDED must not unlock
     (await one(db, `SELECT is_active FROM kunity.accounts WHERE code='SUS13'`)).is_active === false);
   record('A13 the fee is still booked to income (no money vanishes)',
     (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference='SUS13-ACT'`)).c === 1);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -363,6 +386,7 @@ console.log('\n== A14. The admin "Decline" path and the re-registration guard ==
     await db.exec(`UPDATE kunity.members SET status='bogus' WHERE id='${DEC}'`);
   } catch (e) { junkError = e.message; }
   record('A14 a bogus status is still refused by the CHECK', !!junkError, String(junkError).slice(0, 80));
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -398,6 +422,7 @@ console.log('\n== A15. The legacy LivePay engine must not be left armed by the b
   record('A15 the function still exists (revoked, not dropped — re-grantable)',
     !!(await one(db, `SELECT 1 AS ok FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
       WHERE n.nspname='kunity' AND p.proname='process_livepay_webhook'`))?.ok);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -457,6 +482,7 @@ console.log('\n== A17. Re-deploy safety: migration 27 running AFTER migration 39
   } catch (e) { secondActive = e.message; }
   record('A18 a second ACTIVE cash account is still refused',
     !!secondActive && /accounts_one_system_per_code/.test(String(secondActive)), String(secondActive).slice(0, 90));
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -481,6 +507,7 @@ console.log('\n== A7. Payment on an org with no system accounts and no ACT_FEE =
     sms.message === 'SMS top-up recorded', JSON.stringify(sms).slice(0, 160));
   record('A7 it invents no journal entry',
     (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference='BARE-SMS'`)).c === 0);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -503,6 +530,7 @@ console.log('\n== A8. The category the ledger must never credit ==');
     !!r.raised && /Missing active member liability account/i.test(r.raised), JSON.stringify(r).slice(0, 200));
   record('A8 and nothing is credited to the income account',
     Number((await one(db, `SELECT cached_balance b FROM kunity.accounts WHERE code='WRONG-1'`)).b) === 0);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -520,6 +548,7 @@ console.log('\n== A9. A fee-bearing deposit with no fee income account ==');
     (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference='FEE-DEP'`)).c === 0);
   record('A9 the payment request is still pending, ready for a retry',
     (await one(db, `SELECT status FROM kunity.payment_requests WHERE internal_reference='FEE-DEP'`)).status === 'pending');
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -551,6 +580,7 @@ console.log('\n== A10. Several frozen plans across several products ==');
     (await one(db, `SELECT count(*)::int c FROM kunity.member_savings WHERE member_id='${MULTI}' AND status='active'`)).c === 3);
   record('A10 all three accounts end up unlocked',
     (await one(db, `SELECT count(*)::int c FROM kunity.accounts WHERE member_id='${MULTI}' AND is_active`)).c === 3);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -568,6 +598,7 @@ console.log('\n== A11. Reference/type variants ==');
   const cased = await call(db, { ref: 'CASE-1', amount: 800, type: '  DePoSiT  ' });
   record('A11 a padded/mixed-case payment type is still accepted',
     cased.message === 'Success recorded. Journal entries created.', JSON.stringify(cased).slice(0, 180));
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
@@ -627,6 +658,7 @@ console.log('\n== A12. Hostile amounts and currency ==');
     huge.success === false && /Amount mismatch/.test(String(huge.error)), JSON.stringify(huge).slice(0, 160));
   record('A12 no journal entry leaked from the refused cases',
     (await one(db, `SELECT count(*)::int c FROM kunity.journal_entries WHERE reference IN ('A12-ZERO','A12-NEG','A12-MISMATCH')`)).c === 0);
+  try { await db.close(); } catch { /* already released */ }
 }
 
 // ===========================================================================
