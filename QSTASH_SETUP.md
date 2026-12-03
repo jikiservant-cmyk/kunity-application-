@@ -41,6 +41,38 @@ QSTASH_VERIFY=transition
 `CRON_SECRET` may **stay set** — it is used by the manual/`curl` path and by the
 old bearer mode. Keep it; do not rotate it during migration.
 
+### Which value goes where
+
+The single most common mistake is treating `CRON_SECRET` and the QStash signing
+keys as the same secret. They are not, they are never compared to each other,
+and QStash never needs to be told `CRON_SECRET`.
+
+| Value | Where it lives | Where it must NOT go |
+|---|---|---|
+| `CRON_SECRET` | App env only (Netlify → Site configuration → Environment variables). You generate it. | The QStash schedule. QStash does not have it and must not. |
+| `QSTASH_CURRENT_SIGNING_KEY` | App env **and** the Upstash console holds it (it is generated there). | Never in the schedule or a URL. |
+| `QSTASH_NEXT_SIGNING_KEY` | Same as current. | Same. |
+| `QSTASH_TOKEN` | Your terminal, or the console. | **Nowhere in the app.** It can publish messages; the app never publishes. |
+| `APP_BASE_URL` | App env. | Must not have a trailing slash. |
+
+QStash proves itself with a **JWT signature** it computes from the signing keys
+and the destination URL — there is no secret for you to paste into the schedule.
+Creating the schedule needs only `QSTASH_TOKEN` in the `Authorization` header of
+the *create* call (or you just click it in the console).
+
+So: **set `CRON_SECRET` in the app to keep the manual `curl` path working, set
+both signing keys in the app, and put nothing secret in QStash at all** beyond
+the account's own API token.
+
+Generate the secret with:
+
+```bash
+openssl rand -hex 32
+```
+
+Do not reuse the service-role key, the QStash token, or a signing key as
+`CRON_SECRET`.
+
 ## 2. Create the schedule
 
 **In the console** (QStash → Request Builder): set **Type = Schedule** (not
