@@ -844,3 +844,76 @@ found and prints `changed: True` before being trusted.
 | `deposit-timeout-budget-tests.mjs` | 5/5 |
 | Full suite | **79 passed, 0 failed, 21 skipped, 1 known** |
 | `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 9, 2026-12-03 — a fourth check: I broke the member's screen
+
+Searched again, this time into paths I had never audited: the create path's data
+shape, the alert loops, and what the member's screen actually receives.
+
+## F9 — my own timeout turned a slow provider into a 500
+
+Addendum 6 added `AbortSignal.timeout(8_000)` to the provider call in
+`GET /api/payments/[intentId]` — correct, because the call was previously
+unbounded.
+
+But the route wrapped **everything** in one try/catch ending in:
+
+```ts
+console.error("Error fetching payment status:", err);
+return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+```
+
+So the moment that timeout fired, a provider that was merely slow produced
+**`500 Internal server error`** on the screen the member is watching while their
+money is in flight. Before the timeout it hung; after it, it lies.
+
+A timeout means *we do not know yet*, not *we are broken*. The screen already
+polls every 3 s. Now a transport failure answers `200 { status: 'processing',
+source: 'provider_unreachable' }` and the poll continues; only a non-transport
+throw still reaches the 500.
+
+The classification lives in `lib/payments/provider-status.ts` because it could not
+be tested inside the route (which needs auth and a database) — which is exactly
+why it went unnoticed. Sabotage: making the classifier return `false` fails 6 of
+its 11 tests.
+
+## F10 — activations and SMS top-ups got a "deposit settled" receipt
+
+`notifySettledPayment` fired for **any** row that settled. Production has 2 pending
+`account_activation` rows (oldest 2026-07-04) and 4 `BUY_SMS` rows. An activation is
+settled by the RPC activating the member's card; announcing a *deposit* for it is a
+wrong statement about their money. Receipts now go only to `deposit`/`savings`
+rows; everything else is logged as settled without a deposit receipt.
+
+## F11 — my sabotage tests were not all real
+
+Checked the sabotage for F9 and found the first attempt removed a fast path that
+the message regex already covered, so the tests still passed. That is a **false
+green on the evidence I use to claim verification**. Redone against the actual
+decision point: 6 of 11 fail.
+
+Note the general lesson, which has now bitten three rounds running: a passing
+sabotage check only proves the test is real if the sabotage removes the decision,
+not one branch of it.
+
+## Verified, not assumed
+
+| Question | Result |
+|---|---|
+| Does the live RPC still activate members? (audit said the live copy was broken) | `prosrc` touches `member_savings`, sets `is_active`, handles `account_activation` — the live function has all three |
+| Live RPC signature | identical to the migration, defaults intact |
+| Where do the new `failed` rows come from? | the reconciler marking provider-reported failures — no `journal_entry_id` was ever set, so no phantom credits |
+| Pending rows by type | 13 deposit, 4 BUY_SMS, 2 account_activation — all inbound, all handled by the reconciler's branches |
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `provider-status-classification-tests.mjs` | **11/11** (6 fail when the classifier is disabled) |
+| `deposit-reconciler-tests.mjs` | **22/22** |
+| `deposit-live-shape-tests.mjs` | 5/5 |
+| `cron-tick-tests.mjs` | 11/11 |
+| Full suite | **80 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |

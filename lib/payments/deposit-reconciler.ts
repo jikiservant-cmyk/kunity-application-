@@ -528,12 +528,24 @@ export async function reconcilePendingDeposits(
       }
 
       // A recovery may race the webhook; send the same receipt it would have.
-      try {
-        const { notifySettledPayment } = await import('../money-notifications');
-        await notifySettledPayment(db as any, data, reference);
-      } catch (error: any) {
-        console.warn(
-          `[deposit-reconcile] receipt notification failed for ${reference}: ${error?.message ?? error}`
+      //
+      // Only a real deposit sends a receipt. Production holds two pending
+      // account_activation rows (oldest 2026-07-04) and four BUY_SMS rows; the
+      // RPC settles activations by activating the member's card, and a "deposit
+      // settled" receipt for one would be wrong.
+      const isDeposit = ['deposit', 'savings'].includes(String(row.payment_type ?? '').toLowerCase());
+      if (isDeposit) {
+        try {
+          const { notifySettledPayment } = await import('../money-notifications');
+          await notifySettledPayment(db as any, data, reference);
+        } catch (error: any) {
+          console.warn(
+            `[deposit-reconcile] receipt notification failed for ${reference}: ${error?.message ?? error}`
+          );
+        }
+      } else {
+        console.log(
+          `[deposit-reconcile] settled a ${row.payment_type} row (${reference}); no deposit receipt sent`
         );
       }
 

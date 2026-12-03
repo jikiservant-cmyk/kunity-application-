@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { normalizeNajikiBaseUrl, resolveNajikiBaseUrl } from '@/lib/najiki-url';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { isKunityPlaceholderReference } from '@/lib/payments/reference-shape';
+import { isProviderTransportFailure, PROVIDER_SLOW_NOTE } from '@/lib/payments/provider-status';
 
 /**
  * Replay the completion NaJiki would have delivered, using the values we already
@@ -211,21 +212,41 @@ export async function GET(
     }
     const tenantCode = tenantResolution.tenantCode;
 
-    const response = await fetch(
-      `${apiUrl}/api/payments/${encodeURIComponent(intentId)}?tenantCode=${encodeURIComponent(tenantCode)}`,
-      {
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        // Bound this. Without a timeout the member's payment screen could hang
-        // indefinitely on a provider that never answers, and the browser gives
-        // up first — which is what a 499 in the function log actually means.
-        // The member polls every three seconds, so waiting longer than this is
-        // pointless anyway: a fresh request is already on its way.
-        signal: AbortSignal.timeout(8_000),
-      }
-    );
+    let response: Response;
+    try {
+      response = await fetch(
+        `${apiUrl}/api/payments/${encodeURIComponent(intentId)}?tenantCode=${encodeURIComponent(tenantCode)}`,
+        {
+          headers: {
+            "Authorization": `Bearer ${apiKey}`,
+            "Content-Type": "application/json"
+          },
+          // Bound this. Without a timeout the member's payment screen could hang
+          // indefinitely on a provider that never answers, and the browser gives
+          // up first — which is what a 499 in the function log actually means.
+          // The member polls every three seconds, so waiting longer than this is
+          // pointless anyway: a fresh request is already on its way.
+          signal: AbortSignal.timeout(8_000),
+        }
+      );
+    } catch (providerError: unknown) {
+      // A timeout is NOT an internal error. Without this, adding the timeout
+      // above turned every slow provider into `500 Internal server error` on a
+      // screen the member is watching while their money is in flight.
+      //
+      // It stays pending in the ledger; the screen keeps polling. Only a
+      // non-transport throw is a genuine 500, and reaches the outer catch.
+      if (!isProviderTransportFailure(providerError)) throw providerError;
+      console.warn(
+        `[payments/status] provider did not answer for ${intentId}; reporting processing, not an error: ` +
+          `${providerError instanceof Error ? providerError.message : String(providerError)}`
+      );
+      return NextResponse.json({
+        status: 'processing',
+        source: 'provider_unreachable',
+        note: PROVIDER_SLOW_NOTE,
+      });
+    }
     if (!response.ok) {
       return NextResponse.json(
         { error: `Failed to fetch payment status: ${response.statusText}` },
