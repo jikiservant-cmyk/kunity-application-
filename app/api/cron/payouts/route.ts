@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { dispatchPendingPayouts, reconcileUnconfirmedPayouts } from '@/lib/payments/payout-dispatcher';
+import { dispatchPendingPayouts, reconcileUnconfirmedPayouts, recoverOrphanedPayouts } from '@/lib/payments/payout-dispatcher';
 import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth } from '@/lib/ops-alerts';
 
@@ -101,6 +101,13 @@ async function run(req: NextRequest) {
       // to poll, so it is not immediately re-read in the same pass.
       const outcomes = await dispatchPendingPayouts({ db: supabaseAdmin }, orgId, perOrg);
       all.push(...outcomes);
+
+      // A claim whose worker died mid-send has no failure_reason, so the
+      // reconciler would never look at it. Mark those first, then poll.
+      const recovered = await recoverOrphanedPayouts({ db: supabaseAdmin }, orgId, perOrg);
+      if (recovered > 0) {
+        all.push({ payoutId: null, outcome: 'orphans_recovered', organizationId: orgId, message: `${recovered} interrupted claim(s) marked for reconciliation` });
+      }
 
       const reconciled = await reconcileUnconfirmedPayouts({ db: supabaseAdmin }, orgId, perOrg);
       all.push(...reconciled);

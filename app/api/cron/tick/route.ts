@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { dispatchPendingPayouts, reconcileUnconfirmedPayouts } from '@/lib/payments/payout-dispatcher';
+import { dispatchPendingPayouts, reconcileUnconfirmedPayouts, recoverOrphanedPayouts } from '@/lib/payments/payout-dispatcher';
 import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth, raiseAlert } from '@/lib/ops-alerts';
 
@@ -81,6 +81,10 @@ async function runPayouts(db: any): Promise<StageResult> {
   for (const orgId of orgIds) {
     try {
       outcomes.push(...(await dispatchPendingPayouts({ db }, orgId, 10)));
+      // A claim whose worker died mid-send has no failure_reason, so the
+      // reconciler below would never look at it. Mark those first, then poll.
+      const recovered = await recoverOrphanedPayouts({ db }, orgId, 10);
+      if (recovered > 0) outcomes.push({ organizationId: orgId, outcome: 'orphans_recovered', recovered });
       outcomes.push(...(await reconcileUnconfirmedPayouts({ db }, orgId, 10)));
     } catch (err: any) {
       // One bad SACCO must not stop the others, and must be loud.

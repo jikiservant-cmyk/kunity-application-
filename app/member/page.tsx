@@ -798,16 +798,19 @@ export default function MemberDashboard() {
         // the exact confusion behind "wallet deducted but money never arrived".
         const body = await res.json().catch(() => null);
         const payoutState = body?.payout?.status;
-        if (payoutState === 'sent') {
-          setNotice({
-            tone: 'success',
-            text: 'Withdrawal sent. The money is on its way to your Mobile Money — you will get a confirmation SMS.'
-          });
-        } else if (payoutState === 'failed') {
+        // A payout that was reversed must never be described as sent, even if a
+        // stale read reported 'sent': the reversal is the fact that matters.
+        const wasReversed = body?.result?.reversed === true;
+        if (wasReversed || payoutState === 'failed') {
           // The server reverses the debit on a definite failure, so say so.
           setNotice({
             tone: 'error',
             text: 'That payout could not be sent, so the amount has been returned to your wallet. Please contact your SACCO if it does not appear shortly.'
+          });
+        } else if (payoutState === 'sent') {
+          setNotice({
+            tone: 'success',
+            text: 'Withdrawal sent. The money is on its way to your Mobile Money — you will get a confirmation SMS.'
           });
         } else {
           setNotice({

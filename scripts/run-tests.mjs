@@ -115,15 +115,21 @@ for (const file of files) {
 }
 
 const known = results.filter((r) => !r.ok && KNOWN_BASELINE_FAILURES.has(r.file));
-for (const r of known) console.log(`KNOWN  ${r.file} (pre-existing fixture gap)`);
+for (const r of known) console.log(`KNOWN  ${r.file} (pre-existing fixture gap — not counted as a failure)`);
 
 const passed = results.filter((r) => r.ok && !r.skipped).length;
 const skipped = results.filter((r) => r.skipped).length;
 const failed = results.filter((r) => !r.ok && !KNOWN_BASELINE_FAILURES.has(r.file));
 
 console.log(
-  `\n${passed} passed, ${failed.length} failed${skipped ? `, ${skipped} skipped` : ''} (${results.length} files)`
+  `\n${passed} passed, ${failed.length} failed${skipped ? `, ${skipped} skipped` : ''}` +
+    `${known.length ? `, ${known.length} known` : ''} (${results.length} files)`
 );
+// Say it explicitly. "FAIL" scrolled past above a "0 failed" summary reads as a
+// contradiction, and CI logs are read by people, not only by the exit code.
+if (known.length) {
+  console.log(`\nKnown, pre-existing (NOT counted): ${known.map((r) => r.file).join(', ')}`);
+}
 if (failed.length) {
   console.log('\nFailures:');
   for (const f of failed) console.log(`  - ${f.file}`);

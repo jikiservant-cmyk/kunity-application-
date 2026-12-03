@@ -202,6 +202,9 @@ out.first = await result({ success: true, new_balance: 100 });
 out.withdrawPending = await result({ success: true, payout_status: 'pending', payout_id: 'p-1', new_balance: 100 });
 out.withdrawSent = await result({ success: true, payout_status: 'sent', payout_id: 'p-1', new_balance: 100 });
 out.depositNoPayout = await result({ success: true, new_balance: 100 });
+// A reversed payout must be distinguishable from a sent one, because the member
+// app must never say "sent" for money that was put back.
+out.withdrawReversed = await result({ success: true, payout_status: 'failed', payout_id: 'p-2', reversed: true, new_balance: 100 });
 
 console.log('__JSON__' + JSON.stringify(out));
 }
@@ -290,6 +293,11 @@ record('the payout id is returned so the member can be traced',
 record('a settled withdrawal reports sent',
   mapped.withdrawSent.body.payout?.status === 'sent',
   String(mapped.withdrawSent.body.payout?.status));
+record('a reversed payout reports failed, not sent',
+  mapped.withdrawReversed.body.payout?.status === 'failed' &&
+    mapped.withdrawReversed.body.result?.reversed === true,
+  JSON.stringify({ status: mapped.withdrawReversed.body.payout?.status, reversed: mapped.withdrawReversed.body.result?.reversed }));
+
 record('a movement with no payout (a deposit, a repayment) gains no payout field',
   mapped.depositNoPayout.body.payout === undefined,
   JSON.stringify(mapped.depositNoPayout.body.payout));
