@@ -217,7 +217,13 @@ export async function GET(
         headers: {
           "Authorization": `Bearer ${apiKey}`,
           "Content-Type": "application/json"
-        }
+        },
+        // Bound this. Without a timeout the member's payment screen could hang
+        // indefinitely on a provider that never answers, and the browser gives
+        // up first — which is what a 499 in the function log actually means.
+        // The member polls every three seconds, so waiting longer than this is
+        // pointless anyway: a fresh request is already on its way.
+        signal: AbortSignal.timeout(8_000),
       }
     );
     if (!response.ok) {

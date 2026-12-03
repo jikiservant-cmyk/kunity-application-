@@ -38,8 +38,36 @@ import { resolveNajikiBaseUrl } from '../najiki-url';
 import { raiseAlert } from '../ops-alerts';
 import { resolveNajikiTenantCode } from './tenant-code';
 
+/**
+ * Timeout for ONE provider status call.
+ *
+ * This is not a free choice — it has to fit inside the route's budget
+ * (`maxDuration = 60` in /api/cron/tick):
+ *
+ *     organisations x batch x timeout  <=  budget
+ *
+ * The first version used 15 s with a batch of 5, which is 75 s of possible
+ * waiting for a single organisation. A tick that took longer than the platform
+ * allows was killed mid-run: the member's browser saw 499s against the same
+ * host, payouts in that tick never reached their stages, and the reconciler
+ * looked like it was doing nothing at all.
+ *
+ * 6 s is generous for a status lookup that NaJiki answers from its own row, and
+ * 5 x 6 s leaves room for the payout and health stages in the same tick.
+ */
+export const DEPOSIT_PROVIDER_TIMEOUT_MS = 6_000;
+
 /** How long a deposit must sit untouched before we ask NaJiki about it. */
 export const DEPOSIT_RECONCILE_AFTER_MS = 5 * 60 * 1000;
+
+/**
+ * A row touched within this window is being handled by someone else.
+ *
+ * The tick route gates on the same value. Two components that disagree about
+ * what "stale" means is how the tick came to re-read rows the reconciler then
+ * refused to look at.
+ */
+export const DEPOSIT_TOUCHED_RECENTLY_MS = 2 * 60 * 1000;
 
 /** Give up asking after this long, and alert instead. */
 export const DEPOSIT_ABANDON_AFTER_MS = 24 * 60 * 60 * 1000;
@@ -57,13 +85,15 @@ export const DEPOSIT_ABANDON_AFTER_MS = 24 * 60 * 60 * 1000;
  */
 export const DEPOSIT_REFERENCE_STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
+
 /**
- * Alert on an aged-out deposit once per this window, not once per tick.
+ * Last stale-count alerted per organisation, for this worker instance only.
  *
- * A warning every minute for an unrecoverable row trains operators to ignore the
- * alerts that matter.
+ * In-process on purpose: the goal is to stop a single warm instance screaming
+ * every minute. A cold start (or a second instance) repeating the alert once is
+ * harmless, whereas a table read on every tick is not worth the round trip.
  */
-export const DEPOSIT_STALE_ALERT_EVERY_MS = 7 * 24 * 60 * 60 * 1000;
+const staleAlertSignatures = new Map<string, number>();
 
 export interface DepositReconcileOutcome {
   requestId: string;
@@ -121,7 +151,7 @@ export async function defaultFetchDepositStatus(
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${apiKey}` },
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(DEPOSIT_PROVIDER_TIMEOUT_MS),
       }
     );
 
@@ -181,7 +211,7 @@ export async function reconcilePendingDeposits(
   const { data: rows, error } = await db
     .schema('kunity')
     .from('payment_requests')
-    .select('id, amount, currency, fee, internal_reference, payment_type, loan_id, status, created_at, phone_number')
+    .select('id, amount, currency, fee, internal_reference, payment_type, loan_id, status, created_at, updated_at, phone_number')
     .eq('organization_id', organizationId)
     .eq('status', 'pending')
     .eq('direction', 'inbound')
@@ -198,11 +228,28 @@ export async function reconcilePendingDeposits(
   const cutoffMs = now - olderThanMs;
   const staleBeforeMs = now - DEPOSIT_REFERENCE_STALE_AFTER_MS;
 
+  // Wait out someone ELSE's attempt, not our own.
+  //
+  // The new code rolled out while the previous deploy was still running, so two
+  // reconcilers were alive at once. A row one of them had just touched could not
+  // settle for the other, and the row visibly aged out of the polling window
+  // while it was being worked on.
+  //
+  // The guard therefore keys on `updated_at` — the sign that a webhook or another
+  // worker just handled the row — and is far shorter than the created_at cutoff.
+  const recentlyTouched = now - DEPOSIT_TOUCHED_RECENTLY_MS;
+
   const aged = (rows as any[]).filter((row) => {
     const created = Date.parse(row.created_at);
     // An unparseable timestamp is not a reason to skip money: treat it as old
     // enough to look at, which is the safe direction.
-    return !Number.isFinite(created) || created <= cutoffMs;
+    if (Number.isFinite(created) && created > cutoffMs) return false;
+
+    const touched = Date.parse(row.updated_at);
+    // Still being worked on by a webhook or another worker: leave it alone.
+    if (Number.isFinite(touched) && touched > recentlyTouched) return false;
+
+    return true;
   });
 
   // Old enough to have died. Still pending means the provider never gave a
@@ -375,7 +422,19 @@ export async function reconcilePendingDeposits(
       // proves THIS call wrote the entry.
       const journalEntryId = data?.journal_entry_id ?? null;
       const alreadyProcessed = String(data?.message ?? '').toLowerCase().includes('already processed');
-      const settledNow = journalEntryId !== null && !alreadyProcessed;
+
+      // BUY_SMS is a deliberate exception INSIDE the RPC: it records the top-up
+      // and returns early with "SMS top-up recorded" and NO journal entry,
+      // because those are credited application-side from wallet_transactions.
+      // Requiring a journal entry here would leave every settled SMS top-up
+      // permanently pending and re-polled forever.
+      //
+      // The same answer is NOT accepted for a deposit, where a success without a
+      // ledger entry is a bookkeeping failure and must stay pending.
+      const recordedWithoutJournal = /sms top-?up recorded/i.test(String(data?.message ?? ''));
+
+      const settledNow =
+        !alreadyProcessed && (journalEntryId !== null || recordedWithoutJournal);
 
       if (!settledNow) {
         outcomes.push({
@@ -480,19 +539,26 @@ export async function reconcilePendingDeposits(
   }
 
   if (staleOutcomes.length > 0) {
-    console.warn(
-      `[deposit-reconcile] org=${organizationId} has ${staleOutcomes.length} reference(s) too old to ` +
-        `poll; they stay pending and need a human decision`
-    );
-    // One alert per organization per run, not one per row.
-    await raiseAlert({
-      severity: 'warning',
-      code: 'deposits_stale_references',
-      message:
-        'Pending deposits older than the polling window are no longer checked automatically. ' +
-        'Each needs a manual decision against the provider.',
-      details: { organizationId, count: staleOutcomes.length, request_ids: staleOutcomes.map((o) => o.requestId) },
-    });
+    // The set changes only when a row ages past the window, and that is measured
+    // in days, not minutes. Fire once per distinct size rather than on every
+    // tick: an alert every minute for rows that will never change is how a real
+    // alert gets ignored.
+    const signature = `${organizationId}:${staleOutcomes.length}`;
+    if (staleAlertSignatures.get(signature) !== staleOutcomes.length) {
+      staleAlertSignatures.set(signature, staleOutcomes.length);
+      console.warn(
+        `[deposit-reconcile] org=${organizationId} now has ${staleOutcomes.length} reference(s) too old to ` +
+          `poll; they stay pending and need a human decision`
+      );
+      await raiseAlert({
+        severity: 'warning',
+        code: 'deposits_stale_references',
+        message:
+          'Pending deposits older than the polling window are no longer checked automatically. ' +
+          'Each needs a manual decision against the provider.',
+        details: { organizationId, count: staleOutcomes.length, request_ids: staleOutcomes.map((o) => o.requestId) },
+      });
+    }
     outcomes.push(...staleOutcomes);
   }
 

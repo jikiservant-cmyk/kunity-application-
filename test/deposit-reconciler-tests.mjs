@@ -273,6 +273,46 @@ await check('an unresolvable tenant is reported per row, not swallowed as an emp
   assert.match(out[0].message, /tenant code/i);
 });
 
+await check('a settled SMS top-up is accepted even though it writes no journal entry', async () => {
+  // The RPC returns early for BUY_SMS: "SMS top-up recorded", no journal entry,
+  // because those are credited application-side. Requiring a journal entry here
+  // left every settled top-up permanently pending and re-polled forever.
+  const db = makeDb([ROW], { message: 'SMS top-up recorded', payment_request_id: ROW.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+});
+
+await check('MONEY: a DEPOSIT success with no journal entry is still NOT settled', async () => {
+  // The BUY_SMS exception must not leak: a deposit that reports success without
+  // touching the ledger is a bookkeeping failure.
+  const db = makeDb([ROW], { message: 'ok', payment_request_id: ROW.id });
+  const out = await reconcilePendingDeposits(
+    { db, fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }) },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'skipped');
+  assert.match(out[0].message, /no journal entry/i);
+});
+
+await check('a row touched seconds ago by another worker is left alone', async () => {
+  // Two reconcilers ran at once during the rollover. The second must not fight
+  // the first, and must not age a row out of the window while it is being worked.
+  const justTouched = { ...ROW, created_at: new Date(Date.now() - 30 * 60000).toISOString(),
+                        updated_at: new Date(Date.now() - 5000).toISOString() };
+  let called = 0;
+  await reconcilePendingDeposits(
+    { db: makeDb([justTouched]), fetchStatus: async () => { called++; return { ok: true, httpStatus: 200, state: 'success', amount: 5000 }; } },
+    ORG,
+    5
+  );
+  assert.equal(called, 0, 'a row another worker just handled must not be polled again');
+});
+
 await check('no pending rows means no provider calls at all', async () => {
   let calls = 0;
   const out = await reconcilePendingDeposits(

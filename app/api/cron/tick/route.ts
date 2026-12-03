@@ -3,7 +3,11 @@ import { createClient } from '@supabase/supabase-js';
 import { dispatchPendingPayouts, reconcileUnconfirmedPayouts, recoverOrphanedPayouts } from '@/lib/payments/payout-dispatcher';
 import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth, raiseAlert } from '@/lib/ops-alerts';
-import { reconcilePendingDeposits, DEPOSIT_RECONCILE_AFTER_MS } from '@/lib/payments/deposit-reconciler';
+import {
+  reconcilePendingDeposits,
+  DEPOSIT_RECONCILE_AFTER_MS,
+  DEPOSIT_TOUCHED_RECENTLY_MS,
+} from '@/lib/payments/deposit-reconciler';
 
 /**
  * The single scheduled entry point.
@@ -50,6 +54,13 @@ import { reconcilePendingDeposits, DEPOSIT_RECONCILE_AFTER_MS } from '@/lib/paym
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
+
+/**
+ * Last failing-organisation signature alerted, for this worker instance only.
+ * In-process on purpose: it exists to stop a warm instance re-alerting the same
+ * unchanged failure every minute, not to be a durable audit log.
+ */
+const depositFailureSignatures = new Map<string, string>();
 
 interface StageResult {
   ok: boolean;
@@ -130,11 +141,14 @@ async function runDeposits(db: any): Promise<StageResult> {
   // The age filter is applied here rather than in SQL so the comparison uses one
   // clock (the worker's) instead of trusting that the database and the runtime
   // agree on timezone.
+  // Must match the reconciler's own gate, or the tick re-reads rows the
+  // reconciler will not look at — and the two disagree about what "stale" means.
   const cutoff = Date.now() - DEPOSIT_RECONCILE_AFTER_MS;
+  const recentlyTouched = Date.now() - DEPOSIT_TOUCHED_RECENTLY_MS;
   const { data: open, error } = await db
     .schema('kunity')
     .from('payment_requests')
-    .select('organization_id, created_at')
+    .select('organization_id, created_at, updated_at')
     .eq('status', 'pending')
     .eq('direction', 'inbound');
 
@@ -145,26 +159,47 @@ async function runDeposits(db: any): Promise<StageResult> {
       (open || [])
         .filter((r: any) => {
           const created = Date.parse(r.created_at);
-          return !Number.isFinite(created) || created <= cutoff;
+          if (Number.isFinite(created) && created > cutoff) return false;
+          const touched = Date.parse(r.updated_at);
+          // Another worker or a webhook is on it right now.
+          if (Number.isFinite(touched) && touched > recentlyTouched) return false;
+          return true;
         })
         .map((r: any) => String(r.organization_id))
     ),
   ];
 
   const outcomes: any[] = [];
+  const failures: string[] = [];
   for (const orgId of orgIds) {
     try {
-      // Small batch: this runs every minute, and each row costs one NaJiki call.
+      // Batch of 5 with a 6s provider timeout: 30s worst case, inside the route's
+      // 60s budget alongside payouts and health.
       outcomes.push(...(await reconcilePendingDeposits({ db }, orgId, 5)));
     } catch (err: any) {
-      await raiseAlert({
-        severity: 'critical',
-        code: 'deposit_stage_failed',
-        message: `Deposit reconciliation threw for organization ${orgId}. Pending deposits may stay unrecorded.`,
-        details: { organizationId: orgId, error: err?.message ?? String(err) },
-      });
+      failures.push(orgId);
+      console.error(`[cron tick] deposit reconciliation threw for org=${orgId}: ${err?.message ?? err}`);
       outcomes.push({ organizationId: orgId, outcome: 'error', message: err?.message });
     }
+  }
+
+  // One alert per tick, and only when the set of failing orgs CHANGES.
+  //
+  // The previous version alerted once per org per tick: five failing orgs meant
+  // five critical alerts every minute, forever. Alert fatigue is a safety
+  // problem in a money system — the alert that matters arrives in a flood of
+  // ones that never change.
+  const failureSignature = failures.slice().sort().join(',');
+  if (failureSignature && depositFailureSignatures.get('last') !== failureSignature) {
+    depositFailureSignatures.set('last', failureSignature);
+    await raiseAlert({
+      severity: 'critical',
+      code: 'deposit_stage_failed',
+      message: 'Deposit reconciliation threw. Pending deposits for the affected organisations may stay unrecorded.',
+      details: { organizations: failures },
+    });
+  } else if (!failureSignature) {
+    depositFailureSignatures.delete('last');
   }
 
   // `skipped` and `stale` are reported, not swallowed.

@@ -655,3 +655,81 @@ counts as a fresh settlement. Verified by sabotage: restoring the old check fail
 - Cron 401s were still present at 21:45, eight minutes after the merge. The
   `[cron tick] rejected (…)` log line distinguishes "not deployed yet" from
   "`CRON_SECRET` missing in the Netlify runtime".
+
+---
+
+# Addendum 6, 2026-12-03 22:xx — auditing the deposit endpoint found five more faults
+
+Asked to re-check the endpoint and confirm it was clean. It was not. Production
+data was the evidence each time.
+
+## F1 — the stage could overrun the function budget
+
+`/api/cron/tick` declares `maxDuration = 60`. The deposit stage ran once per
+organisation, `batch = 5` rows each, with a **15 s** per-call timeout:
+
+```
+5 x 15 s = 75 s   >   60 s
+```
+
+One organisation could consume the entire route, and a tick killed at the
+platform limit loses the stages behind it — **including payouts**. Measured real
+latency is 2–4 s per row (settlements at 18:39:13 → :16 → :18), so 15 s was never
+earning its keep. Now 6 s: 5 x 6 = 30 s, half the budget, with arithmetic tests
+that fail if either constant drifts.
+
+## F2 — `BUY_SMS` settlements were invisible to the reconciler
+
+`process_najiki_webhook` returns early for `BUY_SMS` — *"SMS top-up recorded"* —
+**without writing a journal entry**, because those are credited application-side.
+The new settle detection required a journal entry, so every settled SMS top-up
+would have stayed pending and been re-polled forever.
+
+The exception is honoured for exactly that message and **not** for deposits: a
+deposit reporting success with no ledger entry is a bookkeeping failure and stays
+pending. Both cases are pinned by tests.
+
+## F3 — two reconcilers fought over the same rows
+
+The rollout overlapped deploys, so two instances reconciled at once. A row one
+had just touched could not settle for the other, and it aged through the polling
+window while it was being worked. Rows touched within 2 minutes are now skipped
+by **both** the tick and the reconciler, from one shared constant so they cannot
+disagree about what "stale" means.
+
+## F4 — alert floods, on both paths
+
+- `deposit_stage_failed`: one **critical** per failing organisation per tick. Five
+  failing orgs meant five criticals **every minute, forever**.
+- `deposits_stale_references`: fired per organisation on **every tick**, for a set
+  of rows that changes in days.
+
+Alert fatigue is a safety problem in a money system. Both are now deduplicated on
+the set of failing organisations / stale counts, per worker instance.
+
+## F5 — the member status endpoint had no timeout
+
+`GET /api/payments/[intentId]` called NaJiki with **no `AbortSignal`**. The member's
+payment screen polls every 3 seconds, so a provider that never answers leaves
+requests hanging until the browser gives up — which is what a `499` in the
+function log actually means. Now bounded at 8 s; a fresh poll is already on its
+way by then.
+
+## Corrected claim from Addendum 5
+
+Addendum 5 said the `499`s *were* the placeholder round-trip. That was overstated.
+The placeholder short-circuit is genuinely right — asking NaJiki about a reference
+it never issued cannot succeed — but `499` is a **client** timeout, and the
+unbounded `fetch` (F5) plus a possibly overrunning tick (F1) are at least as
+likely. Both are now fixed; the provenance of every 499 is not provable after the
+fact.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `deposit-reconciler-tests.mjs` | **17/17** |
+| `deposit-timeout-budget-tests.mjs` | 5/5 (**2 fail** with the old 15 s timeout) |
+| `payment-reference-shape-tests.mjs` | 7/7 |
+| Full suite | **78 passed, 0 failed, 21 skipped, 1 known** |
+| `tsc` / `eslint` | 0 / 0 |
