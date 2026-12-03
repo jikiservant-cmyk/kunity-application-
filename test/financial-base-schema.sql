@@ -1043,3 +1043,19 @@ CREATE TRIGGER fixture_fill_savings_product
 -- the test is not about tenancy. Money paths that care about tenant binding
 -- still join to public.tenants; see the commented-out block in the suites.
 GRANT USAGE ON SCHEMA kunity, public, auth TO anon, authenticated, service_role;
+
+-- ============================================================================
+-- Part 3: columns added by the LIVE APPLY PACK (supabase/migrations/live-2026-11-30).
+--
+-- These are a normal part of the production schema, but they are applied as a
+-- separate pack rather than in 00_baseline_schema.sql, so the fixture used to
+-- omit them. That gap was expensive: the payments/intent route writes
+-- payment_requests.savings_membership_id, and the missing column made EVERY
+-- deposit that carried a savings plan fail AFTER the provider had already sent
+-- the PIN prompt. The row never landed, so the money could not be reconciled.
+--
+-- Reproduced from the pack verbatim, so a fixture test now exercises the same
+-- columns production has.
+-- ============================================================================
+ALTER TABLE kunity.payment_requests ADD COLUMN IF NOT EXISTS savings_membership_id uuid
+  REFERENCES kunity.member_savings(id);

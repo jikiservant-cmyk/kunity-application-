@@ -245,3 +245,101 @@ imbalance 0.00.
 | CI run on `8e77e7d` | **green**, all steps |
 | Live payout `2bef99dd` | pending, attempts 0, `claimed_at` null — untouched |
 | `kunity.journal_lines` | balanced, 18,060 / 18,060 |
+
+---
+
+# Addendum 2, 2026-12-03 — every deposit carrying a savings plan was lost
+
+## What members experienced
+
+The PIN prompt arrived on the member's phone. Then the app said the payment was
+uncertain and told them not to retry. Some retried anyway and were prompted a
+second time.
+
+## Why
+
+`app/api/payments/intent` does this, in this order:
+
+```
+1. preflight the provider           ok
+2. POST /collect -> NaJiki sends the PIN prompt    <- money starts moving
+3. INSERT INTO kunity.payment_requests             <- fails
+4. return 503 UNCERTAIN_PAYMENT
+```
+
+Step 3 failed because the INSERT writes `savings_membership_id`, a column added
+by the live apply pack
+(`supabase/migrations/live-2026-11-30/25_plan_specific_deposit_settlement.sql`).
+**That pack had never been applied to production.** Verified live:
+`information_schema.columns` returned 0 rows for that column, and
+`process_najiki_webhook` does not contain `PLAN_SPECIFIC_DEPOSIT_V1` either — so
+migration 25 was never run at all, in both of its halves.
+
+Consequences:
+
+- **No `payment_requests` row was ever written.** The table's newest row is
+  `2026-12-02 00:10`; every attempt since produced nothing. There was no
+  reference, no amount, no member — nothing to reconcile. NaJiki's own dashboard
+  is the only record of those collections.
+- **The member was told "do not retry"** by `UNCERTAIN_PAYMENT`, which is true
+  but unhelpful: each retry sends another PIN prompt and charges again.
+- It was conditional, which is why it looked intermittent: deposits that carry a
+  savings plan include the column; activation fees, loan repayments and SMS
+  purchases do not and succeeded the whole time.
+
+## The fix, in three parts
+
+**1. The schema (applied live).** The missing column, exactly as the pack
+defines it:
+
+```sql
+ALTER TABLE kunity.payment_requests ADD COLUMN IF NOT EXISTS savings_membership_id uuid
+  REFERENCES kunity.member_savings(id);
+```
+
+Verified by inserting a real plan-bearing row inside a transaction and rolling it
+back, then confirming nothing was left behind.
+
+**2. The structural flaw in the route.** A provider call that succeeds must
+never be followed by a silent loss. If the insert fails, the route now:
+
+- retries the same row **without** the plan link. That column only tells the
+  webhook which savings account should receive the money; without it the webhook
+  falls back to the member's default account, which is the documented behaviour
+  for every legacy request. A payment recorded into the wrong plan is fixable
+  with a transfer. A payment recorded nowhere is not.
+- if that also fails, returns `PAYMENT_ACCEPTED_NOT_RECORDED` **with the
+  provider reference in the body**, telling the member not to retry and to quote
+  the reference. The old message hid that reference in a log.
+- raises a critical ops alert both times, naming the reference, amount, member
+  and both errors.
+
+**3. The fixture gap that let it ship.** `test/financial-base-schema.sql` is
+generated from `00_baseline_schema.sql` only, so every suite tested against a
+database that had never had the live pack applied — the same blind spot
+production had. The builder now appends the pack's column, and
+`test/payment-insert-schema-tests.mjs` reads the real fixture, extracts every
+column the route writes, and asserts each exists on a real PGlite database.
+
+Sabotage check: deleting the column from the fixture turns that test red
+(`savings_membership_id is present`), restoring it goes green. The suite that
+should have caught this could not have, because the only route-level test mocks
+the REST endpoint with a fake HTTP server and never involves a schema.
+
+## Still to do by hand
+
+Those members cannot be reconciled from our database, because we never recorded
+them. Pull today's `kun-sac` collections from **NaJiki's dashboard**, match them
+to members by phone number and time, and credit them by hand. Do not ask those
+members to retry.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint` on changed files | 0 errors |
+| `SKIP_LIVE=1 npm test` | **72 passed, 0 failed, 21 skipped, 1 known** |
+| New `payment-insert-schema-tests.mjs` | 6/6, and 5/6 with the column removed |
+| Live column present | `information_schema.columns` → 1 row |
+| Plan-bearing insert | succeeded in a rolled-back transaction; 0 rows left behind |
