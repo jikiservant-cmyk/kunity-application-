@@ -56,6 +56,15 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 /**
+ * A run at or above this is logged with its per-stage breakdown.
+ *
+ * Set well below the 60s budget so the log fires while there is still time to
+ * act, and well above a healthy run (measured: the database side of all four
+ * stages totals ~15ms) so a quiet minute stays quiet.
+ */
+export const SLOW_TICK_MS = 5_000;
+
+/**
  * Last failing-organisation signature alerted, for this worker instance only.
  * In-process on purpose: it exists to stop a warm instance re-alerting the same
  * unchanged failure every minute, not to be a durable audit log.
@@ -298,6 +307,20 @@ async function run(req: NextRequest) {
 
   const stages: Record<string, StageResult> = {};
 
+  // Every stage is timed, and the timing is RETURNED.
+  //
+  // This endpoint was observed taking 21s and then tripping its own 60s budget,
+  // and the response said nothing about where the time went. Working it out
+  // meant inferring from the source: the database accounts for ~15ms across all
+  // four stages (measured: payout queue 0.1ms, pending deposits 0.2-5ms,
+  // payout_queue_health 8.4ms), so ~20.9s of a 21s tick was five outbound NaJiki
+  // lookups at up to 15s each.
+  //
+  // Guessing which stage is slow from source code is how a fix lands on the
+  // wrong stage. A number in the response ends that.
+  const timings: Record<string, number> = {};
+  const tickStartedAt = Date.now();
+
   for (const [name, fn] of [
     ['payouts', runPayouts],
     // Deposits before health, so health reports the queue after this run has
@@ -306,11 +329,31 @@ async function run(req: NextRequest) {
     ['health', runHealth],
     ['loan_reminders', runLoanReminders],
   ] as const) {
+    const stageStartedAt = Date.now();
     try {
       stages[name] = await fn(db);
     } catch (err: any) {
       stages[name] = { ok: false, error: err?.message ?? String(err) };
+    } finally {
+      // In `finally`, not after the catch: a throw raised INSIDE the catch
+      // block would otherwise skip the timing entirely, and that is precisely
+      // the run whose number you need.
+      timings[name] = Date.now() - stageStartedAt;
     }
+  }
+
+  const durationMs = Date.now() - tickStartedAt;
+
+  // Log the breakdown only when the run is slow enough to matter, so a healthy
+  // minute stays quiet while a 21s tick explains itself in the log.
+  if (durationMs >= SLOW_TICK_MS) {
+    console.warn(
+      `[cron tick] slow run: ${durationMs}ms total, ` +
+        Object.entries(timings)
+          .map(([k, v]) => `${k}=${v}ms`)
+          .join(' ') +
+        ` (budget ${maxDuration}s)`
+    );
   }
 
   const allOk = Object.values(stages).every((s) => s.ok);
@@ -319,6 +362,8 @@ async function run(req: NextRequest) {
       success: allOk,
       checked_at: new Date().toISOString(),
       authenticated_via: auth.via,
+      duration_ms: durationMs,
+      timings_ms: timings,
       stages,
     },
     { status: allOk ? 200 : 207 }

@@ -917,3 +917,84 @@ not one branch of it.
 | `cron-tick-tests.mjs` | 11/11 |
 | Full suite | **80 passed, 0 failed, 21 skipped, 1 known** |
 | `tsc` / `eslint` | 0 / 0 |
+
+---
+
+# Addendum 10, 2026-12-03 — why the tick takes 21 seconds (measured, not inferred)
+
+The question was: `/api/cron/tick` shows 21s in the QStash log, and 45s RETRY
+entries behind it. Where does the time go?
+
+## The database is not it — measured
+
+| Stage's query | Execution time |
+|---|---|
+| `withdrawal_payouts` where status in (pending, sending) | **0.104 ms** |
+| `payment_requests` pending inbound (the tick's own read) | **5.132 ms** |
+| the reconciler's batch read (`... order by created_at limit 20`) | **0.186 ms** |
+| `payout_queue_health()` RPC | **8.398 ms** |
+
+All four stages' database work totals **~15 ms**. A 21s tick therefore spends
+**~20.99s outside the database**, and the only outbound calls in the whole route
+are the NaJiki status lookups in the deposits stage.
+
+## The arithmetic that matters
+
+```
+batch limit in the reconciler      5 rows
+provider timeout per row          15 s   (deployed `main`)
+commit timeout per row             6 s   (PR #25, unmerged)
+worst case, main                  75 s   against a 60 s function budget
+```
+
+Five lookups at even 4 s each is 20 s. That is the 21 s.
+
+## Which five rows — and why they never change
+
+Live `payment_requests`, ordered exactly as the reconciler orders them
+(`created_at ASC`, `limit max*4`, then `slice(0, max)`):
+
+| pos | reference | created |
+|---|---|---|
+| 1 | `najiki_1783179265172_4605451d` | 2026-07-04 |
+| 2 | `KUNITY-DEP-0FF6E87D` | 2026-10-06 |
+| 3 | `KUNITY-DEP-112538C3` | 2026-10-06 |
+| 4 | `KUNITY-BUY-416C0C0E` | 2026-10-15 |
+| 5 | `KUNITY-BUY-416C771B` | 2026-10-15 |
+
+**The same five rows have been polled on every tick since October.** `slice(0, 5)`
+takes the oldest five and stops, so the queue behind it — including
+`SACCO-DEP-3CF02547` from 2026-12-03, the one row whose status is genuinely
+ambiguous — is never reached.
+
+Deployed `main` has no 7-day reference cutoff (`DEPOSIT_REFERENCE_STALE_AFTER_MS`
+is in PR #25, unmerged), so those dead references are re-polled forever:
+dead reference → slow lookup → 21s tick → 60s wall → QStash RETRY → repeat.
+
+## The correction to my own answer
+
+I earlier said "the deposits stage is the slow one." That was inference from the
+source, presented with more confidence than the evidence supported — I had not
+measured anything, and the endpoint reported no timings at all. I also framed the
+tick as "the payouts endpoint", which is wrong: `/api/cron/tick` runs four stages,
+and payouts is stage 1 and exits on an empty queue in **0.104 ms**.
+
+So the fix is not to trust the reasoning, it is to make the reasoning
+unnecessary: **every stage is now timed, the breakdown is returned in the
+response, and a run over 5s logs its own breakdown** with the 60s budget
+alongside it.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `cron-tick-tests.mjs` | **13/13** |
+| Sabotage: remove the timing assignment | **fails** — *"payouts must be timed"* |
+| Sabotage: move the timing out of `finally` | 13/13 — **this test is NOT evidence for `finally`** |
+| Full suite | 80 passed, 0 failed, 21 skipped, 1 known |
+| `tsc` / `eslint` | 0 / 0 |
+
+The second sabotage is recorded rather than hidden. Timing survives an ordinary
+stage throw without `finally` because the assignment sits after the catch;
+`finally` only matters if the catch block itself throws. The test name now says
+what it actually proves.

@@ -254,6 +254,43 @@ await check('the tick reports skipped deposits instead of looking healthy', asyn
   );
 });
 
+await check('the response says where the time went', async () => {
+  // The endpoint was seen at 21s and reporting NOTHING about which stage was
+  // slow. Every stage must now carry a number, and the four must not exceed the
+  // total, so "it is slow" is no longer an unfalsifiable statement.
+  reset();
+  const res = await GET(req());
+  const body = await res.json();
+
+  for (const stage of ['payouts', 'deposits', 'health', 'loan_reminders']) {
+    assert.equal(typeof body.timings_ms?.[stage], 'number', `${stage} must be timed`);
+    assert.ok(body.timings_ms[stage] >= 0);
+  }
+  assert.equal(typeof body.duration_ms, 'number');
+  const sum = Object.values(body.timings_ms).reduce((a, b) => a + b, 0);
+  assert.ok(
+    sum <= body.duration_ms,
+    `stage timings (${sum}ms) must not exceed the total (${body.duration_ms}ms)`
+  );
+});
+
+await check('a stage that THROWS still reports its stage as failed', async () => {
+  // NOTE ON WHAT THIS PROVES: timing survives an ordinary stage throw even
+  // without `finally`, because the assignment sits after the catch. Two sabotage
+  // attempts confirmed that, so this test is NOT evidence for `finally`.
+  //
+  // `finally` earns its place for a narrower case: an exception raised INSIDE
+  // the catch block. Asserting that here would mean making the catch block itself
+  // throw, which is not a reachable production state. So the guard is `finally`
+  // in the route plus this honest note — not a test claiming coverage it lacks.
+  reset();
+  state.rpcHandlers.run_loan_overdue_sweep = new Error('boom');
+  const res = await GET(req());
+  const body = await res.json();
+  assert.equal(body.stages.loan_reminders.ok, false, 'the failing stage must be reported as failed');
+  assert.equal(typeof body.timings_ms.loan_reminders, 'number');
+});
+
 await check('an empty queue is a clean 200 and does no work', async () => {
   reset();
   state.rpcHandlers.payout_queue_health = () => ({
