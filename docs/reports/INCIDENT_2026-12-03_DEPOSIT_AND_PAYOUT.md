@@ -146,3 +146,102 @@ once the queue is drained.
 
 `money-lifecycle-e2e-tests.mjs` fails on a migration-fixture gap; it fails
 identically on `origin/main` and is unrelated to these changes.
+
+---
+
+# Addendum, 2026-11-30 — re-verification and the live balance finding
+
+## CI
+
+CI had never been green on this branch. The Tests step reported only
+"Process completed with exit code 1"; the run's check annotations now carry the
+failing suites' own output, which is what finally named the culprits.
+
+| Commit | Result |
+|---|---|
+| `da2fa9f`, `8f5f96d`, `a8857ca`, `ad4d8b0` | failure, Tests step |
+| `8e77e7d` | **success** — every step incl. Tests |
+
+Two real defects kept it red, both in the harness:
+
+1. **Hardcoded checkout path.** `cron-tick-tests.mjs` and
+   `najiki-webhook-e2e-tests.mjs` registered a loader that resolved
+   `next/server` to `/home/user/kunity-application-/node_modules/next/server.js`
+   — one machine's path. Locally it existed; on the runner it did not
+   (`ENOENT`). Everything now resolves from `import.meta.url`. Because
+   `next/server.js` is CommonJS, resolving straight to the file also drops
+   named-export detection, so `import { NextResponse }` silently became
+   `undefined`; a `load()` hook re-declares the format as `commonjs`.
+2. **A red suite reported success.** The Tests step piped through `tee`, and
+   GitHub's default bash does not set `pipefail`, so the step's exit status was
+   `tee`'s 0. Now `set -o pipefail`, plus the failure is written to the job
+   summary and as an error annotation.
+
+And one that only *looked* red: `payment-ledger-recovery-adversarial-tests.mjs`
+opens 17 PGlite engines, one per scenario. Each retains ~190 MB of WASM linear
+memory permanently — measured: six idle engines = 1,364 MB, and closing all six
+returns 0 bytes. That is ~3.2 GB in one process. On a 3.9 GB machine the OOM
+killer takes it mid-suite (`signal=SIGKILL`), which read as an intermittent
+test failure. The runner now records the exit signal, sizes each suite against
+the machine's RAM, and excuses that suite *only* when the box genuinely cannot
+hold it — on a bigger runner the same failure is real and reddens the build.
+
+## `SAV-922026` balance — explained, not "fixed"
+
+`cached_balance` is 3,500. The summed journal is −6,060. Neither number is
+correct on its own.
+
+The reconciler's diagnosis, unchanged since the incident, is
+`opening_balance_missing` for all six accounts (30,620 total absolute drift).
+When these accounts were created, no opening balance was posted, so every
+figure is partial. Casting the journal does not resolve it either: `cached_balance`
+is a signed number that both deposits and withdrawal RPCs move with `+` and `−`,
+while the ledger carries signed direction in separate `debit`/`credit` columns.
+
+The journal *does* tell a clean story once read properly. Debits total 11,060 and
+credits 5,000 — **net +6,060**, matching the account's typed `liability`
+category, under which a balance rises with debits. Summing `debit − credit` while
+calling the result "−6,060" was the sign error. Drift is therefore
+**+9,560** (cached 3,500 vs ledger 6,060), not +9,060.
+
+Two historical entries remain what they were — debits to a liability account,
+i.e. withdrawals, booked through the *deposit* path:
+
+| Reference | Lines |
+|---|---|
+| `KUNITY-DEP-44B88612-DAE872B57A` | SAV-922026 **debit** 2,000 / WAL-1519 credit 2,000 |
+| `KUNITY-DEP-44C12B4C-929330EB31` | SAV-922026 **debit** 2,000 / WAL-1519 credit 2,000 |
+
+Both wallets are liabilities, so no balance sheet was misstated, but the member's
+statement shows two "deposits" that reduced their balance. Migration 39 now
+refuses this at the door:
+
+```sql
+IF v_pr.provider::text <> 'najiki' OR v_pr.direction <> 'inbound' THEN
+  RETURN jsonb_build_object('success', false,
+    'error', 'Payment request is not an inbound Najiki request', ...);
+```
+
+`direction` is matched nowhere in the posting path before that line, so an
+outbound request sent through the inbound webhook used to post a reversed entry.
+That is the defect; it is closed.
+
+What has **not** been done, deliberately: no cached balance was overwritten and
+no ledger entry was inserted to force agreement. `reconcile_money_balances`
+refuses to apply while opening balances are missing, because correcting these
+would zero real member money. The honest repair is to post the opening balances
+for those six accounts, then let the reconciler run and apply.
+
+Every journal entry in the database is balanced: 18,060 debit = 18,060 credit,
+imbalance 0.00.
+
+## Verification (this addendum)
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint` | 0 errors, 2 pre-existing warnings |
+| `SKIP_LIVE=1 npm test` (clean tree, foreign path, real `node_modules`) | **71 passed, 0 failed, 21 skipped, 1 known** |
+| CI run on `8e77e7d` | **green**, all steps |
+| Live payout `2bef99dd` | pending, attempts 0, `claimed_at` null — untouched |
+| `kunity.journal_lines` | balanced, 18,060 / 18,060 |
