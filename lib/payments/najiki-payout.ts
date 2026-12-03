@@ -35,6 +35,7 @@
 export type PayoutStatus = 'pending' | 'processing' | 'success' | 'failed';
 
 import type { PayoutRequest, PayoutResult } from './types';
+import { resolveNajikiBaseUrl } from '../najiki-url';
 
 export type { PayoutRequest, PayoutResult };
 
@@ -178,18 +179,34 @@ const AMBIGUOUS_PATTERNS =
 export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
   const base = buildPayoutResult({ status: 'unknown', httpStatus: 0, amount: Number(req.amount) });
 
+  // ---- Everything below this point is LOCAL: no byte reaches NaJiki. ---------
+  // Every early return here is `attempted: false`, which the dispatcher maps to
+  // a definite failure it may reverse. Marking these "unknown" is what parked
+  // un-attempted payouts as possibly-paid and stranded them.
   const check = validatePayoutRequest(req);
   if (!check.ok) {
-    return { ...base, ok: false, error: check.error };
+    console.error(`[najiki-payout] refusing to send: local validation failed: ${check.error}`);
+    return { ...base, ok: false, attempted: false, error: check.error };
   }
 
-  const apiUrl = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
-  if (!apiUrl) {
-    return { ...base, ok: false, error: 'NAJIKI_API_URL is not configured; cannot send a payout' };
+  // Use the SAME resolver the deposit path uses. Doing it inline here meant the
+  // two paths disagreed: deposits threw on a malformed URL while payouts
+  // happily built `${url}/api/payouts` from it, so one endpoint worked and the
+  // other silently 404'd.
+  let apiUrl: string;
+  try {
+    apiUrl = resolveNajikiBaseUrl();
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[najiki-payout] refusing to send: ${message}`);
+    return { ...base, ok: false, attempted: false, error: message };
   }
+
   const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
   if (!apiKey) {
-    return { ...base, ok: false, error: 'NAJIKI_API_KEY is not configured; cannot send a payout' };
+    const message = 'NAJIKI_API_KEY is not configured; cannot send a payout';
+    console.error(`[najiki-payout] refusing to send: ${message}`);
+    return { ...base, ok: false, attempted: false, error: message };
   }
 
   const payload = buildPayoutPayload(req, check);
@@ -205,10 +222,13 @@ export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
       signal: AbortSignal.timeout(35000),
     });
   } catch (error: unknown) {
+    // A transport-level throw. This one DID attempt the call, so it stays
+    // ambiguous when the failure looks like a network break.
     const message = error instanceof Error ? error.message : String(error);
     return {
       ...base,
       ok: false,
+      attempted: true,
       ambiguous: AMBIGUOUS_PATTERNS.test(message),
       status: 'unknown',
       error: `NaJiki payout request failed before a response: ${message}`,
@@ -224,7 +244,10 @@ export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
     return {
       ...base,
       ok: false,
-      ambiguous: false,
+      // We DID reach NaJiki and it answered, but with something we cannot read.
+      // The request was attempted, so treat it as ambiguous rather than unpaid.
+      attempted: true,
+      ambiguous: true,
       httpStatus: response.status,
       error: `NaJiki returned a non-JSON payout response (HTTP ${response.status})`,
     };
@@ -312,13 +335,26 @@ export function mapPayoutStatus(result: PayoutResult): {
   status: 'sent' | 'failed' | 'pending';
   needsReconciliation: boolean;
 } {
+  // NEVER ATTEMPTED comes first, before every ambiguity rule.
+  //
+  // A send that was refused locally — bad config, failed validation, no API key
+  // — provably did not pay anyone. It must be a definite failure the caller can
+  // reverse at once, not a "maybe in flight" that gets parked.
+  //
+  // `attempted` is undefined for callers that predate the flag; those fall
+  // through to the conservative behaviour below, which is the safe default.
+  if (result.attempted === false) {
+    return { status: 'failed', needsReconciliation: false };
+  }
+
   if (result.ambiguous) return { status: 'pending', needsReconciliation: true };
   if (result.ok) return { status: 'sent', needsReconciliation: false };
   if (result.status === 'failed') return { status: 'failed', needsReconciliation: false };
   if (result.status === 'pending' || result.status === 'processing') {
     return { status: 'pending', needsReconciliation: true };
   }
-  // No usable status at all: assume the money may have moved.
+  // No usable status, and we may have put it on the wire: assume the money
+  // could have moved. (Reached only when `attempted` is not explicitly false.)
   return { status: 'pending', needsReconciliation: true };
 }
 

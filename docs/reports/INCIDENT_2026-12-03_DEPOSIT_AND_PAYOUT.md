@@ -245,3 +245,200 @@ imbalance 0.00.
 | CI run on `8e77e7d` | **green**, all steps |
 | Live payout `2bef99dd` | pending, attempts 0, `claimed_at` null — untouched |
 | `kunity.journal_lines` | balanced, 18,060 / 18,060 |
+
+---
+
+# Addendum 2, 2026-12-03 — every deposit carrying a savings plan was lost
+
+## What members experienced
+
+The PIN prompt arrived on the member's phone. Then the app said the payment was
+uncertain and told them not to retry. Some retried anyway and were prompted a
+second time.
+
+## Why
+
+`app/api/payments/intent` does this, in this order:
+
+```
+1. preflight the provider           ok
+2. POST /collect -> NaJiki sends the PIN prompt    <- money starts moving
+3. INSERT INTO kunity.payment_requests             <- fails
+4. return 503 UNCERTAIN_PAYMENT
+```
+
+Step 3 failed because the INSERT writes `savings_membership_id`, a column added
+by the live apply pack
+(`supabase/migrations/live-2026-11-30/25_plan_specific_deposit_settlement.sql`).
+**That pack had never been applied to production.** Verified live:
+`information_schema.columns` returned 0 rows for that column, and
+`process_najiki_webhook` does not contain `PLAN_SPECIFIC_DEPOSIT_V1` either — so
+migration 25 was never run at all, in both of its halves.
+
+Consequences:
+
+- **No `payment_requests` row was ever written.** The table's newest row is
+  `2026-12-02 00:10`; every attempt since produced nothing. There was no
+  reference, no amount, no member — nothing to reconcile. NaJiki's own dashboard
+  is the only record of those collections.
+- **The member was told "do not retry"** by `UNCERTAIN_PAYMENT`, which is true
+  but unhelpful: each retry sends another PIN prompt and charges again.
+- It was conditional, which is why it looked intermittent: deposits that carry a
+  savings plan include the column; activation fees, loan repayments and SMS
+  purchases do not and succeeded the whole time.
+
+## The fix, in three parts
+
+**1. The schema (applied live).** The missing column, exactly as the pack
+defines it:
+
+```sql
+ALTER TABLE kunity.payment_requests ADD COLUMN IF NOT EXISTS savings_membership_id uuid
+  REFERENCES kunity.member_savings(id);
+```
+
+Verified by inserting a real plan-bearing row inside a transaction and rolling it
+back, then confirming nothing was left behind.
+
+**2. The structural flaw in the route.** A provider call that succeeds must
+never be followed by a silent loss. If the insert fails, the route now:
+
+- retries the same row **without** the plan link. That column only tells the
+  webhook which savings account should receive the money; without it the webhook
+  falls back to the member's default account, which is the documented behaviour
+  for every legacy request. A payment recorded into the wrong plan is fixable
+  with a transfer. A payment recorded nowhere is not.
+- if that also fails, returns `PAYMENT_ACCEPTED_NOT_RECORDED` **with the
+  provider reference in the body**, telling the member not to retry and to quote
+  the reference. The old message hid that reference in a log.
+- raises a critical ops alert both times, naming the reference, amount, member
+  and both errors.
+
+**3. The fixture gap that let it ship.** `test/financial-base-schema.sql` is
+generated from `00_baseline_schema.sql` only, so every suite tested against a
+database that had never had the live pack applied — the same blind spot
+production had. The builder now appends the pack's column, and
+`test/payment-insert-schema-tests.mjs` reads the real fixture, extracts every
+column the route writes, and asserts each exists on a real PGlite database.
+
+Sabotage check: deleting the column from the fixture turns that test red
+(`savings_membership_id is present`), restoring it goes green. The suite that
+should have caught this could not have, because the only route-level test mocks
+the REST endpoint with a fake HTTP server and never involves a schema.
+
+## Still to do by hand
+
+Those members cannot be reconciled from our database, because we never recorded
+them. Pull today's `kun-sac` collections from **NaJiki's dashboard**, match them
+to members by phone number and time, and credit them by hand. Do not ask those
+members to retry.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint` on changed files | 0 errors |
+| `SKIP_LIVE=1 npm test` | **72 passed, 0 failed, 21 skipped, 1 known** |
+| New `payment-insert-schema-tests.mjs` | 6/6, and 5/6 with the column removed |
+| Live column present | `information_schema.columns` → 1 row |
+| Plan-bearing insert | succeeded in a rolled-back transaction; 0 rows left behind |
+
+---
+
+# Addendum 3, 2026-12-03 — why payouts stalled: "not attempted" read as "maybe paid"
+
+## Both stranded payouts
+
+| | `2bef99dd` | `a3384f2b` |
+|---|---|---|
+| Amount | 2,500 UGX | 2,000 UGX |
+| Destination | 0744827730 | 0744827730 |
+| Claimed | 12:47:17 | 13:13:35 |
+| Escalated | 12:50:02 | 13:16:02 |
+| Elapsed | 165 s | **147 s** |
+| `provider_ref` | null | null |
+| Outcome | `unreconcilable:no_provider_reference` | same |
+
+`a3384f2b` was claimed and escalated **147 seconds later**. A payout send
+caps at 35 s (`AbortSignal.timeout(35000)`), so no provider call explains that
+gap. `RECONCILE_AFTER_MS` is 120 s, which fits the escalation almost exactly.
+
+Both were reversed by hand with `reverse_failed_payout(..., p_confirm_not_sent
+=> true)` once the member confirmed no money arrived:
+
+- member `SAV-922026`: 1,500 → **6,000**
+- sacco wallet `kun-sac`: 1,815.00 → **6,315.00**
+- journal balanced at 24,560 dr = 24,560 cr
+
+## The defect
+
+`sendPayout` refuses locally in several cases — missing `NAJIKI_API_URL`,
+missing `NAJIKI_API_KEY`, a URL ending in `/api`, or a failed local validation.
+Every one of those returned:
+
+```ts
+{ ok: false, ambiguous: false, status: 'unknown' }
+```
+
+and `mapPayoutStatus` ended with a catch-all meant for genuine ambiguity:
+
+```ts
+// No usable status at all: assume the money may have moved.
+return { status: 'pending', needsReconciliation: true };
+```
+
+So a payout that **provably never left the process** was recorded as *possibly
+paid*. `reconcileUnconfirmedPayouts` then polled NaJiki for a reference that had
+never been issued, found none, and escalated the row to
+`unreconcilable:no_provider_reference`.
+
+Reproduced directly against the real modules:
+
+```
+NAJIKI_API_URL missing
+  ok=false  ambiguous=false  status=unknown
+  -> mapPayoutStatus = {"status":"pending","needsReconciliation":true}
+```
+
+## Two configuration shapes, one inconsistency
+
+Deposits resolve the origin with `resolveNajikiBaseUrl()`, which **throws** on a
+missing or malformed value. Payouts built it inline:
+
+```ts
+const apiUrl = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
+```
+
+No guard, and no rejection of a `/api` suffix. A value of
+`https://host/api` therefore gives deposits a loud config error and gives
+payouts a silent request to `https://host/api/api/payouts`.
+
+**NaJiki config is never read from the database** — verified by grep. Only
+`kunity.org_settings.najiki.tenant_code` (per-org routing) lives there.
+Credentials come from the environment alone, for both paths.
+
+## The fix
+
+1. **`PayoutResult.attempted?: boolean`.** Every local refusal returns
+   `attempted: false`; anything that reaches NaJiki returns true. `undefined`
+   keeps the old conservative behaviour for older callers.
+2. **`mapPayoutStatus` checks `attempted === false` first** and returns
+   `{ status: 'failed', needsReconciliation: false }` — definitely unpaid, safe
+   to reverse immediately. Ambiguous and unknown sends stay reconciled.
+3. **One resolver.** `sendPayout` now calls `resolveNajikiBaseUrl()`, so deposits
+   and payouts fail identically on a malformed URL.
+4. **Log every refusal.** There was not one `console.error` in
+   `payout-dispatcher.ts`; the reason was dropped on the floor. Refused sends,
+   unconfirmed sends and reversed payouts are now logged with payout id, org,
+   amount, destination and the actual error.
+
+## Verification
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | 0 errors |
+| `eslint` on changed files | 0 errors |
+| New `payout-not-attempted-tests.mjs` | 7/7 |
+| Sabotage: old `mapPayoutStatus` restored | **4 failures**, then green again |
+| `SKIP_LIVE=1 npm test` | **73 passed, 0 failed, 21 skipped, 1 known** |

@@ -3,6 +3,7 @@ import { activationBlockReason } from '@/lib/activation-guard';
 import crypto from 'crypto';
 import { createServerClient } from '@supabase/ssr';
 import { paymentIntentLimiter } from '@/lib/rate-limit';
+import { raiseAlert } from '@/lib/ops-alerts';
 import { najikiHostLabel, resolveNajikiBaseUrl, NajikiConfigError } from '@/lib/najiki-url';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { checkNajikiAvailability, providerUnavailableMessage } from '@/lib/najiki-health';
@@ -510,7 +511,9 @@ export async function POST(req: Request) {
       { cookies: { getAll() { return []; }, setAll() {} } }
     );
 
-    const { error: adminInsertError } = await supabaseAdminLocal3.schema('kunity').from('payment_requests').insert({
+    // Named so the recovery path below can retry the SAME row without the plan
+    // link if the first attempt fails.
+    const insertRow: Record<string, unknown> = {
       id: dbId,
       organization_id: finalOrganizationId,
       member_id: finalMemberId,
@@ -526,11 +529,101 @@ export async function POST(req: Request) {
       ...(savingsMembershipId ? { savings_membership_id: savingsMembershipId } : {}),
       payload: intent,
       provider: 'najiki'
-    });
+    };
+
+    const { error: adminInsertError } = await supabaseAdminLocal3
+      .schema('kunity').from('payment_requests').insert(insertRow);
 
     if (adminInsertError) {
-      console.error("Database insert error:", adminInsertError);
-      return NextResponse.json({ error: UNCERTAIN_PAYMENT }, { status: 503, headers: corsHeaders });
+      // The provider call above ALREADY SUCCEEDED. Refusing with a generic
+      // "unavailable" leaves the member charged with no record anywhere in
+      // kunity, and invites them to retry into a second charge.
+      //
+      // This is not hypothetical: production was missing the
+      // payment_requests.savings_membership_id column that this INSERT writes,
+      // so every deposit carrying a savings plan failed here with
+      // `column ... does not exist` — after NaJiki had sent the PIN prompt.
+      // The row never landed, so nothing could be reconciled.
+      //
+      // (1) Try again without the plan link. That column is only an EVP
+      //     preference for which savings account should receive the money;
+      //     without it the webhook falls back to the member's default account,
+      //     which is the pre-existing behaviour for every legacy request. A
+      //     payment that reaches the ledger, possibly into the wrong plan, is
+      //     recoverable by a transfer. A payment with no row at all is not.
+      const bare: Record<string, unknown> = { ...insertRow };
+      delete bare.savings_membership_id;
+
+      const { error: retryError } = await supabaseAdminLocal3
+        .schema('kunity').from('payment_requests').insert(bare);
+
+      if (!retryError) {
+        console.error(
+          `[payments/intent] RECOVERED A LOST PAYMENT: the insert failed with "${adminInsertError.message}" ` +
+          `but succeeded without savings_membership_id. Reference ${najikiReference}, amount ` +
+          `${numericAmount} ${finalCurrency}, member ${finalMemberId}. The money may land in the ` +
+          `member's default savings account instead of the selected plan — reconcile the plan.`
+        );
+        await raiseAlert({
+          severity: 'critical',
+          code: 'payment_insert_recovered_without_plan',
+          message:
+            'A deposit reached the provider but the payment row could only be written without its ' +
+            'savings plan. The member was charged and the money is recorded, but it may settle into ' +
+            'the default savings account rather than the one selected.',
+          details: {
+            reference: najikiReference,
+            amount: numericAmount,
+            currency: finalCurrency,
+            member_id: finalMemberId,
+            organization_id: finalOrganizationId,
+            savings_membership_id: savingsMembershipId,
+            first_error: adminInsertError.message,
+          },
+        });
+        return NextResponse.json({ success: true, intent: intent }, { headers: corsHeaders });
+      }
+
+      // Both attempts failed. Never say "unavailable" here: money may already
+      // have been requested from the member. Say what is true, hand back the
+      // provider reference so support can reconcile it manually, and make the
+      // failure loud enough to find in the logs.
+      console.error(
+        '[payments/intent] PAYMENT LOST FROM THE LEDGER — the provider accepted the request but no ' +
+        `payment_requests row could be written. reference=${najikiReference} ` +
+        `provider_id=${data?.providerPaymentId ?? data?.id ?? 'unknown'} amount=${numericAmount} ` +
+        `${finalCurrency} member=${finalMemberId} org=${finalOrganizationId} ` +
+        `first_error="${adminInsertError.message}" retry_error="${retryError.message}"`
+      );
+      await raiseAlert({
+        severity: 'critical',
+        code: 'payment_accepted_but_not_recorded',
+        message:
+          'A payment was accepted by the provider but could not be recorded in the ledger. The member ' +
+          'may be charged with no record. Reconcile by the provider reference immediately.',
+        details: {
+          reference: najikiReference,
+          provider_payment_id: data?.providerPaymentId ?? data?.id ?? null,
+          amount: numericAmount,
+          currency: finalCurrency,
+          member_id: finalMemberId,
+          organization_id: finalOrganizationId,
+          first_error: adminInsertError.message,
+          retry_error: retryError.message,
+        },
+      });
+
+      return NextResponse.json(
+        {
+          error:
+            'Your payment request reached your mobile money provider but we could not confirm it on ' +
+            'our side. Do NOT retry — you may be charged twice. Contact your SACCO and quote this ' +
+            `reference: ${najikiReference}`,
+          code: 'PAYMENT_ACCEPTED_NOT_RECORDED',
+          reference: najikiReference,
+        },
+        { status: 503, headers: corsHeaders }
+      );
     }
 
     // 5. Return the payment status back to Kunity's frontend
