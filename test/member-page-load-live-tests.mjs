@@ -294,9 +294,29 @@ async function main() {
       access_token: s.access_token, refresh_token: 'stub-refresh', token_type: 'bearer',
       expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: s.user.id },
     });
+    const csrfTokenFor = async (cookie) => {
+      const res = await fetch(`${APP}/api/security/csrf`, {
+        headers: { cookie, 'Sec-Fetch-Site': 'same-origin' },
+        signal: AbortSignal.timeout(30_000),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body.csrfToken) throw new Error(`CSRF token request failed: HTTP ${res.status}`);
+      return body.csrfToken;
+    };
     const cookieA = mkCookie(mkSession(activated));
     await fetch(`${APP}/member`, { headers: { cookie: cookieA }, redirect: 'manual', signal: AbortSignal.timeout(180_000) }).catch(() => {});
-    await fetch(`${APP}/api/member/setup`, { method: 'POST', headers: { cookie: cookieA }, signal: AbortSignal.timeout(120_000) }).catch(() => {});
+    await fetch(`${APP}/api/member/setup`, {
+      method: 'POST',
+      headers: {
+        cookie: cookieA,
+        Origin: APP,
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': await csrfTokenFor(cookieA),
+      },
+      body: '{}',
+      signal: AbortSignal.timeout(120_000),
+    }).catch(() => {});
 
     const STUB = `http://127.0.0.1:${stub.port}`;
     // supabase-js sends Accept-Profile for .schema('kunity') queries — the
@@ -361,7 +381,16 @@ async function main() {
       if (!products || products.length === 0) {
         const cookie = mkCookie(mkSession(s));
         const setupRes = await fetch(`${APP}/api/member/setup`, {
-          method: 'POST', headers: { cookie }, signal: AbortSignal.timeout(30_000),
+          method: 'POST',
+          headers: {
+            cookie,
+            Origin: APP,
+            'Sec-Fetch-Site': 'same-origin',
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': await csrfTokenFor(cookie),
+          },
+          body: '{}',
+          signal: AbortSignal.timeout(30_000),
         });
         stepOk('setup route (SACCO without products)', setupRes.status === 200, `HTTP ${setupRes.status}`);
         products = await fetch(`${STUB}/rest/v1/savings_products?select=*&organization_id=eq.${me.organization_id}`, {

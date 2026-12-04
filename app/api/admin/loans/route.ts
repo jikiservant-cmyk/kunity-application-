@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAndTenant, assertTenantMatch } from '@/lib/admin-auth';
 import { loanActionLimiter } from '@/lib/rate-limit';
+import { internalApiError } from '@/lib/api-error';
 import { logAudit } from '@/lib/audit-logger';
 
 export async function POST(req: NextRequest) {
@@ -105,7 +106,7 @@ export async function POST(req: NextRequest) {
         });
 
       if (rpcError) {
-        return NextResponse.json({ error: 'Failed to approve loan: ' + rpcError.message }, { status: 409 });
+        return internalApiError('admin/loans approve', rpcError, {}, 409, 'Failed to approve loan');
       }
 
       // Notify AFTER the commit, and never let it change the response.
@@ -151,8 +152,7 @@ export async function POST(req: NextRequest) {
         });
 
       if (rpcError) {
-        console.error('Failed to disburse loan via RPC:', rpcError);
-        return NextResponse.json({ error: 'Failed to disburse loan: ' + rpcError.message }, { status: 409 });
+        return internalApiError('admin/loans disburse', rpcError, {}, 409, 'Failed to disburse loan');
       }
 
       try {
@@ -227,14 +227,6 @@ export async function POST(req: NextRequest) {
     }
 
   } catch (err: unknown) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && 'message' in err
-        ? String((err as any).message)
-        : 'Internal server error';
-
-    console.error('Error processing loan action on server:', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalApiError('admin/loans', err);
   }
 }

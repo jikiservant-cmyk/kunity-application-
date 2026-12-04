@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { validateTemplatePlaceholders, SmsEventType, SMS_EVENTS } from '../../../../../lib/sms-templates';
 import { logAudit } from '../../../../../lib/audit-logger';
+import { internalApiError } from '@/lib/api-error';
 
 // SECURITY (pentest 2026-10-13, messaging): templates are only for the known event types.
 const MAX_TEMPLATE_CHARS = 480;
@@ -29,7 +30,7 @@ export async function POST(req: Request) {
     const { data: { user }, error: userError } = await supabaseAdmin.auth.getUser(token);
 
     if (userError || !user) {
-      return NextResponse.json({ error: 'Unauthorized', details: userError?.message }, { status: 401 });
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     // Lookup admin profile to get tenant_id safely
@@ -109,8 +110,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ success: true, data });
 
-  } catch (err: any) {
-    console.error('Error saving SMS template:', err);
-    return NextResponse.json({ error: err.message || 'Internal server error' }, { status: 500 });
+  } catch (err: unknown) {
+    return internalApiError('admin/sms/templates', err);
   }
 }

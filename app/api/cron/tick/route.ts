@@ -62,7 +62,7 @@ export const maxDuration = 60;
  * act, and well above a healthy run (measured: the database side of all four
  * stages totals ~15ms) so a quiet minute stays quiet.
  */
-export const SLOW_TICK_MS = 5_000;
+const SLOW_TICK_MS = 5_000;
 
 /**
  * Last failing-organisation signature alerted, for this worker instance only.

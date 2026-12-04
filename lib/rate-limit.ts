@@ -27,13 +27,14 @@ import { LRUCache } from 'lru-cache';
 //
 // WHAT IT DOES NOW
 //
-//   Redis configured  -> atomic INCR + EXPIRE in one Lua script. If the call
-//                        fails, a proportional local limiter takes over for
-//                        this instance and an alert says so. Still limiting.
-//   Redis absent      -> local limiter, and `/api/health` reports degraded.
-//   Production + Redis absent -> requests are REFUSED unless the operator
-//                        explicitly accepted the risk with
-//                        ALLOW_MEMORY_RATE_LIMIT=true. Default is refuse.
+//   Redis configured  -> atomic INCR + EXPIRE in one Lua script.
+//   Redis absent      -> the Supabase/Postgres fixed-window counter (shared
+//                        by every app instance) is used instead.
+//   Both configured and failing -> production refuses by default. An operator
+//                        may explicitly choose a per-instance memory fallback
+//                        with RATE_LIMIT_MODE=degraded (or the legacy
+//                        ALLOW_MEMORY_RATE_LIMIT=true), and /api/health says
+//                        so loudly.
 //
 //   A rate limiter that silently stops limiting is worse than one that
 //   returns 429, because nobody finds out until it is abused.
@@ -63,33 +64,37 @@ if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) 
   }
 }
 
-/** True when a shared, multi-instance limiter is active. Reported by /api/health. */
-export const isDistributedRateLimitActive = (): boolean => redis !== null;
+const supabaseUrl = () =>
+  process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '';
+const supabaseServiceKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+
+export type RateLimitBackend = 'upstash' | 'supabase' | 'memory';
+
+/** Which shared backend is configured. Memory is the last-resort fallback. */
+export function configuredRateLimitBackend(): RateLimitBackend {
+  if (redis) return 'upstash';
+  if (supabaseUrl() && supabaseServiceKey()) return 'supabase';
+  return 'memory';
+}
+
+/** True when counters are shared across app instances. Reported by /health. */
+export const isDistributedRateLimitActive = (): boolean =>
+  configuredRateLimitBackend() !== 'memory';
 
 /**
- * Production without Redis refuses traffic unless the operator opts in.
- * Read at call time, not module load, so it is testable and does not depend
- * on import order.
+ * Production now defaults to fail-closed. The Supabase counter means a shared
+ * backend is available without extra infrastructure, so silently accepting a
+ * per-instance limit is no longer the safe default.
+ *
+ * Explicit escape hatches for an operator who accepts the availability trade:
+ *   RATE_LIMIT_MODE=degraded
+ *   ALLOW_MEMORY_RATE_LIMIT=true   (legacy spelling)
  */
-function memoryFallbackAllowed(): boolean {
+export function memoryFallbackAllowed(): boolean {
   if (process.env.NODE_ENV !== 'production') return true;
-
-  // Refusing traffic is the right answer for a deliberately under-provisioned
-  // deployment, but it is the WRONG default for an app that already runs in
-  // production with Upstash listed as "strongly advised" rather than required.
-  // Deploying this file to such a box would 429 every rate-limited request.
-  //
-  // So the policy is decided explicitly by RATE_LIMIT_MODE:
-  //
-  //   'strict' -> no Redis means refuse. For boxes that must never run
-  //               unprotected, checked at deploy time.
-  //   'degraded' / unset -> run per-instance memory, and say so loudly in the
-  //               logs and in /api/health. This is what production does today,
-  //               so deploying this file changes no behaviour there.
-  //
-  // ALLOW_MEMORY_RATE_LIMIT=true still works and is treated as 'degraded'.
-  if (process.env.RATE_LIMIT_MODE === 'strict') return false;
-  return true;
+  if (process.env.RATE_LIMIT_MODE === 'degraded') return true;
+  if (process.env.ALLOW_MEMORY_RATE_LIMIT === 'true') return true;
+  return false;
 }
 
 // Limiters are keyed by caller-supplied identifiers (member ids, API keys,
@@ -132,6 +137,48 @@ function alertDegraded(reason: string): void {
   );
 }
 
+/**
+ * Shared fixed-window counter in Postgres (migration 50). Returns null when
+ * the backend is not configured or the call failed; the caller decides whether
+ * to fail closed or use the explicitly-allowed local fallback.
+ */
+async function supabaseLimit(
+  bucketKey: string,
+  effectiveLimit: number,
+  windowSeconds: number
+): Promise<boolean | null> {
+  const url = supabaseUrl();
+  const serviceKey = supabaseServiceKey();
+  if (!url || !serviceKey) return null;
+
+  try {
+    const res = await fetch(`${url.replace(/\/+$/, '')}/rest/v1/rpc/consume_rate_limit`, {
+      method: 'POST',
+      headers: {
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+        'Content-Type': 'application/json',
+        'Content-Profile': 'kunity',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        p_bucket_key: bucketKey.slice(0, 512),
+        p_limit: effectiveLimit,
+        p_window_seconds: windowSeconds,
+      }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (!res.ok) throw new Error(`Supabase rate-limit RPC returned ${res.status}`);
+    const allowed = await res.json();
+    if (typeof allowed !== 'boolean') throw new Error('Supabase rate-limit RPC returned a non-boolean');
+    return allowed;
+  } catch (e) {
+    alertDegraded(e instanceof Error ? e.message : String(e));
+    return null;
+  }
+}
+
 function localLimit(
   key: string,
   effectiveLimit: number,
@@ -171,24 +218,33 @@ const createLimiter = (prefix: string, limit: number, windowSeconds: number = 60
           return { success: Number(allowed) === 1 };
         } catch (e) {
           alertDegraded(e instanceof Error ? e.message : String(e));
-          // Fall through to the proportional local limiter.
+          // Fall through to the shared Postgres counter, then local policy.
         }
       }
 
+      const shared = await supabaseLimit(`rl:${prefix}:${identifier}`, effectiveLimit, windowSeconds);
+      if (shared !== null) return { success: shared };
+
       if (!memoryFallbackAllowed()) {
         console.error(
-          '[SECURITY] Refusing request: no distributed rate limiter and ALLOW_MEMORY_RATE_LIMIT is not "true".'
+          '[SECURITY] Refusing request: no shared rate limiter is reachable. ' +
+          'Configure Upstash/Supabase or explicitly set RATE_LIMIT_MODE=degraded.'
         );
         return { success: false };
       }
 
-      if (!redis) {
-        // Not an error: this is the documented single-instance / dev mode.
-        // /api/health reports it so it cannot go unnoticed in production.
+      if (process.env.NODE_ENV !== 'production') {
+        // Local development and tests: one process is the whole deployment.
         return localLimit(`${prefix}:${identifier}`, effectiveLimit, windowSeconds);
       }
 
-      // Redis is configured but errored. Enforce this instance's share.
+      if (configuredRateLimitBackend() === 'memory') {
+        // Explicitly accepted single-instance production mode.
+        return localLimit(`${prefix}:${identifier}`, effectiveLimit, windowSeconds);
+      }
+
+      // Production degraded mode with a shared backend configured but
+      // unreachable: enforce this instance's proportional share.
       const share = Math.max(1, Math.ceil(effectiveLimit / ASSUMED_INSTANCE_COUNT));
       return localLimit(`${prefix}:${identifier}`, share, windowSeconds);
     }
@@ -255,6 +311,17 @@ export const registrationLimiter = {
   check: async (limit: number, key: string) => {
     const { success } = await _registrationLimiter.limit(key, limit);
     if (!success) throw new Error('Too many registration attempts from this network. Please try again later.');
+  }
+};
+
+// 8b. Registration-permit issuance. A permit is single-use, but a member may
+// need a fresh one after a typo/expired link, so allow a small hourly budget
+// per network while still bounding database/email abuse.
+const _registrationPermitLimiter = createLimiter('registration_permit', 10, 3600);
+export const registrationPermitLimiter = {
+  check: async (limit: number, key: string) => {
+    const { success } = await _registrationPermitLimiter.limit(key, limit);
+    if (!success) throw new Error('Too many registration attempts from this network.');
   }
 };
 

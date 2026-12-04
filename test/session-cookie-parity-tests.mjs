@@ -77,10 +77,14 @@ record('its cookie options do not carry partitioned', !/partitioned/.test(stripC
   optsBlock.includes('partitioned') ? 'cookieOpts.partitioned present' : 'absent');
 
 console.log('\n== 2. The two writers must agree on sameSite/secure ==');
-const mwSameSite = /sameSite:\s*isLocalhost\s*\?\s*'lax'\s*:\s*'none'/.test(middleware);
-const brSameSite = /sameSite:\s*isLocalhost\s*\?\s*'lax'\s*:\s*'none'/.test(browser);
-record('middleware sameSite matches the browser client', mwSameSite && brSameSite,
-  `middleware=${mwSameSite} browser=${brSameSite}`);
+// CSRF regression: production cookies must not be ambient on cross-site POSTs.
+// `Lax` still sends cookies on top-level GET navigation (the join-link flow),
+// while the route-level token/origin checks protect state-changing requests.
+const mwSameSite = /sameSite:\s*'lax'/.test(middleware);
+const brSameSite = /sameSite:\s*'lax'/.test(browser);
+const noSameSiteNone = !/sameSite:\s*'none'/.test(middleware) && !/sameSite:\s*'none'/.test(browser);
+record('middleware sameSite matches the browser client', mwSameSite && brSameSite && noSameSiteNone,
+  `middleware=${mwSameSite} browser=${brSameSite} noNone=${noSameSiteNone}`);
 
 const mwSecure = /secure:\s*!isLocalhost/.test(middleware);
 const brSecure = /secure:\s*!isLocalhost/.test(browser);

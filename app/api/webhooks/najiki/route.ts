@@ -446,8 +446,12 @@ export async function POST(req: Request) {
     });
 
     if (rpcError) {
-      console.error('[Najiki Webhook] RPC Error:', rpcError);
-      return NextResponse.json({ error: rpcError.message }, { status: 500 });
+      const correlationId = crypto.randomUUID();
+      console.error(`[webhooks/najiki rpc] ${correlationId}:`, rpcError);
+      return NextResponse.json(
+        { error: 'Internal server error', correlationId },
+        { status: 500, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     console.log('[Najiki Webhook] Success:', result);

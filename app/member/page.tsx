@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import InlineNotice from '@/components/InlineNotice';
 import { isLocalUgandanMsisdn, LOCAL_MSISDN_ERROR } from '@/lib/validators';
+import { csrfFetch } from '@/lib/client-csrf';
 import { 
   Home, PiggyBank, CreditCard, Clock, User,
   Eye, EyeOff, Bell, ChevronRight,
@@ -604,7 +605,11 @@ export default function MemberDashboard() {
       if (!productsData || productsData.length === 0) {
         console.log('🆕 No saving products found — calling setup');
         try {
-          await fetch('/api/member/setup', { method: 'POST' });
+          await csrfFetch('/api/member/setup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
           const { data: pData } = await supabase.schema('kunity').from('savings_products').select('*').eq('organization_id', memberData.organization_id);
           productsData = pData || [];
         } catch (e) {
@@ -785,7 +790,7 @@ export default function MemberDashboard() {
           setActionLoading(false);
           return;
         }
-        const res = await fetch('/api/member/transactions', {
+        const res = await csrfFetch('/api/member/transactions', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'withdraw', amount, accountId: wallet.id, payoutPhone: chosenPhone })
@@ -828,7 +833,7 @@ export default function MemberDashboard() {
           setActionLoading(false);
           return;
         }
-        const res = await fetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'loan', amount, productId: selectedLoanProductId }) });
+        const res = await csrfFetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'loan', amount, productId: selectedLoanProductId }) });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
       } catch(e:any) {
         showError(e.message || 'Something went wrong. Please try again.');
@@ -847,7 +852,7 @@ export default function MemberDashboard() {
       }
       
       try {
-        const res = await fetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'repay', amount, accountId: wallet.id, loanId: activeLoan.id }) });
+        const res = await csrfFetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'repay', amount, accountId: wallet.id, loanId: activeLoan.id }) });
         if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
       } catch(e:any) {
         showError(e.message || 'Something went wrong. Please try again.');

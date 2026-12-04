@@ -3,6 +3,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { profileUpdateLimiter, registrationLimiter } from '@/lib/rate-limit';
 import { registrationBlockReason, identityChangeReason } from '@/lib/registration-guard';
 import { resolveJoinCodeToOrg } from '@/lib/join-code-lookup';
+import { internalApiError } from '@/lib/api-error';
 
 /**
  * Fill in a member row that already exists (normally the skeleton the signup
@@ -294,7 +295,7 @@ export async function POST(req: NextRequest) {
 
       if (updateErr) {
         console.error('Failed to update member profile:', updateErr);
-        return NextResponse.json({ error: updateErr.message }, { status: 500 });
+        return internalApiError('auth/profile update', updateErr);
       }
 
       if (completingSignup && phone) {
@@ -410,11 +411,10 @@ export async function POST(req: NextRequest) {
           .eq('organization_id', orgId);
 
         if (retryUpdateErr) {
-          return NextResponse.json({ error: retryUpdateErr.message }, { status: 500 });
+          return internalApiError('auth/profile retry update', retryUpdateErr);
         }
       } else {
-        console.error('Failed to register member profile:', insertErr);
-        return NextResponse.json({ error: insertErr.message }, { status: 500 });
+        return internalApiError('auth/profile insert', insertErr, {}, 500, 'Could not register member profile');
       }
     }
 
@@ -433,14 +433,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: true, message: 'Member profile registered successfully' });
 
   } catch (err: unknown) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && 'message' in err
-        ? String((err as any).message)
-        : 'Internal server error';
-
-    console.error('API Route Exception in /api/auth/profile:', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalApiError('auth/profile', err);
   }
 }

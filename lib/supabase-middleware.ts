@@ -13,7 +13,7 @@ export async function updateSession(request: NextRequest) {
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || 'placeholder-key',
     {
       cookieOptions: {
-        sameSite: isLocalhost ? 'lax' : 'none',
+        sameSite: 'lax',
         secure: !isLocalhost
       },
       cookies: {
@@ -41,7 +41,7 @@ export async function updateSession(request: NextRequest) {
           uniqueCookies.forEach(({ name, value, options }) => {
             const cookieOpts: any = {
               ...options,
-              sameSite: isLocalhost ? 'lax' : 'none',
+              sameSite: 'lax',
               secure: !isLocalhost,
               // Keep the login across browser restarts / PWA relaunches until
               // the member logs out — same 30-day life as the browser client.
@@ -102,7 +102,7 @@ export async function updateSession(request: NextRequest) {
             const cookieOpts: any = {
               path: '/',
               maxAge: 0,
-              sameSite: isLocalhost ? 'lax' : 'none',
+              sameSite: 'lax',
               secure: !isLocalhost
             };
             redirectResponse.cookies.set(cookie.name, '', cookieOpts);
