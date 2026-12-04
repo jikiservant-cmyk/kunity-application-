@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAndTenant } from '@/lib/admin-auth';
 import { apiLimiter } from '@/lib/rate-limit';
 import { LOW_SMS_BALANCE_CREDITS } from '@/lib/sms-alerts';
+import { internalApiError } from '@/lib/api-error';
 import { parseSmsRate } from '@/lib/sms-bundles';
 
 export async function POST(req: NextRequest) {
@@ -349,8 +350,7 @@ export async function POST(req: NextRequest) {
       adminProfile: adminProfile || { full_name: adminAuth.user.email?.split('@')[0] || 'Administrator', role: 'sacco_admin' }
     });
 
-  } catch (err: any) {
-    console.error('Error in /api/admin/data:', err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err: unknown) {
+    return internalApiError('admin/data', err);
   }
 }

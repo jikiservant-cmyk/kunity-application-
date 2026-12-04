@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { checkNajikiAvailability } from '@/lib/najiki-health';
+import { configuredRateLimitBackend, memoryFallbackAllowed } from '@/lib/rate-limit';
 
 /**
  * Deployment health / configuration probe.
@@ -89,8 +90,7 @@ export async function GET() {
   const najikiApiKey = env('NAJIKI_API_KEY');
   const najikiWebhookSecret = env('NAJIKI_WEBHOOK_SECRET');
   const appUrl = env('APP_URL', 'NEXT_PUBLIC_SITE_URL', 'NEXT_PUBLIC_APP_URL');
-  const upstashUrl = env('UPSTASH_REDIS_REST_URL');
-  const upstashToken = env('UPSTASH_REDIS_REST_TOKEN');
+  const rateLimitBackend = configuredRateLimitBackend();
 
   const urlConfigured = isReal(supabaseUrl, new Set()) && supabaseUrl !== PLACEHOLDER_URL;
   const anonConfigured = isReal(supabaseAnonKey);
@@ -128,30 +128,24 @@ export async function GET() {
     warnings.push('APP_URL is not set — the payment-intent CORS allowlist may reject your real origin.');
   }
 
-  // Semantics changed on 2026-12-02 (lib/rate-limit.ts). The old switches
-  // (NODE_ENV + ENFORCE_REDIS_RATELIMIT) left the limiter silently open when
-  // unset. Now: no Redis in production means requests are REFUSED unless
-  // ALLOW_MEMORY_RATE_LIMIT=true explicitly accepts the risk.
-  const rateLimitBackend = upstashUrl && upstashToken ? 'upstash' : 'memory';
-  // RATE_LIMIT_MODE=strict makes a missing Redis refuse traffic. Unset means
-  // degrade to per-instance memory and report it, which is what production has
-  // always done — so deploying this does not change live behaviour.
-  const rateLimitStrict = process.env.RATE_LIMIT_MODE === 'strict';
-  const memoryAllowed = process.env.NODE_ENV !== 'production' || !rateLimitStrict;
+  // Upstash is preferred; Supabase/Postgres is the shared fallback. Memory is
+  // per-instance and is refused in production unless explicitly accepted.
+  const rateLimitStrict = process.env.NODE_ENV === 'production' && !memoryFallbackAllowed();
+  const memoryAllowed = memoryFallbackAllowed();
   if (rateLimitBackend === 'memory') {
     if (!memoryAllowed) {
       warnings.push(
-        'BLOCKING: Upstash is not configured and RATE_LIMIT_MODE=strict — requests are being refused. Configure Upstash Redis or unset RATE_LIMIT_MODE.'
+        'BLOCKING: no shared rate-limit backend is configured — requests are being refused. Configure Supabase (already required by the app) or Upstash Redis.'
       );
     } else {
       warnings.push(
-        'Upstash is not configured — rate limiting is per-instance in-memory and does not hold across replicas.'
+        'Rate limiting is per-instance in-memory and does not hold across replicas. Configure Supabase/Upstash or use the production default strict mode.'
       );
     }
   }
-  if (process.env.ENFORCE_REDIS_RATELIMIT !== undefined) {
+  if (process.env.ENFORCE_REDIS_RATELIMIT !== undefined && rateLimitBackend === 'memory') {
     warnings.push(
-      'ENFORCE_REDIS_RATELIMIT is set but no longer read. Remove it from the environment; use ALLOW_MEMORY_RATE_LIMIT to opt into the memory fallback in production.'
+      'ENFORCE_REDIS_RATELIMIT is set but no longer read. Remove it; production now defaults to strict shared rate limiting.'
     );
   }
   if (process.env.PAYMENT_PROVIDER_TYPE && process.env.PAYMENT_PROVIDER_TYPE !== 'najiki') {
@@ -200,7 +194,7 @@ export async function GET() {
       najikiApplicationCode: env('NAJIKI_APPLICATION_CODE') ?? null,
       appUrl: Boolean(appUrl),
       rateLimitBackend,
-      rateLimitFailClosed: !memoryAllowed || rateLimitBackend === 'upstash',
+      rateLimitFailClosed: rateLimitBackend !== 'memory' || !memoryAllowed,
       rateLimitMode: rateLimitStrict ? 'strict' : 'degraded',
       allowMemoryRateLimit: memoryAllowed,
     },
@@ -209,6 +203,8 @@ export async function GET() {
 
   return NextResponse.json(body, {
     status: healthy ? 200 : 503,
-    headers: { 'Cache-Control': 'no-store, max-age=0' },
+    // A public health check may be cached briefly by a browser/CDN. Detailed
+    // upstream probes must not be forced on every anonymous hit.
+    headers: { 'Cache-Control': 'public, max-age=5, s-maxage=5' },
   });
 }

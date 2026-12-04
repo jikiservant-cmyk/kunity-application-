@@ -3,6 +3,7 @@ import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAndTenant, assertTenantMatch } from '@/lib/admin-auth';
 import { memberActionLimiter } from '@/lib/rate-limit';
 import { logAudit } from '@/lib/audit-logger';
+import { internalApiError } from '@/lib/api-error';
 
 export async function POST(req: NextRequest) {
   try {
@@ -93,7 +94,7 @@ export async function POST(req: NextRequest) {
             { status: 503 }
           );
         }
-        return NextResponse.json({ error: updateErr.message }, { status: 500 });
+        return internalApiError('admin/members reject', updateErr, {}, 500, 'Could not update member status');
       }
 
       await logAudit(supabaseAdmin, {
@@ -124,7 +125,7 @@ export async function POST(req: NextRequest) {
         .eq('organization_id', effectiveOrgId);
 
       if (updateErr) {
-        return NextResponse.json({ error: updateErr.message }, { status: 500 });
+        return internalApiError('admin/members suspend', updateErr, {}, 500, 'Could not update member status');
       }
 
       await logAudit(supabaseAdmin, {
@@ -155,7 +156,7 @@ export async function POST(req: NextRequest) {
         .eq('organization_id', effectiveOrgId);
 
       if (updateErr) {
-        return NextResponse.json({ error: updateErr.message }, { status: 500 });
+        return internalApiError('admin/members set_pending', updateErr, {}, 500, 'Could not update member status');
       }
 
       await logAudit(supabaseAdmin, {
@@ -178,14 +179,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Unsupported action' }, { status: 400 });
 
   } catch (err: unknown) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && 'message' in err
-        ? String((err as any).message)
-        : 'Internal server error';
-
-    console.error('Error in /api/admin/members:', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalApiError('admin/members', err);
   }
 }

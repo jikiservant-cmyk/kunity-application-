@@ -204,8 +204,7 @@ export async function GET(
       return NextResponse.json(
         {
           error:
-            'This SACCO has no NaJiki tenant code configured, so payment status cannot be checked. ' +
-            (tenantResolution.error || ''),
+            'This SACCO has no NaJiki tenant code configured, so payment status cannot be checked.',
         },
         { status: 503 }
       );
@@ -283,7 +282,12 @@ export async function GET(
         `[payments/status] Recovery for ${intentId} did not credit the member: ${recovered.error}`
       );
       return NextResponse.json(
-        { ...data, status: 'processing', source: 'gateway', recovery: recovered.error },
+        {
+          ...data,
+          status: 'processing',
+          source: 'gateway',
+          recovery: 'Recovery did not credit the member; the payment remains pending.',
+        },
       );
     }
     return NextResponse.json(data);

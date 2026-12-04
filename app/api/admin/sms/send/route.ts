@@ -6,6 +6,7 @@ import { logAudit } from '@/lib/audit-logger';
 import { smsSegments } from '@/lib/sms-segments';
 import { claimIdempotencyKey, isValidIdempotencyKey, releaseIdempotencyKey } from '@/lib/sms-idempotency';
 import { normalizeUgandanPhone } from '@/lib/validators';
+import { internalApiError } from '@/lib/api-error';
 
 // SECURITY (pentest 2026-10-13, messaging): limits on a single broadcast.
 const MAX_BROADCAST_MESSAGE_CHARS = 1000;
@@ -375,14 +376,6 @@ export async function POST(req: NextRequest) {
       newBalanceCredits: Math.floor(currentBalance / costPerSms)
     });
   } catch (err: unknown) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && 'message' in err
-        ? String((err as any).message)
-        : 'Internal server error';
-
-    console.error('Error sending SMS broadcast on server:', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalApiError('admin/sms/send', err);
   }
 }

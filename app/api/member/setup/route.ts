@@ -2,9 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
+import { checkCookieMutation, checkMutationTransport, csrfFailure } from '@/lib/csrf';
+import { internalApiError } from '@/lib/api-error';
 
 export async function POST(req: NextRequest) {
   try {
+    // Reject cross-site/simple-form requests before auth or database work.
+    const transport = checkMutationTransport(req);
+    if (!transport.ok) return csrfFailure(transport);
+
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
     const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
@@ -24,6 +30,9 @@ export async function POST(req: NextRequest) {
     if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+
+    const csrf = checkCookieMutation(req, user);
+    if (!csrf.ok) return csrfFailure(csrf);
 
     const supabaseAdminLocal = createClient(supabaseUrl, supabaseServiceKey, {
       auth: { autoRefreshToken: false, persistSession: false },
@@ -97,8 +106,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (err: any) {
-    console.error(`Error in /api/member/setup:`, err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch (err: unknown) {
+    return internalApiError('member/setup', err);
   }
 }

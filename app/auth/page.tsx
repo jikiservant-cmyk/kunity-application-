@@ -130,13 +130,31 @@ function AuthContent() {
             return;
           }
 
-          // Step 1 & 2 complete, perform signup and database insertion
+          // Step 1 & 2 complete. First exchange the join link for a short-lived,
+          // single-use permit bound to this email; the Auth trigger derives the
+          // tenant from that permit and ignores any client-supplied tenant id.
+          if (password.length < 12) {
+            setError('Use a password of at least 12 characters.');
+            setLoading(false);
+            return;
+          }
+
+          const permitResponse = await fetch('/api/auth/registration-permit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ joinCode, email }),
+          });
+          const permit = await permitResponse.json().catch(() => null);
+          if (!permitResponse.ok || !permit?.registrationToken) {
+            throw new Error(permit?.error || 'Could not start registration. Please try again.');
+          }
+
           const { data, error: signUpError } = await supabase.auth.signUp({
             email,
             password,
             options: {
               data: {
-                tenant_id: orgId,
+                registration_token: permit.registrationToken,
                 full_name: fullName,
                 role: 'member',
                 app_type: 'sacco'

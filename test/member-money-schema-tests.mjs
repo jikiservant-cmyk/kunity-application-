@@ -39,13 +39,30 @@ try {
   assert.ok(ready, 'Next server did not start');
   const session = { access_token: 'valid-test-token', refresh_token: 'r', token_type: 'bearer', expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: member } };
   const cookie = `sb-127-auth-token=base64-${Buffer.from(JSON.stringify(session)).toString('base64url')}`;
+  const tokenRes = await fetch('http://127.0.0.1:3433/api/security/csrf', {
+    headers: { cookie, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  const tokenBody = await tokenRes.json();
+  assert.equal(tokenRes.status, 200, JSON.stringify(tokenBody));
+  const csrfToken = tokenBody.csrfToken;
   const cases = [
     [{ action: 'withdraw', amount: 100, accountId: account, payoutPhone: '0772123456' }, 'member_withdraw_atomic'],
     [{ action: 'loan', amount: 100, productId: product }, 'member_apply_loan_for_product'],
     [{ action: 'repay', amount: 100, accountId: account, loanId: loan }, 'member_repay_loan_atomic'],
   ];
   for (const [body, expected] of cases) {
-    const res = await fetch('http://127.0.0.1:3433/api/member/transactions', { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify(body), redirect: 'manual' });
+    const res = await fetch('http://127.0.0.1:3433/api/member/transactions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie,
+        Origin: 'http://127.0.0.1:3433',
+        'Sec-Fetch-Site': 'same-origin',
+        'X-CSRF-Token': csrfToken,
+      },
+      body: JSON.stringify(body),
+      redirect: 'manual',
+    });
     assert.equal(res.status, 400, `unexpected status for ${body.action}: ${await res.text()}`);
     const call = calls.at(-1);
     assert.equal(call?.name, expected);
@@ -55,7 +72,10 @@ try {
     assert.equal(call.body.p_amount, 100);
     if (body.action === 'withdraw') assert.equal(call.body.p_destination_phone, body.payoutPhone);
   }
-  assert.equal(calls.length, 3);
+  const moneyCalls = calls.filter((call) =>
+    ['member_withdraw_atomic', 'member_apply_loan_for_product', 'member_repay_loan_atomic'].includes(call.name)
+  );
+  assert.equal(moneyCalls.length, 3);
   console.log('PASS: withdraw, loan and repayment call kunity RPCs with authenticated member and expected arguments');
 } finally {
   try { process.kill(-app.pid, 'SIGKILL'); } catch {}

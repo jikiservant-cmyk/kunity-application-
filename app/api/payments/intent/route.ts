@@ -7,6 +7,7 @@ import { raiseAlert } from '@/lib/ops-alerts';
 import { najikiHostLabel, resolveNajikiBaseUrl, NajikiConfigError } from '@/lib/najiki-url';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { checkNajikiAvailability, providerUnavailableMessage } from '@/lib/najiki-health';
+import { internalApiError } from '@/lib/api-error';
 
 // Once a provider request has been sent, a timeout or malformed response does
 // not prove the collection failed. Never encourage an immediate second payment.
@@ -364,7 +365,6 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           error:
-            tenantResolution.error ||
             'This SACCO has no NaJiki tenant configured, so a payment cannot be collected. No money was taken.',
         },
         { status: 503, headers: corsHeaders }
@@ -639,6 +639,6 @@ export async function POST(req: Request) {
         { status: 503, headers: corsHeaders }
       );
     }
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500, headers: corsHeaders });
+    return internalApiError('payments/intent', error, corsHeaders);
   }
 }

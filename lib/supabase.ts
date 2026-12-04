@@ -35,7 +35,7 @@ function getClient() {
     supabaseAnonKey,
     {
       cookieOptions: {
-        sameSite: isLocalhost ? 'lax' : 'none',
+        sameSite: 'lax',
         secure: !isLocalhost,
         maxAge: SESSION_COOKIE_MAX_AGE,
       },

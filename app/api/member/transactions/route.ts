@@ -6,6 +6,7 @@ import { memberActionLimiter } from '@/lib/rate-limit';
 import { memberMoneyResult, memberMoneyError } from '@/lib/member-money-response';
 import { isLocalUgandanMsisdn } from '@/lib/validators';
 import { errorMessage } from '@/lib/errors';
+import { checkCookieMutation, checkMutationTransport, csrfFailure } from '@/lib/csrf';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -56,6 +57,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
  */
 export async function POST(req: NextRequest) {
   try {
+    // Reject a cross-site/simple-form request before auth or database work.
+    const transport = checkMutationTransport(req);
+    if (!transport.ok) return csrfFailure(transport);
+
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
     const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
@@ -75,6 +80,11 @@ export async function POST(req: NextRequest) {
     if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+
+    // The cookie is ambient authority, so authentication alone is not enough.
+    // Require the server-issued token that cross-site JavaScript cannot read.
+    const csrf = checkCookieMutation(req, user);
+    if (!csrf.ok) return csrfFailure(csrf);
 
     // Service-role client. Used only to run RPCs that are themselves
     // service_role-only and that re-derive authorization from the ids passed in.

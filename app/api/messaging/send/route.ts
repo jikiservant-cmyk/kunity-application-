@@ -6,6 +6,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { messagingLimiter } from '@/lib/rate-limit';
 import { normalizeNajikiBaseUrl } from '@/lib/najiki-url';
+import { internalApiError } from '@/lib/api-error';
 
 // API-key SMS gateway. Sends through NaJiki (POST /api/messaging/send); NaJiki owns the
 // Africa's Talking dispatch and the sms_messages log.
@@ -286,14 +287,6 @@ export async function POST(req: NextRequest) {
     }, { status: httpStatus });
 
   } catch (err: unknown) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'object' && err !== null && 'message' in err
-        ? String((err as any).message)
-        : 'Internal server error';
-
-    console.error('Critical exception in SMS API Gateway:', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalApiError('messaging/send', err);
   }
 }

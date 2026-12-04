@@ -126,7 +126,7 @@ check('missing Supabase config is named, not hidden behind a placeholder', () =>
 check('strict rate limiting is surfaced as a warning', () => {
   assert.equal(blank.body.checks.rateLimitBackend, 'memory');
   assert.equal(blank.body.checks.rateLimitFailClosed, false);
-  assert.ok(blank.body.warnings.some((w) => /ENFORCE_REDIS_RATELIMIT/.test(w)));
+  assert.ok(blank.body.warnings.some((w) => /per-instance in-memory/.test(w)));
 });
 
 // ------------------------------------------------------------------ stub values
