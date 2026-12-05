@@ -352,13 +352,12 @@ export async function POST(req: Request) {
       );
     }
 
-    // Resolve the NaJiki tenant CODE for this SACCO.
+    // Resolve the NaJiki tenant CODE for this SACCO from public.tenants.code.
     //
-    // One rule for the whole app (lib/payments/tenant-code.ts): org_settings
-    // override, then public.tenants.code, then the organization code. NaJiki's
-    // `sacco` application requires this on every deposit, and it decides whose
-    // wallet is credited — so an unresolved tenant is a REFUSAL, never a guess.
-    // Verified live: organization k-unity-sac (486ef96a-…) is tenant kun-sac.
+    // NaJiki's `sacco` application requires this on every deposit, and it
+    // decides whose wallet is credited — so an unresolved tenant is a REFUSAL,
+    // never a guess. The organization code is NOT the tenant code: verified
+    // live, organization k-unity-sac (486ef96a-…) is tenant kun-sac.
     const tenantResolution = await resolveNajikiTenantCode(supabaseAdminLocal2, finalOrganizationId);
     if (!tenantResolution.ok) {
       console.error('[payments/intent] tenant resolution failed:', tenantResolution.error);

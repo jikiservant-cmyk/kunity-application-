@@ -42,8 +42,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Supabase REST
-  // NaJiki tenant-code resolution (lib/payments/tenant-code.ts) checks these two
-  // BEFORE public.tenants. absent rows are what a SACCO with no override looks like.
+  // NaJiki tenant-code resolution (lib/payments/tenant-code.ts) reads only
+  // public.tenants. The org_settings/organizations handlers remain for other
+  // code under test; they must never be used as tenant-code fallbacks.
   if (url.pathname === '/rest/v1/org_settings') {
     return json(200, wantsObject ? null : []);
   }
