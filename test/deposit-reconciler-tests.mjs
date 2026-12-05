@@ -212,6 +212,53 @@ await check('MONEY: an already-settled deposit does NOT send a second receipt', 
   assert.match(out[0].message, /already settled/i, 'it must not claim a new credit');
 });
 
+await check('a recovered activation sends the activation receipt, not a deposit receipt', async () => {
+  const activation = { ...ROW, payment_type: 'account_activation' };
+  const db = makeDb([activation], {
+    message: 'Account activation successful',
+    payment_request_id: activation.id,
+    journal_entry_id: 'je-activation',
+    net_amount: 5000,
+  });
+  const notices = [];
+  const out = await reconcilePendingDeposits(
+    {
+      db,
+      fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }),
+      notifySettled: async (_db, result, reference) => { notices.push({ result, reference }); },
+    },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].reference, activation.internal_reference);
+  assert.equal(notices[0].result.message, 'Account activation successful');
+});
+
+await check('a recovered allocated loan repayment is offered to the repayment receipt path', async () => {
+  const repayment = { ...ROW, payment_type: 'loan_repayment', loan_id: 'loan-1' };
+  const db = makeDb([repayment], {
+    message: 'Success recorded. Journal entries created.',
+    payment_request_id: repayment.id,
+    journal_entry_id: 'je-repayment',
+    loan_id: 'loan-1',
+    net_amount: 5000,
+  });
+  let notified = 0;
+  const out = await reconcilePendingDeposits(
+    {
+      db,
+      fetchStatus: async () => ({ ok: true, httpStatus: 200, state: 'success', amount: 5000, fee: 0 }),
+      notifySettled: async () => { notified++; },
+    },
+    ORG,
+    5
+  );
+  assert.equal(out[0].outcome, 'settled', out[0].message);
+  assert.equal(notified, 1);
+});
+
 await check('a settlement with no journal entry is not reported as settled', async () => {
   const db = makeDb([ROW], { message: 'something unexpected' });
   const out = await reconcilePendingDeposits(

@@ -325,6 +325,42 @@ await check('all three stages run, in order payouts -> health -> reminders', asy
   assert.equal(body.stages.loan_reminders.ok, true);
 });
 
+await check('the tick consumes the installments claimed by the loan sweep', async () => {
+  reset();
+  state.rpcHandlers.payout_queue_health = () => ({
+    data: { needs_review: 0, oldest_pending_age_seconds: null },
+    error: null,
+  });
+  state.rpcHandlers.run_loan_overdue_sweep = () => ({
+    data: [{
+      installment_id: 'inst-1',
+      loan_id: 'loan-1',
+      organization_id: 'org-1',
+      member_id: 'member-1',
+      due_date: '2026-12-01',
+      total_due: 5000,
+      paid_total: 0,
+      days_overdue: 4,
+      this_status: 'overdue',
+      reminder_kind: 'overdue',
+    }],
+    error: null,
+  });
+  const res = await GET(req());
+  const body = await res.json();
+  // The test Supabase has no tenant/member rows, so processing the claimed row
+  // ends as a visible skip rather than a send. What matters is that the tick
+  // did not discard the row after claiming it.
+  assert.equal(body.stages.loan_reminders.swept, 1);
+  assert.equal(body.stages.loan_reminders.skipped, 1);
+  assert.deepEqual(state.rpcCalls.find((c) => c.name === 'run_loan_overdue_sweep').args, {
+    p_organization_id: null,
+    p_reminder_cutoff: null,
+    p_default_grace_days: 30,
+    p_limit: 25,
+  });
+});
+
 await check('a failing reminder stage does NOT stop payouts (stage isolation)', async () => {
   reset();
   state.rpcHandlers.payout_queue_health = () => ({

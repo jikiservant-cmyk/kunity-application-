@@ -63,6 +63,7 @@ type AdminOverviewProps = {
   hideBalances: boolean;
   onToggleBalances: () => void;
   onNavigate: (tab: AdminConsoleTab) => void;
+  canAccessTab: (tab: AdminConsoleTab) => boolean;
 };
 
 const numberValue = (value: number | string | undefined) => {
@@ -144,6 +145,7 @@ export default function AdminOverview({
   hideBalances,
   onToggleBalances,
   onNavigate,
+  canAccessTab,
 }: AdminOverviewProps) {
   const transactions = recentTransactions;
   const chartData = useMemo(() => transactions.slice(0, 12).reverse().map((transaction, index) => ({
@@ -178,10 +180,12 @@ export default function AdminOverview({
           <h1>{greeting}.</h1>
           <p>Here&apos;s {saccoName} at a glance.</p>
         </div>
-        <button className={styles.primaryButton} onClick={() => onNavigate('tenant')}>
-          <Plus size={16} />
-          Invite a member
-        </button>
+        {canAccessTab('approvals') && (
+          <button className={styles.primaryButton} onClick={() => onNavigate('tenant')}>
+            <Plus size={16} />
+            Invite a member
+          </button>
+        )}
       </section>
 
       <section className={styles.metricsGrid} aria-label="Workspace summary">
@@ -223,11 +227,13 @@ export default function AdminOverview({
           value={pendingItems.toLocaleString('en-UG')}
           detail={`${pendingMemberCount} onboarding · ${pendingLoansCount} loan reviews`}
           tone="amber"
-          action={pendingItems > 0 ? (
+          action={pendingItems > 0 && (canAccessTab('loans') || canAccessTab('approvals')) ? (
             <button
               type="button"
               className={styles.inlineAction}
-              onClick={() => onNavigate(pendingLoansCount > 0 ? 'loans' : 'approvals')}
+              onClick={() => onNavigate(
+                pendingLoansCount > 0 && canAccessTab('loans') ? 'loans' : 'approvals'
+              )}
               aria-label="Review pending items"
               title="Review pending items"
             >
@@ -237,7 +243,7 @@ export default function AdminOverview({
         />
       </section>
 
-      {smsLowBalance && (
+      {smsLowBalance && canAccessTab('sms') && (
         <button
           type="button"
           role="alert"
@@ -308,10 +314,12 @@ export default function AdminOverview({
               <h2>Recent activity</h2>
               <p>Latest SACCO updates</p>
             </div>
-            <button className={styles.smsBadge} onClick={() => onNavigate('sms')} title="Open SMS tools">
-              <Send size={13} />
-              {smsBalance.toLocaleString('en-UG')} SMS
-            </button>
+            {canAccessTab('sms') && (
+              <button className={styles.smsBadge} onClick={() => onNavigate('sms')} title="Open SMS tools">
+                <Send size={13} />
+                {smsBalance.toLocaleString('en-UG')} SMS
+              </button>
+            )}
           </div>
 
           <div className={styles.activityList}>

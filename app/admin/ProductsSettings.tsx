@@ -1,17 +1,13 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { Landmark, PiggyBank } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
+import { AdminButton, AdminPanel, adminUiStyles as ui } from './AdminUi';
 
 // Admin Settings > Products: create and activate/deactivate this SACCO's savings
 // and loan products. All reads and writes go through /api/admin/products, which
 // scopes everything to the admin's own SACCO.
-
-const C = {
-  text: '#1C1917', sub: '#78716C', ghost: '#A8A29E', border: '#F0E8DF',
-  card: '#FFFFFF', cardWarm: '#FCFAEE', cMid: '#F97316', green: '#3D9970',
-  red: '#EF4444', redLt: '#FEE2E2', greenLt: '#DCFCE7',
-};
 
 type Toast = { type: 'success' | 'error'; text: string };
 
@@ -23,16 +19,6 @@ interface LoanProduct {
   id: string; name: string; interest_rate: number; min_principal: number | null;
   max_principal: number | null; term_months: number | null; is_active: boolean;
 }
-
-const inputStyle: React.CSSProperties = {
-  width: '100%', padding: '10px 12px', borderRadius: 12, border: `1px solid ${C.border}`,
-  fontSize: 14, background: '#F9FAFB', outline: 'none', boxSizing: 'border-box',
-};
-const labelStyle: React.CSSProperties = { fontSize: 11, color: C.sub, fontWeight: 700, marginBottom: 4, display: 'block' };
-const buttonStyle: React.CSSProperties = {
-  padding: '10px 16px', borderRadius: 12, border: 'none', background: C.cMid,
-  color: 'white', fontWeight: 800, fontSize: 13, cursor: 'pointer',
-};
 
 async function callProducts(body: Record<string, unknown>) {
   const { data: { session } } = await supabase.auth.getSession();
@@ -51,12 +37,19 @@ async function callProducts(body: Record<string, unknown>) {
 
 function StatusPill({ active }: { active: boolean }) {
   return (
-    <span style={{
-      fontSize: 11, fontWeight: 800, padding: '3px 8px', borderRadius: 999,
-      background: active ? C.greenLt : C.redLt, color: active ? C.green : C.red,
-    }}>
+    <span className={`${ui.badge} ${active ? ui.badgeSuccess : ui.badgeNeutral}`}>
+      <span className={ui.badgeDot} aria-hidden="true" />
       {active ? 'Active' : 'Inactive'}
     </span>
+  );
+}
+
+function ProductRow({ children, action }: { children: React.ReactNode; action: React.ReactNode }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap' }}>
+      <div style={{ minWidth: 0, flex: 1 }}>{children}</div>
+      <div className={ui.formActions}>{action}</div>
+    </div>
   );
 }
 
@@ -165,99 +158,130 @@ export default function ProductsSettings({ orgId, onToast }: { orgId: string; on
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-      {/* ── Savings products ───────────────────────────────── */}
-      <div style={{ backgroundColor: C.cardWarm, borderRadius: 16, padding: '20px 24px', border: `1px solid ${C.border}` }}>
-        <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: C.text }}>Savings products</h4>
-        <p style={{ margin: '4px 0 14px', fontSize: 12, color: C.sub }}>
-          Members open a savings plan from these. Deactivating a product stops new plans; existing plans are not changed.
-        </p>
+    <div className={ui.stack}>
+      <AdminPanel
+        eyebrow="Products"
+        title="Savings products"
+        description="Members open a savings plan from these. Deactivating a product stops new plans; existing plans are not changed."
+        icon={PiggyBank}
+      >
+        {loading && savings.length === 0 && <p className={ui.sectionDescription}>Loading…</p>}
+        {!loading && savings.length === 0 && <p className={ui.sectionDescription}>No savings products yet. Add one below.</p>}
 
-        {loading && savings.length === 0 && <p style={{ fontSize: 13, color: C.sub }}>Loading…</p>}
-        {!loading && savings.length === 0 && <p style={{ fontSize: 13, color: C.sub }}>No savings products yet. Add one below.</p>}
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-          {savings.map((p) => (
-            <div key={p.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, background: C.card, borderRadius: 12, padding: '12px 14px', border: `1px solid ${C.border}` }}>
-              <div>
-                <div style={{ fontWeight: 800, color: C.text, fontSize: 14 }}>{p.name} <StatusPill active={p.is_active} /></div>
-                <div style={{ fontSize: 12, color: C.sub, marginTop: 2 }}>
-                  {p.interest_rate}% · {p.deposit_frequency} deposits · {p.contribution_amount == null ? 'contribution not set' : `UGX ${Number(p.contribution_amount).toLocaleString()} per period`} · min balance UGX {Number(p.min_balance || 0).toLocaleString()} · withdrawals {p.allows_withdrawals ? 'allowed' : 'locked'}
-                </div>
+        {savings.length > 0 && (
+          <div className={ui.section} style={{ marginBottom: 18 }}>
+            {savings.map((p) => (
+              <div key={p.id} className={ui.detailGrid} style={{ display: 'block', padding: '13px 15px' }}>
+                <ProductRow
+                  action={(
+                    <AdminButton
+                      size="small"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => toggle('savings', p.id, p.is_active)}
+                      style={{ color: p.is_active ? '#b91c1c' : '#17815f' }}
+                    >
+                      {p.is_active ? 'Deactivate' : 'Activate'}
+                    </AdminButton>
+                  )}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className={ui.personName}>{p.name}</span>
+                    <StatusPill active={p.is_active} />
+                  </div>
+                  <div className={ui.personMeta} style={{ marginTop: 5, lineHeight: 1.55 }}>
+                    {p.interest_rate}% · {p.deposit_frequency} deposits · {p.contribution_amount == null ? 'contribution not set' : `UGX ${Number(p.contribution_amount).toLocaleString()} per period`} · min balance UGX {Number(p.min_balance || 0).toLocaleString()} · withdrawals {p.allows_withdrawals ? 'allowed' : 'locked'}
+                  </div>
+                </ProductRow>
               </div>
-              <button disabled={busy} onClick={() => toggle('savings', p.id, p.is_active)} style={{ ...buttonStyle, background: 'white', color: p.is_active ? C.red : C.green, border: `1px solid ${C.border}` }}>
-                {p.is_active ? 'Deactivate' : 'Activate'}
-              </button>
-            </div>
-          ))}
-        </div>
-
-        <form onSubmit={createSavings} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12, alignItems: 'end' }}>
-          <div><label style={labelStyle}>Name</label><input required style={inputStyle} value={sName} onChange={e => setSName(e.target.value)} placeholder="e.g. Standard Savings" maxLength={60} /></div>
-          <div><label style={labelStyle}>Interest rate (% a year)</label><input required type="number" min="0" max="100" step="0.01" style={inputStyle} value={sRate} onChange={e => setSRate(e.target.value)} /></div>
-          <div><label style={labelStyle}>Minimum balance (UGX)</label><input type="number" min="0" step="100" style={inputStyle} value={sMin} onChange={e => setSMin(e.target.value)} placeholder="0" /></div>
-          <div>
-            <label style={labelStyle}>Deposit frequency</label>
-            <select style={inputStyle} value={sFrequency} onChange={e => setSFrequency(e.target.value as 'weekly' | 'monthly')}><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select>
+            ))}
           </div>
-          <div><label style={labelStyle}>Contribution per {sFrequency === 'weekly' ? 'week' : 'month'} (UGX)</label><input required type="number" min="0.01" step="0.01" style={inputStyle} value={sContribution} onChange={e => setSContribution(e.target.value)} placeholder="e.g. 2000" /></div>
-          <label style={{ fontSize: 13, color: C.text, display: 'flex', alignItems: 'center', gap: 8, paddingBottom: 10 }}>
+        )}
+
+        <form onSubmit={createSavings} className={ui.formGrid}>
+          <div className={ui.field}><label className={ui.label}>Name</label><input required className={ui.input} value={sName} onChange={e => setSName(e.target.value)} placeholder="e.g. Standard Savings" maxLength={60} /></div>
+          <div className={ui.field}><label className={ui.label}>Interest rate (% a year)</label><input required type="number" min="0" max="100" step="0.01" className={ui.input} value={sRate} onChange={e => setSRate(e.target.value)} /></div>
+          <div className={ui.field}><label className={ui.label}>Minimum balance (UGX)</label><input type="number" min="0" step="100" className={ui.input} value={sMin} onChange={e => setSMin(e.target.value)} placeholder="0" /></div>
+          <div className={ui.field}>
+            <label className={ui.label}>Deposit frequency</label>
+            <select className={ui.select} value={sFrequency} onChange={e => setSFrequency(e.target.value as 'weekly' | 'monthly')}><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select>
+          </div>
+          <div className={ui.field}><label className={ui.label}>Contribution per {sFrequency === 'weekly' ? 'week' : 'month'} (UGX)</label><input required type="number" min="0.01" step="0.01" className={ui.input} value={sContribution} onChange={e => setSContribution(e.target.value)} placeholder="e.g. 2000" /></div>
+          <label className={ui.checkboxLabel}>
             <input type="checkbox" checked={sWithdraw} onChange={e => setSWithdraw(e.target.checked)} /> Allow withdrawals
           </label>
-          <button disabled={busy} type="submit" style={buttonStyle}>{busy ? 'Saving…' : 'Add savings product'}</button>
+          <div className={ui.field} style={{ justifyContent: 'end' }}>
+            <AdminButton type="submit" disabled={busy}>{busy ? 'Saving…' : 'Add savings product'}</AdminButton>
+          </div>
         </form>
-      </div>
+      </AdminPanel>
 
-      {/* ── Loan products ──────────────────────────────────── */}
-      <div style={{ backgroundColor: C.cardWarm, borderRadius: 16, padding: '20px 24px', border: `1px solid ${C.border}` }}>
-        <h4 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: C.text }}>Loan products</h4>
-        <p style={{ margin: '4px 0 14px', fontSize: 12, color: C.sub }}>
-          Members choose one of these when they apply for a loan. The rate and amount limits come from the product.
-          Members can only apply when at least one loan product is active.
-        </p>
+      <AdminPanel
+        eyebrow="Products"
+        title="Loan products"
+        description="Members choose one of these when they apply for a loan. The rate and amount limits come from the product. Members can only apply when at least one loan product is active."
+        icon={Landmark}
+      >
+        {!loading && loans.length === 0 && <p className={ui.sectionDescription}>No loan products yet. Add one below.</p>}
 
-        {!loading && loans.length === 0 && <p style={{ fontSize: 13, color: C.sub }}>No loan products yet. Add one below.</p>}
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-          {loans.map((p) => (
-            <div key={p.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, background: C.card, borderRadius: 12, padding: '12px 14px', border: `1px solid ${C.border}` }}>
-              <div>
-                <div style={{ fontWeight: 800, color: C.text, fontSize: 14 }}>{p.name} <StatusPill active={p.is_active} /></div>
-                <div style={{ fontSize: 12, color: C.sub, marginTop: 2 }}>
-                  {p.interest_rate}% · UGX {Number(p.min_principal || 0).toLocaleString()}{p.max_principal != null ? ` – ${Number(p.max_principal).toLocaleString()}` : ' and up (no maximum)'} · {p.term_months && p.term_months > 0 ? `${p.term_months} months` : 'Repayment term missing — update before use'}
-                </div>
+        {loans.length > 0 && (
+          <div className={ui.section} style={{ marginBottom: 18 }}>
+            {loans.map((p) => (
+              <div key={p.id} className={ui.detailGrid} style={{ display: 'block', padding: '13px 15px' }}>
+                <ProductRow
+                  action={(
+                    <>
+                      <AdminButton size="small" variant="secondary" disabled={busy} onClick={() => { setEditingTermId(p.id); setEditingTerm(p.term_months ? String(p.term_months) : ''); }}>Change term</AdminButton>
+                      <AdminButton
+                        size="small"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => toggle('loan', p.id, p.is_active)}
+                        style={{ color: p.is_active ? '#b91c1c' : '#17815f' }}
+                      >
+                        {p.is_active ? 'Deactivate' : 'Activate'}
+                      </AdminButton>
+                    </>
+                  )}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className={ui.personName}>{p.name}</span>
+                    <StatusPill active={p.is_active} />
+                  </div>
+                  <div className={ui.personMeta} style={{ marginTop: 5, lineHeight: 1.55 }}>
+                    {p.interest_rate}% · UGX {Number(p.min_principal || 0).toLocaleString()}{p.max_principal != null ? ` – ${Number(p.max_principal).toLocaleString()}` : ' and up (no maximum)'} · {p.term_months && p.term_months > 0 ? `${p.term_months} months` : 'Repayment term missing — update before use'}
+                  </div>
+                </ProductRow>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
-                <button type="button" disabled={busy} onClick={() => { setEditingTermId(p.id); setEditingTerm(p.term_months ? String(p.term_months) : ''); }} style={{ ...buttonStyle, background: 'white', color: C.text, border: `1px solid ${C.border}` }}>Change term</button>
-                <button disabled={busy} onClick={() => toggle('loan', p.id, p.is_active)} style={{ ...buttonStyle, background: 'white', color: p.is_active ? C.red : C.green, border: `1px solid ${C.border}` }}>
-                  {p.is_active ? 'Deactivate' : 'Activate'}
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
 
         {editingTermId && (
-          <form onSubmit={(e) => saveLoanTerm(e, editingTermId)} style={{ padding: 14, marginBottom: 16, borderRadius: 12, border: `1px solid ${C.border}`, background: C.card }}>
-            <label htmlFor="edit-loan-term" style={labelStyle}>Repayment term (months) for {loans.find((p) => p.id === editingTermId)?.name}</label>
-            <input id="edit-loan-term" required type="number" min="1" max="360" step="1" value={editingTerm} onChange={e => setEditingTerm(e.target.value)} style={inputStyle} />
-            <p style={{ color: C.sub, fontSize: 12 }}>Applies only to future applications. Existing loans keep their original terms.</p>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button type="submit" disabled={busy} style={buttonStyle}>Save term</button>
-              <button type="button" disabled={busy} onClick={() => setEditingTermId(null)} style={{ ...buttonStyle, background: '#eee', color: C.text }}>Cancel</button>
+          <form onSubmit={(e) => saveLoanTerm(e, editingTermId)} className={ui.section} style={{ padding: 16, marginBottom: 18, borderRadius: 10, border: '1px solid #e5eaf2', background: '#f8fafd' }}>
+            <div className={ui.field}>
+              <label htmlFor="edit-loan-term" className={ui.label}>Repayment term (months) for {loans.find((p) => p.id === editingTermId)?.name}</label>
+              <input id="edit-loan-term" required type="number" min="1" max="360" step="1" value={editingTerm} onChange={e => setEditingTerm(e.target.value)} className={ui.input} />
+              <p className={ui.help}>Applies only to future applications. Existing loans keep their original terms.</p>
+            </div>
+            <div className={ui.formActions}>
+              <AdminButton type="submit" size="small" disabled={busy}>Save term</AdminButton>
+              <AdminButton type="button" size="small" variant="secondary" disabled={busy} onClick={() => setEditingTermId(null)}>Cancel</AdminButton>
             </div>
           </form>
         )}
 
-        <form onSubmit={createLoan} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 12, alignItems: 'end' }}>
-          <div><label style={labelStyle}>Name</label><input required style={inputStyle} value={lName} onChange={e => setLName(e.target.value)} placeholder="e.g. Development Loan" maxLength={60} /></div>
-          <div><label style={labelStyle}>Interest rate (%)</label><input required type="number" min="0" max="100" step="0.01" style={inputStyle} value={lRate} onChange={e => setLRate(e.target.value)} /></div>
-          <div><label style={labelStyle}>Minimum amount (UGX)</label><input type="number" min="0" step="1000" style={inputStyle} value={lMin} onChange={e => setLMin(e.target.value)} placeholder="0" /></div>
-          <div><label htmlFor="new-loan-term" style={labelStyle}>Repayment term (months)</label><input id="new-loan-term" required type="number" min="1" max="360" step="1" style={inputStyle} value={lTerm} onChange={e => setLTerm(e.target.value)} placeholder="e.g. 6" /></div>
-          <div><label style={labelStyle}>Maximum amount (UGX, optional)</label><input type="number" min="1" step="1000" style={inputStyle} value={lMax} onChange={e => setLMax(e.target.value)} placeholder="No maximum" /></div>
-          <button disabled={busy} type="submit" style={buttonStyle}>{busy ? 'Saving…' : 'Add loan product'}</button>
+        <form onSubmit={createLoan} className={ui.formGrid}>
+          <div className={ui.field}><label className={ui.label}>Name</label><input required className={ui.input} value={lName} onChange={e => setLName(e.target.value)} placeholder="e.g. Development Loan" maxLength={60} /></div>
+          <div className={ui.field}><label className={ui.label}>Interest rate (%)</label><input required type="number" min="0" max="100" step="0.01" className={ui.input} value={lRate} onChange={e => setLRate(e.target.value)} /></div>
+          <div className={ui.field}><label className={ui.label}>Minimum amount (UGX)</label><input type="number" min="0" step="1000" className={ui.input} value={lMin} onChange={e => setLMin(e.target.value)} placeholder="0" /></div>
+          <div className={ui.field}><label htmlFor="new-loan-term" className={ui.label}>Repayment term (months)</label><input id="new-loan-term" required type="number" min="1" max="360" step="1" className={ui.input} value={lTerm} onChange={e => setLTerm(e.target.value)} placeholder="e.g. 6" /></div>
+          <div className={ui.field}><label className={ui.label}>Maximum amount (UGX, optional)</label><input type="number" min="1" step="1000" className={ui.input} value={lMax} onChange={e => setLMax(e.target.value)} placeholder="No maximum" /></div>
+          <div className={ui.field} style={{ justifyContent: 'end' }}>
+            <AdminButton type="submit" disabled={busy}>{busy ? 'Saving…' : 'Add loan product'}</AdminButton>
+          </div>
         </form>
-      </div>
+      </AdminPanel>
     </div>
   );
 }

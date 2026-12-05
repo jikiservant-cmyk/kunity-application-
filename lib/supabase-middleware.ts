@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { isStaffRole, landingPathForRole } from "./admin-roles";
 
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({
@@ -138,7 +139,10 @@ export async function updateSession(request: NextRequest) {
   // If user exists, fetch their authoritative role strictly from public.admin_profiles table
   if (user) {
     let role: string | null = null;
-    
+    let isActive = true;
+    let passwordSetupPending = false;
+    const isInviteAcceptance = request.nextUrl.pathname.startsWith('/auth/accept-invite');
+
     // Authoritative check: Query database using service role key, never trust client-writable user_metadata
     try {
       const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -159,43 +163,103 @@ export async function updateSession(request: NextRequest) {
             }
           }
         );
-        const { data: profile } = await adminSupabase
+        type AuthoritativeProfile = {
+          role: string | null;
+          is_active?: boolean | null;
+          invited_by?: string | null;
+          invited_at?: string | null;
+          password_initialized_at?: string | null;
+        };
+        const activeQuery = await adminSupabase
           .schema('public')
           .from('admin_profiles')
-          .select('role')
+          .select('role, is_active, invited_by, invited_at, password_initialized_at')
           .eq('id', user.id)
           .maybeSingle();
-        role = profile?.role || null;
+        let profile = activeQuery.data as AuthoritativeProfile | null;
+        let profileError = activeQuery.error;
+
+        // Rolling-deploy compatibility with the pre-migration-51 schema.
+        if (profileError?.code === '42703') {
+          const legacy = await adminSupabase
+            .schema('public')
+            .from('admin_profiles')
+            .select('role')
+            .eq('id', user.id)
+            .maybeSingle();
+          profile = legacy.data as AuthoritativeProfile | null;
+          profileError = legacy.error;
+        }
+
+        if (profileError) {
+          console.warn('[Middleware] Authoritative profile lookup failed:', profileError.message);
+        } else {
+          role = profile?.role || null;
+          isActive = profile?.is_active !== false;
+          passwordSetupPending =
+            !!profile?.invited_at &&
+            !profile?.password_initialized_at;
+        }
       }
     } catch (e) {
       console.warn("[Middleware] Could not fetch authoritative role:", e);
     }
-    
+
     role = role || 'member';
-    const isSaccoAdmin = ['sacco_admin', 'system_admin', 'super_admin'].includes(role);
-    const isMember = role === 'member' || !isSaccoAdmin;
+    const isStaff = isStaffRole(role);
+    const isMember = role === 'member' || !isStaff;
+
+    // A deactivated staff member keeps a valid Auth session (so they can be
+    // shown a useful message and sign out), but no workspace access.
+    if (!isActive) {
+      if (isAdminPage || isMemberPage) {
+        const url = request.nextUrl.clone();
+        url.pathname = '/auth';
+        url.search = '?inactive=1';
+        return NextResponse.redirect(url);
+      }
+      if (isAuthPage) {
+        if (isInviteAcceptance || request.nextUrl.searchParams.get('inactive') === '1') {
+          return supabaseResponse;
+        }
+        const url = request.nextUrl.clone();
+        url.pathname = '/auth';
+        url.search = '?inactive=1';
+        return NextResponse.redirect(url);
+      }
+    }
+
+    // A redeemed setup link must not become a passwordless staff session.
+    // Keep the person on the one-time password page until it is completed.
+    if (passwordSetupPending && !isInviteAcceptance && (isAuthPage || isAdminPage || isMemberPage)) {
+      const url = request.nextUrl.clone();
+      url.pathname = '/auth/accept-invite';
+      url.search = '';
+      return NextResponse.redirect(url);
+    }
 
     if (isAuthPage) {
+      // Invite acceptance must remain reachable with the temporary invited
+      // session: that is where the person sets their first password.
+      if (isInviteAcceptance) return supabaseResponse;
+
       // Don't let logged-in users see the auth page
       const url = request.nextUrl.clone();
-      if (isSaccoAdmin) {
-        url.pathname = '/admin';
-      } else {
-        url.pathname = '/member';
-      }
+      url.pathname = landingPathForRole(role);
       return NextResponse.redirect(url);
     }
 
     if (isAdminPage || isMemberPage) {
-      // Protect /admin routes, must be strictly admin
-      if (isAdminPage && !isSaccoAdmin) {
+      // Every staff role may enter /admin; individual APIs enforce what the
+      // role may read or do inside it.
+      if (isAdminPage && !isStaff) {
         const url = request.nextUrl.clone();
         url.pathname = isMember ? '/member' : '/auth';
         return NextResponse.redirect(url);
       }
 
-      // Protect /member routes, must be strictly member
-      if (isMemberPage && isSaccoAdmin && !isMember) {
+      // Staff do not also have a member workspace.
+      if (isMemberPage && isStaff) {
         const url = request.nextUrl.clone();
         url.pathname = '/admin';
         return NextResponse.redirect(url);

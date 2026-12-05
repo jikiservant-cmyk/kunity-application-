@@ -31,6 +31,7 @@ const APP = `http://127.0.0.1:${APP_PORT}`;
 const WEBHOOK_SECRET = 'test-najiki-webhook-secret';
 const ORG = 'bbbbbbb1-0000-4000-8000-000000000001';
 const MEMBER_PHONE = '0772123456';
+const SAVINGS_MEMBERSHIP_ID = 'ccccccc1-0000-4000-8000-000000000001';
 
 const results = [];
 const failedNames = [];
@@ -141,7 +142,10 @@ function startStub() {
       }
       if (path === '/api/payments' && method === 'POST') {
         const body = JSON.parse(await readBody(req) || '{}');
-        const reference = `SACCO-DEP-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+        // NaJiki issues its own reference. Do not mimic Kunity's legacy
+        // SACCO-DEP placeholder prefix: the status route deliberately refuses
+        // to ask NaJiki about references it never issued.
+        const reference = `NAJIKI-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
         return json(res, 200, { reference, status: 'pending', id: reference });
       }
       const gwMatch = path.match(/^\/api\/payments\/([^/]+)$/);
@@ -180,6 +184,9 @@ function startStub() {
         return json(res, 200, {
           message: is_success ? 'Success recorded. Journal entries created.' : 'Payment failed, updated status',
           payment_request_id: row.id,
+          // The production RPC returns the net credited amount; deposit SMS
+          // intentionally refuses to guess it when the field is absent.
+          net_amount: Number(row.amount || 5000) - Number(row.fee || 0),
         });
       }
       if (path === '/rest/v1/rpc/debit_sms_wallet' && method === 'POST') {
@@ -289,6 +296,7 @@ async function main() {
   stub.db = {
     'kunity.organizations': [{ id: ORG, name: 'Browser Replay Sacco', code: 'BRS', is_active: true, join_code: 'BRS2026TEST' }],
     'kunity.members': [],
+    'kunity.member_savings': [],
     'kunity.payment_requests': [],
     'public.tenants': [{ id: ORG, application_id: 'app-brs', code: 'brow-sac' }],
     'public.wallets': [{ id: 'wallet-brs', tenant_id: ORG, balance: 100000, sms_rate: 50 }],
@@ -319,6 +327,21 @@ async function main() {
     // embedded resource the webhook's deposit-SMS query selects
     members: undefined,
   });
+  // Deposits now require the member's selected savings plan. The route checks
+  // this against the member, tenant and active linked account before calling
+  // the provider, so the old payload stopped at DEPOSIT_PLAN_NOT_SENT.
+  stub.db['kunity.member_savings'].push({
+    id: SAVINGS_MEMBERSHIP_ID,
+    organization_id: ORG,
+    member_id: userId,
+    account_id: 'savings-account-1',
+    status: 'active',
+    deleted_at: null,
+    accounts: {
+      id: 'savings-account-1', organization_id: ORG, member_id: userId,
+      is_active: true, deleted_at: null,
+    },
+  });
   // payment_requests rows carry the embedded member for the SMS lookup:
   const memberEmbed = { first_name: 'Browser', phone: MEMBER_PHONE };
 
@@ -341,6 +364,7 @@ async function main() {
         body: JSON.stringify({
           amount: 5000, currency: 'UGX', memberId: userId, organizationId: ORG,
           phoneNumber: MEMBER_PHONE, paymentTypeCode: 'deposit',
+          savingsMembershipId: SAVINGS_MEMBERSHIP_ID,
         }),
         signal: AbortSignal.timeout(60_000),
       });

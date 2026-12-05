@@ -119,6 +119,9 @@ export interface DepositReconcileDeps {
    * Injectable so the behaviour can be tested without the network.
    */
   fetchStatus?: (reference: string, tenantCode: string) => Promise<ProviderDepositState>;
+  /** Member receipt sender. Injectable so reconciliation tests can prove which
+   * settled payment types actually produce a notification. */
+  notifySettled?: (db: any, result: any, reference: string) => Promise<void>;
 }
 
 /**
@@ -529,15 +532,19 @@ export async function reconcilePendingDeposits(
 
       // A recovery may race the webhook; send the same receipt it would have.
       //
-      // Only a real deposit sends a receipt. Production holds two pending
-      // account_activation rows (oldest 2026-07-04) and four BUY_SMS rows; the
-      // RPC settles activations by activating the member's card, and a "deposit
-      // settled" receipt for one would be wrong.
-      const isDeposit = ['deposit', 'savings'].includes(String(row.payment_type ?? '').toLowerCase());
-      if (isDeposit) {
+      // notifySettledPayment selects the correct template per payment type:
+      // deposit, account activation, or allocated loan repayment. An earlier
+      // version restricted this to deposits because that function used to send
+      // a generic "deposit settled" message for every type. Keep BUY_SMS out:
+      // it is an admin wallet top-up, not a member receipt.
+      const paymentType = String(row.payment_type ?? '').toLowerCase();
+      const shouldNotify = ['deposit', 'savings', 'account_activation', 'loan_repayment'].includes(paymentType);
+      if (shouldNotify) {
         try {
-          const { notifySettledPayment } = await import('../money-notifications');
-          await notifySettledPayment(db as any, data, reference);
+          const notifySettled = deps.notifySettled ?? (
+            await import('../money-notifications')
+          ).notifySettledPayment;
+          await notifySettled(db as any, data, reference);
         } catch (error: any) {
           console.warn(
             `[deposit-reconcile] receipt notification failed for ${reference}: ${error?.message ?? error}`
@@ -545,7 +552,7 @@ export async function reconcilePendingDeposits(
         }
       } else {
         console.log(
-          `[deposit-reconcile] settled a ${row.payment_type} row (${reference}); no deposit receipt sent`
+          `[deposit-reconcile] settled a ${row.payment_type} row (${reference}); no member receipt sent`
         );
       }
 

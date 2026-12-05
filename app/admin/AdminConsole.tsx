@@ -10,6 +10,10 @@ import ProductsSettings from './ProductsSettings';
 import WithdrawalSettings from './WithdrawalSettings';
 import AdminOverview, { type AdminConsoleTab } from './AdminOverview';
 import AdminSmsWorkspace, { type AdminSmsRecipientType } from './AdminSmsWorkspace';
+import AccountSecuritySettings from './AccountSecuritySettings';
+import StaffSettings from './StaffSettings';
+import { AdminBadge, AdminButton, AdminPageHeader, AdminPanel, adminUiStyles as ui } from './AdminUi';
+import { hasAdminPermission, type AdminPermission } from '@/lib/admin-roles';
 import styles from './AdminConsole.module.css';
 import { 
   Building2, Users, CreditCard, Send, Shield, RefreshCw, LogOut, 
@@ -25,29 +29,6 @@ import {
   smsAmountBounds,
   smsTopupForAmount,
 } from '@/lib/sms-bundles';
-
-/* ── Admin workspace palette ──────────────────────────────────── */
-const T = {
-  cDeep:   "#1D4ED8",
-  cRich:   "#2563EB",
-  cMid:    "#1677FF",
-  gold:    "#D97706",
-  goldLt:  "#FEF3C7",
-  green:   "#12A779",
-  greenLt: "#86EFAC",
-  red:     "#EF4444",
-  redLt:   "#FEE2E2",
-  blue:    "#1677FF",
-  blueLt:  "#EDF4FF",
-  bg:      "#F3F5F9",
-  card:    "#FFFFFF",
-  cardWarm:"#F8FAFD",
-  text:    "#182235",
-  sub:     "#68758A",
-  ghost:   "#98A3B5",
-  border:  "#E5EAF2",
-  borderDark: "#DCE5F2"
-};
 
 const UGX = (n: number | string) => `UGX ${Number(n || 0).toLocaleString("en-UG")}`;
 
@@ -274,11 +255,18 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
   // Fetch Admin Data from Tenant-Scoped API
   useEffect(() => {
-    if (activeTab === 'tenant' && orgId) {
+    if (
+      activeTab === 'tenant' &&
+      orgId &&
+      hasAdminPermission(
+        typeof adminProfile?.role === 'string' ? adminProfile.role : null,
+        'settings:manage'
+      )
+    ) {
       queueMicrotask(() => loadJoinCode('get'));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, orgId]);
+  }, [activeTab, orgId, adminProfile?.role]);
 
   const fetchAdminData = async () => {
     try {
@@ -678,11 +666,34 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
   const adminDisplayName = adminProfile?.full_name || sessionUser?.email?.split('@')[0] || 'Admin Officer';
   const adminInitials = adminDisplayName.split(/\s+/).slice(0, 2).map((part: string) => part[0]).join('').toUpperCase() || 'AD';
+  const currentRole = typeof adminProfile?.role === 'string' ? adminProfile.role : null;
+  const can = (permission: AdminPermission) => hasAdminPermission(currentRole, permission);
+  const visibleNavItems = ADMIN_NAV_ITEMS.filter((item) => {
+    if (item.key === 'overview' || item.key === 'members' || item.key === 'tenant') return can('console:view');
+    if (item.key === 'approvals') return can('members:manage');
+    if (item.key === 'loans') return can('loans:review') || can('loans:disburse');
+    if (item.key === 'books') return can('reports:export');
+    if (item.key === 'sms') return can('sms:manage');
+    return false;
+  });
   const activeNavItem = ADMIN_NAV_ITEMS.find((item) => item.key === activeTab) || ADMIN_NAV_ITEMS[0];
 
+  useEffect(() => {
+    if (!adminProfile) return;
+    if (!visibleNavItems.some((item) => item.key === activeTab)) {
+      setActiveTab('overview');
+      if (window.location.pathname !== '/admin') router.replace('/admin');
+    }
+    // visibleNavItems is derived from the authoritative profile role.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adminProfile, activeTab]);
+
   const navigateAdmin = (tab: AdminConsoleTab) => {
-    const destination = ADMIN_NAV_ITEMS.find((item) => item.key === tab);
-    if (!destination) return;
+    const destination = visibleNavItems.find((item) => item.key === tab);
+    if (!destination) {
+      setToastMessage({ type: 'error', text: 'Your staff role does not have access to that workspace.' });
+      return;
+    }
     setActiveTab(tab);
     if (window.location.pathname !== destination.href) router.push(destination.href);
   };
@@ -711,15 +722,15 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
   if (loading) {
     return (
-      <div style={{ minHeight: '100vh', backgroundColor: T.bg, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
-        <div style={{ width: 54, height: 54, borderRadius: 20, background: `linear-gradient(135deg, ${T.cDeep} 0%, ${T.cMid} 100%)`, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: `0 8px 24px ${T.cMid}40` }}>
-          <Building2 size={28} color="white" />
+      <div style={{ minHeight: '100vh', backgroundColor: '#f3f5f9', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 14, fontFamily: 'var(--font-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' }}>
+        <div style={{ width: 42, height: 42, borderRadius: 11, background: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 6px 16px rgba(37,99,235,0.2)' }}>
+          <Building2 size={21} color="white" strokeWidth={2} />
         </div>
         <div style={{ textAlign: 'center' }}>
-          <p style={{ fontFamily: 'var(--font-display), sans-serif', fontWeight: 800, fontSize: 18, color: T.text, margin: 0 }}>
-            Loading Sacco Console...
+          <p style={{ fontWeight: 730, fontSize: 16, letterSpacing: '-0.025em', color: '#172338', margin: 0 }}>
+            Loading SACCO Console…
           </p>
-          <p style={{ fontSize: 12, color: T.sub, marginTop: 4 }}>Securing tenant-isolated ledgers & permissions</p>
+          <p style={{ fontSize: 11, color: '#748197', marginTop: 5 }}>Securing tenant-isolated ledgers & permissions</p>
         </div>
       </div>
     );
@@ -735,7 +746,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         </div>
         <div className={styles.navLabel}>WORKSPACE</div>
         <nav className={styles.nav}>
-          {ADMIN_NAV_ITEMS.map((item) => renderAdminNavItem(item))}
+          {visibleNavItems.map((item) => renderAdminNavItem(item))}
         </nav>
         <div className={styles.sidebarOrg} title={`${saccoName} · ${tenantCode}`}>
           <span className={styles.orgMark}><Building2 size={15} /></span>
@@ -804,20 +815,14 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
         </header>
 
         <nav className={styles.mobileNav} aria-label="Admin workspace navigation">
-          {ADMIN_NAV_ITEMS.map((item) => renderAdminNavItem(item, true))}
+          {visibleNavItems.map((item) => renderAdminNavItem(item, true))}
         </nav>
 
         <main className={`${styles.pageContent} ${activeTab === 'sms' ? styles.pageContentSms : ''}`}>
         {/* Toast Alert */}
         {toastMessage && (
-          <div style={{
-            marginBottom: 20,
-            backgroundColor: toastMessage.type === 'success' ? '#1C1917' : '#B91C1C',
-            color: 'white', padding: '14px 22px', borderRadius: 16,
-            boxShadow: '0 12px 36px rgba(0,0,0,0.25)', display: 'flex', alignItems: 'center', gap: 10,
-            fontSize: 14, fontWeight: 700
-          }}>
-            {toastMessage.type === 'success' ? <CheckCircle2 size={18} color={T.greenLt} /> : <AlertCircle size={18} color="white" />}
+          <div className={`${ui.toast} ${toastMessage.type === 'error' ? ui.toastError : ''}`} role="status">
+            {toastMessage.type === 'success' ? <CheckCircle2 size={17} color="#86EFAC" /> : <AlertCircle size={17} color="white" />}
             <span>{toastMessage.text}</span>
           </div>
         )}
@@ -840,6 +845,7 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
             hideBalances={hideBalances}
             onToggleBalances={() => setHideBalances((current) => !current)}
             onNavigate={navigateAdmin}
+            canAccessTab={(tab) => visibleNavItems.some((item) => item.key === tab)}
           />
         )}
 
@@ -847,186 +853,89 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
             TAB 2: DEDICATED MEMBER APPROVALS WORKFLOW
         ─────────────────────────────────────────────────────────── */}
         {activeTab === 'approvals' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-            
-            {/* Header Banner */}
-            <div style={{
-              background: `linear-gradient(135deg, ${T.cDeep} 0%, ${T.cRich} 100%)`,
-              borderRadius: 24,
-              padding: '28px 26px',
-              color: 'white',
-              boxShadow: `0 8px 28px ${T.cDeep}20`,
-              display: 'flex',
-              flexWrap: 'wrap',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 16
-            }}>
-              <div>
-                <span style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 800, color: T.goldLt }}>
-                  Cooperative Governance & Compliance
-                </span>
-                <h2 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 24, fontWeight: 900, margin: '6px 0 0', color: 'white' }}>
-                  New Members Awaiting Activation
-                </h2>
-                <p style={{ fontSize: 13, color: 'rgba(255,255,255,0.8)', marginTop: 4, margin: 0, maxWidth: 540 }}>
-New members become active automatically when they pay the activation fee. Decline blocks an applicant, so a later payment will not activate them.
-                </p>
-              </div>
-
-              <div style={{
-                backgroundColor: 'rgba(255,255,255,0.15)',
-                backdropFilter: 'blur(8px)',
-                borderRadius: 18,
-                padding: '14px 20px',
-                textAlign: 'center',
-                border: '1px solid rgba(255,255,255,0.2)'
-              }}>
-                <div style={{ fontSize: 11, textTransform: 'uppercase', fontWeight: 700, color: 'rgba(255,255,255,0.8)' }}>
-                  Awaiting Review
-                </div>
-                <div style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 28, fontWeight: 900, color: 'white', marginTop: 2 }}>
-                  {pendingMembersList.length}
+          <div className={ui.page}>
+            <AdminPageHeader
+              eyebrow="Cooperative Governance & Compliance"
+              title="New Members Awaiting Activation"
+              description="New members become active automatically when they pay the activation fee. Decline blocks an applicant, so a later payment will not activate them."
+            >
+              <div className={ui.statCard}>
+                <span className={ui.statIcon}><UserCheck size={19} strokeWidth={1.8} /></span>
+                <div className={ui.statCopy}>
+                  <span className={ui.statLabel}>Awaiting review</span>
+                  <strong className={ui.statValue}>{pendingMembersList.length}</strong>
+                  <span className={ui.statHint}>Membership applications</span>
                 </div>
               </div>
-            </div>
+            </AdminPageHeader>
 
-            {/* Pending Applications List */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className={ui.stack}>
               {pendingMembersList.length > 0 ? (
                 pendingMembersList.map((member) => (
-                  <div
-                    key={member.id}
-                    style={{
-                      backgroundColor: T.card,
-                      borderRadius: 22,
-                      padding: 24,
-                      border: `1.5px solid ${T.border}`,
-                      boxShadow: '0 4px 20px rgba(44,26,17,0.02)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 18
-                    }}
-                  >
-                    {/* Header Row */}
-                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 14 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                        <div style={{
-                          width: 48, height: 48, borderRadius: 16,
-                          background: `linear-gradient(135deg, ${T.cMid} 0%, ${T.gold} 100%)`,
-                          color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                          fontWeight: 900, fontSize: 18, fontFamily: 'var(--font-display), sans-serif'
-                        }}>
-                          {member.first_name?.charAt(0) || 'M'}
+                  <section key={member.id} className={ui.panel}>
+                    <div className={ui.panelHeader} style={{ borderBottom: 'none', paddingBottom: 12 }}>
+                      <span className={ui.avatar} style={{ width: 42, height: 42 }}>
+                        {member.first_name?.charAt(0) || 'M'}
+                      </span>
+                      <div className={ui.panelHeading}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <h2>{member.first_name} {member.last_name}</h2>
+                          <AdminBadge tone="info">Pending Approval</AdminBadge>
                         </div>
-                        <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                            <h3 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 900, color: T.text, margin: 0 }}>
-                              {member.first_name} {member.last_name}
-                            </h3>
-                            <span style={{
-                              fontSize: 10, fontWeight: 800, textTransform: 'uppercase',
-                              padding: '2px 8px', borderRadius: 99,
-                              backgroundColor: 'rgba(22,119,255,0.12)', color: T.cMid
-                            }}>
-                              Pending Approval
-                            </span>
-                          </div>
-                          <div style={{ fontSize: 12, color: T.sub, marginTop: 2 }}>
-                            Application submitted: {new Date(member.created_at || "2026-01-01").toLocaleDateString()} &bull; Member ID: {member.id.substring(0, 8)}
-                          </div>
-                        </div>
+                        <p>
+                          Application submitted: {new Date(member.created_at || "2026-01-01").toLocaleDateString()} · Member ID: {member.id.substring(0, 8)}
+                        </p>
                       </div>
-
-                      {/* Action Buttons */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        <button
-                          onClick={() => setSelectedMemberModal(member)}
-                          style={{
-                            padding: '9px 16px', borderRadius: 12,
-                            backgroundColor: '#FAF9F6', border: `1px solid ${T.border}`,
-                            color: T.text, fontWeight: 700, fontSize: 13, cursor: 'pointer'
-                          }}
-                        >
+                      <div className={ui.panelHeaderAction}>
+                        <AdminButton variant="secondary" size="small" onClick={() => setSelectedMemberModal(member)}>
                           View Full Dossier
-                        </button>
-                        <button
+                        </AdminButton>
+                        <AdminButton
+                          variant="danger"
+                          size="small"
                           onClick={() => handleMemberAction(member.id, 'reject')}
                           disabled={processingMemberId === member.id}
-                          style={{
-                            padding: '9px 16px', borderRadius: 12,
-                            backgroundColor: T.redLt, border: `1px solid ${T.red}25`,
-                            color: T.red, fontWeight: 800, fontSize: 13, cursor: 'pointer'
-                          }}
                         >
                           Decline
-                        </button>
+                        </AdminButton>
                       </div>
                     </div>
-
-                    {/* Member Details Breakdown Pill Grid */}
-                    <div style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                      gap: 12,
-                      backgroundColor: T.cardWarm,
-                      padding: '14px 18px',
-                      borderRadius: 16,
-                      border: `1px solid ${T.border}`
-                    }}>
-                      <div>
-                        <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Phone Contact</span>
-                        <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>
-                          {member.phone || 'Not provided'}
+                    <div style={{ padding: '0 22px 20px' }}>
+                      <div className={ui.detailGrid}>
+                        <div className={ui.detailItem}>
+                          <span className={ui.detailLabel}>Phone Contact</span>
+                          <div className={ui.detailValue}>{member.phone || 'Not provided'}</div>
                         </div>
-                      </div>
-                      <div>
-                        <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Email Address</span>
-                        <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>
-                          {member.email || 'N/A'}
+                        <div className={ui.detailItem}>
+                          <span className={ui.detailLabel}>Email Address</span>
+                          <div className={ui.detailValue}>{member.email || 'N/A'}</div>
                         </div>
-                      </div>
-                      <div>
-                        <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>National ID (NIN)</span>
-                        <div style={{ fontSize: 13, fontWeight: 800, color: member.national_id ? T.text : T.cMid, marginTop: 2 }}>
-                          {member.national_id || 'Verification required'}
+                        <div className={ui.detailItem}>
+                          <span className={ui.detailLabel}>National ID (NIN)</span>
+                          <div className={ui.detailValue}>{member.national_id || 'Verification required'}</div>
                         </div>
-                      </div>
-                      <div>
-                        <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Next of Kin</span>
-                        <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>
-                          {member.next_of_kin_name || 'None listed'} {member.next_of_kin_phone ? `(${member.next_of_kin_phone})` : ''}
+                        <div className={ui.detailItem}>
+                          <span className={ui.detailLabel}>Next of Kin</span>
+                          <div className={ui.detailValue}>
+                            {member.next_of_kin_name || 'None listed'} {member.next_of_kin_phone ? `(${member.next_of_kin_phone})` : ''}
+                          </div>
                         </div>
                       </div>
                     </div>
-
-                  </div>
+                  </section>
                 ))
               ) : (
-                <div style={{
-                  backgroundColor: T.card,
-                  borderRadius: 24,
-                  padding: 48,
-                  textAlign: 'center',
-                  border: `1px solid ${T.border}`,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: 14
-                }}>
-                  <div style={{ width: 56, height: 56, borderRadius: 20, backgroundColor: 'rgba(61,153,112,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <CheckCircle2 size={32} color={T.green} />
+                <section className={ui.panel}>
+                  <div className={ui.emptyState}>
+                    <div className={ui.emptyIcon}><CheckCircle2 size={25} /></div>
+                    <h3>Member Queue is Clear</h3>
+                    <p>
+                      All applicants for <strong>{saccoName}</strong> have been reviewed. When new members sign up, they will appear here.
+                    </p>
                   </div>
-                  <h3 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 800, color: T.text, margin: 0 }}>
-                    Member Queue is Clear
-                  </h3>
-                  <p style={{ fontSize: 13, color: T.sub, margin: 0, maxWidth: 420 }}>
-                    All applicants for <strong>{saccoName}</strong> have been reviewed. When new members sign up, they will appear here.
-                  </p>
-                </div>
+                </section>
               )}
             </div>
-
           </div>
         )}
 
@@ -1034,175 +943,144 @@ New members become active automatically when they pay the activation fee. Declin
             TAB 3: MEMBER DIRECTORY (FULL ROSTER & STATUS TOGGLE)
         ─────────────────────────────────────────────────────────── */}
         {activeTab === 'members' && (
-          <div style={{ backgroundColor: T.card, borderRadius: 24, border: `1px solid ${T.border}`, overflow: 'hidden', boxShadow: '0 4px 20px rgba(44,26,17,0.02)' }}>
-            
-            {/* Header & Controls */}
-            <div style={{ padding: '24px 26px', borderBottom: `1px solid ${T.border}`, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
-              <div>
-                <h3 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 900, color: T.text, margin: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <Users size={22} color={T.cMid} />
-                  <span>Member Directory ({members.length})</span>
-                </h3>
-                <p style={{ fontSize: 12, color: T.sub, marginTop: 4, margin: 0 }}>
-                  Active cooperative members and account balances scoped to {saccoName}
-                </p>
+          <div className={ui.page}>
+            <AdminPageHeader
+              eyebrow="Membership"
+              title="Member Directory"
+              description={`Active cooperative members and account balances scoped to ${saccoName}.`}
+            >
+              <div className={ui.statCard}>
+                <span className={ui.statIcon}><Users size={19} strokeWidth={1.8} /></span>
+                <div className={ui.statCopy}>
+                  <span className={ui.statLabel}>Total members</span>
+                  <strong className={ui.statValue}>{members.length}</strong>
+                  <span className={ui.statHint}>{filteredMembers.length} in current view</span>
+                </div>
+              </div>
+            </AdminPageHeader>
+
+            <section className={ui.panel}>
+              <div className={ui.panelHeader}>
+                <span className={ui.panelIcon}><Users size={19} strokeWidth={1.8} /></span>
+                <div className={ui.panelHeading}>
+                  <div className={ui.panelEyebrow}>Member records</div>
+                  <h2>All members ({members.length})</h2>
+                  <p>Search the register, filter by status, or open a member dossier.</p>
+                </div>
+                <div className={ui.panelHeaderAction}>
+                  <div className={ui.segmented} role="group" aria-label="Filter members by status">
+                    {[
+                      { id: 'all', label: 'All' },
+                      { id: 'active', label: 'Active' },
+                      { id: 'pending', label: 'Pending' },
+                      { id: 'suspended', label: 'Suspended' },
+                    ].map((filter) => (
+                      <button
+                        key={filter.id}
+                        type="button"
+                        onClick={() => setMemberStatusFilter(filter.id as any)}
+                        className={`${ui.segment} ${memberStatusFilter === filter.id ? ui.segmentActive : ''}`}
+                        aria-pressed={memberStatusFilter === filter.id}
+                      >
+                        {filter.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className={ui.searchField}>
+                    <Search size={15} aria-hidden="true" />
+                    <input
+                      type="text"
+                      className={ui.input}
+                      aria-label="Search the member register"
+                      placeholder="Search by name, phone, or NIN..."
+                      value={searchMemberQuery}
+                      onChange={(e) => setSearchMemberQuery(e.target.value)}
+                    />
+                  </div>
+                </div>
               </div>
 
-              {/* Filters & Search */}
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
-                
-                {/* Status Filter Buttons */}
-                <div style={{ display: 'flex', backgroundColor: '#FAF9F6', borderRadius: 12, padding: 3, border: `1px solid ${T.border}` }}>
-                  {[
-                    { id: 'all', label: 'All' },
-                    { id: 'active', label: 'Active' },
-                    { id: 'pending', label: 'Pending' },
-                    { id: 'suspended', label: 'Suspended' },
-                  ].map((filter) => (
-                    <button
-                      key={filter.id}
-                      onClick={() => setMemberStatusFilter(filter.id as any)}
-                      style={{
-                        padding: '6px 12px', borderRadius: 9,
-                        backgroundColor: memberStatusFilter === filter.id ? 'white' : 'transparent',
-                        border: 'none', fontSize: 12, fontWeight: memberStatusFilter === filter.id ? 800 : 600,
-                        color: memberStatusFilter === filter.id ? T.cDeep : T.sub, cursor: 'pointer',
-                        boxShadow: memberStatusFilter === filter.id ? '0 1px 3px rgba(0,0,0,0.06)' : 'none'
-                      }}
-                    >
-                      {filter.label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Search Input */}
-                <div style={{ position: 'relative', minWidth: 240 }}>
-                  <Search size={16} color={T.ghost} style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)' }} />
-                  <input
-                    type="text"
-                    placeholder="Search by name, phone, or NIN..."
-                    value={searchMemberQuery}
-                    onChange={(e) => setSearchMemberQuery(e.target.value)}
-                    style={{
-                      width: '100%', padding: '10px 14px 10px 40px', borderRadius: 12,
-                      border: `1px solid ${T.border}`, backgroundColor: T.cardWarm,
-                      fontSize: 13, color: T.text, outline: 'none'
-                    }}
-                  />
-                </div>
-
-              </div>
-            </div>
-
-            {/* Members Table */}
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
-                <thead>
-                  <tr style={{ backgroundColor: '#FAF9F6', borderBottom: `1px solid ${T.border}`, color: T.sub, fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    <th style={{ padding: '14px 20px', fontWeight: 800 }}>Member</th>
-                    <th style={{ padding: '14px 16px', fontWeight: 800 }}>Contact</th>
-                    <th style={{ padding: '14px 16px', fontWeight: 800 }}>Status</th>
-                    <th style={{ padding: '14px 16px', fontWeight: 800 }}>Savings Balance</th>
-                    <th style={{ padding: '14px 20px', fontWeight: 800, textAlign: 'right' }}>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredMembers.length > 0 ? (
-                    filteredMembers.map((m, idx) => {
-                      const balance = m.accounts?.reduce((sum: number, a: any) => sum + parseFloat(a.cached_balance || '0'), 0) || 0;
-                      const isPending = m.status === 'pending' || m.status === 'pending_approval' || !m.status;
-                      const isActive = m.status === 'active';
-
-                      return (
-                        <tr key={m.id} style={{ borderBottom: `1px solid ${T.border}`, backgroundColor: idx % 2 === 0 ? 'white' : T.cardWarm }}>
-                          <td style={{ padding: '16px 20px' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                              <div style={{
-                                width: 38, height: 38, borderRadius: 12,
-                                backgroundColor: idx % 2 === 0 ? '#EFEBE4' : '#E8E1D5',
-                                color: T.cDeep, display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                fontWeight: 800, fontSize: 13
-                              }}>
-                                {m.first_name?.charAt(0) || 'M'}
-                              </div>
-                              <div>
-                                <div style={{ fontWeight: 800, color: T.text, fontSize: 14 }}>
-                                  {m.first_name} {m.last_name}
-                                </div>
-                                <div style={{ fontSize: 11, color: T.sub }}>
-                                  ID: {m.id.substring(0, 8)}
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-                          <td style={{ padding: '16px 16px' }}>
-                            <div style={{ color: T.text, fontWeight: 600 }}>{m.phone || 'No phone'}</div>
-                            <div style={{ fontSize: 11, color: T.sub }}>{m.email || 'No email'}</div>
-                          </td>
-                          <td style={{ padding: '16px 16px' }}>
-                            <span style={{
-                              display: 'inline-flex', alignItems: 'center', gap: 5,
-                              fontSize: 11, fontWeight: 800, padding: '3px 9px', borderRadius: 99,
-                              backgroundColor: isActive ? `${T.green}15` : isPending ? 'rgba(22,119,255,0.15)' : `${T.red}15`,
-                              color: isActive ? T.green : isPending ? T.cMid : T.red
-                            }}>
-                              <span style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: isActive ? T.green : isPending ? T.cMid : T.red }} />
-                              {isActive ? 'Active' : isPending ? 'Pending Approval' : 'Suspended'}
-                            </span>
-                          </td>
-                          <td style={{ padding: '16px 16px' }}>
-                            <div style={{ fontWeight: 900, color: T.text, fontSize: 14 }}>
-                              {UGX(balance)}
-                            </div>
-                            <div style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase' }}>
-                              {m.accounts?.length || 0} Account{m.accounts?.length !== 1 ? 's' : ''}
-                            </div>
-                          </td>
-                          <td style={{ padding: '16px 20px', textAlign: 'right' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
-                              <button
-                                onClick={() => setSelectedMemberModal(m)}
-                                title="View Member Dossier"
-                                style={{
-                                  padding: '6px 10px', borderRadius: 8,
-                                  backgroundColor: 'white', border: `1px solid ${T.border}`,
-                                  fontSize: 12, fontWeight: 700, color: T.sub, cursor: 'pointer'
-                                }}
-                              >
-                                Dossier
-                              </button>
-
-
-                              {isActive && (
-                                <button
-                                  onClick={() => handleMemberAction(m.id, 'suspend')}
-                                  disabled={processingMemberId === m.id}
-                                  style={{
-                                    padding: '6px 10px', borderRadius: 8,
-                                    backgroundColor: 'white', border: `1px solid ${T.border}`,
-                                    fontSize: 12, fontWeight: 700, color: T.red, cursor: 'pointer'
-                                  }}
-                                >
-                                  Suspend
-                                </button>
-                              )}
-
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  ) : (
+              <div className={ui.tableWrap}>
+                <table className={ui.table}>
+                  <thead>
                     <tr>
-                      <td colSpan={5} style={{ padding: 48, textAlign: 'center', color: T.ghost }}>
-                        No members found matching your filter criteria.
-                      </td>
+                      <th>Member</th>
+                      <th>Contact</th>
+                      <th>Status</th>
+                      <th>Savings Balance</th>
+                      <th style={{ textAlign: 'right' }}>{can('members:manage') ? 'Actions' : 'View'}</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {filteredMembers.length > 0 ? (
+                      filteredMembers.map((m) => {
+                        const balance = m.accounts?.reduce((sum: number, a: any) => sum + parseFloat(a.cached_balance || '0'), 0) || 0;
+                        const isPending = m.status === 'pending' || m.status === 'pending_approval' || !m.status;
+                        const isActive = m.status === 'active';
+                        const tone = isActive ? 'success' : isPending ? 'info' : 'danger';
 
+                        return (
+                          <tr key={m.id}>
+                            <td>
+                              <div className={ui.personCell}>
+                                <span className={ui.avatar}>{m.first_name?.charAt(0) || 'M'}</span>
+                                <div>
+                                  <div className={ui.personName}>{m.first_name} {m.last_name}</div>
+                                  <div className={ui.personMeta}>ID: {m.id.substring(0, 8)}</div>
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <div className={ui.cellStrong}>{m.phone || 'No phone'}</div>
+                              <div className={ui.personMeta}>{m.email || 'No email'}</div>
+                            </td>
+                            <td>
+                              <AdminBadge tone={tone} dot>
+                                {isActive ? 'Active' : isPending ? 'Pending Approval' : 'Suspended'}
+                              </AdminBadge>
+                            </td>
+                            <td>
+                              <div className={ui.cellStrong}>{UGX(balance)}</div>
+                              <div className={ui.personMeta}>
+                                {m.accounts?.length || 0} Account{m.accounts?.length !== 1 ? 's' : ''}
+                              </div>
+                            </td>
+                            <td style={{ textAlign: 'right' }}>
+                              <div className={ui.formActions} style={{ justifyContent: 'flex-end' }}>
+                                <AdminButton
+                                  variant="secondary"
+                                  size="small"
+                                  onClick={() => setSelectedMemberModal(m)}
+                                  title="View Member Dossier"
+                                >
+                                  Dossier
+                                </AdminButton>
+                                {isActive && can('members:manage') && (
+                                  <AdminButton
+                                    variant="danger"
+                                    size="small"
+                                    onClick={() => handleMemberAction(m.id, 'suspend')}
+                                    disabled={processingMemberId === m.id}
+                                  >
+                                    Suspend
+                                  </AdminButton>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    ) : (
+                      <tr>
+                        <td colSpan={5} style={{ padding: 42, textAlign: 'center', color: '#98a3b5' }}>
+                          No members found matching your filter criteria.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
         )}
 
@@ -1210,97 +1088,103 @@ New members become active automatically when they pay the activation fee. Declin
             TAB 4: PENDING LOAN UNDERWRITING
         ─────────────────────────────────────────────────────────── */}
         {activeTab === 'loans' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-            
-            <div style={{
-              backgroundColor: T.card, borderRadius: 24, padding: '24px 26px',
-              border: `1px solid ${T.border}`, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 14
-            }}>
-              <div>
-                <h3 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 900, color: T.text, margin: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <CreditCard size={22} color={T.cMid} />
-                  <span>Loan applications</span>
-                </h3>
-                <p style={{ fontSize: 12, color: T.sub, marginTop: 4, margin: 0 }}>
-                  Review applications first. Approved loans are disbursed in a separate step.
-                </p>
+          <div className={ui.page}>
+            <AdminPageHeader
+              eyebrow="Credit operations"
+              title="Loan applications"
+              description="Review applications first. Approved loans are disbursed in a separate step, preserving maker-checker separation."
+            >
+              <div className={ui.statCard}>
+                <span className={ui.statIcon}><CreditCard size={19} strokeWidth={1.8} /></span>
+                <div className={ui.statCopy}>
+                  <span className={ui.statLabel}>Action queue</span>
+                  <strong className={ui.statValue}>{pendingLoans.length + allLoans.filter((l: any) => l.status === 'approved').length}</strong>
+                  <span className={ui.statHint}>{pendingLoans.length} pending · {allLoans.filter((l: any) => l.status === 'approved').length} approved</span>
+                </div>
               </div>
-              <span style={{ fontSize: 12, fontWeight: 800, color: T.blue, backgroundColor: T.blueLt, padding: '4px 12px', borderRadius: 99 }}>
-                {pendingLoans.length} pending · {allLoans.filter((l: any) => l.status === 'approved').length} approved
-              </span>
-            </div>
+            </AdminPageHeader>
 
             {(pendingLoans.length > 0 || allLoans.some((l: any) => l.status === 'approved')) ? (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 18 }}>
+              <div className={ui.grid} style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>
                 {[...pendingLoans, ...allLoans.filter((l: any) => l.status === 'approved')].map((loan) => (
-                  <div key={loan.id} style={{
-                    backgroundColor: T.card, borderRadius: 22, padding: 22,
-                    border: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 16
-                  }}>
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                  <section key={loan.id} className={ui.panel} style={{ display: 'flex', flexDirection: 'column' }}>
+                    <div className={ui.panelBody} style={{ display: 'flex', flex: 1, flexDirection: 'column', gap: 15 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
                         <div>
-                          <h4 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 17, fontWeight: 800, color: T.text, margin: 0 }}>
+                          <h3 className={ui.sectionTitle} style={{ fontSize: 15 }}>
                             {loan.members?.first_name} {loan.members?.last_name}
-                          </h4>
-                          <span style={{ fontSize: 11, color: T.sub }}>Phone: {loan.members?.phone || 'N/A'}</span>
+                          </h3>
+                          <div className={ui.personMeta} style={{ marginTop: 4 }}>Phone: {loan.members?.phone || 'N/A'}</div>
                         </div>
-                        <span style={{ fontSize: 10, fontWeight: 800, padding: '3px 8px', borderRadius: 6, backgroundColor: 'rgba(22,119,255,0.1)', color: T.cMid }}>
+                        <AdminBadge tone={loan.status === 'approved' ? 'success' : 'info'}>
                           {loan.status === 'approved' ? 'Approved · not disbursed' : 'Pending review'}
-                        </span>
+                        </AdminBadge>
                       </div>
 
-                      <div style={{ backgroundColor: T.cardWarm, borderRadius: 16, padding: '14px 16px', border: `1px solid ${T.border}`, marginTop: 14 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-                          <span style={{ fontSize: 11, color: T.sub, textTransform: 'uppercase', fontWeight: 700 }}>Requested Principal</span>
-                          <strong style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, color: T.cDeep, fontWeight: 900 }}>
+                      <div className={ui.detailGrid} style={{ display: 'block' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 12 }}>
+                          <span className={ui.detailLabel} style={{ marginBottom: 0 }}>Requested Principal</span>
+                          <strong style={{ color: '#172338', fontSize: 18, fontWeight: 760, letterSpacing: '-0.03em' }}>
                             {UGX(loan.principal)}
                           </strong>
                         </div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: T.sub, marginTop: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, color: '#748197', fontSize: 11, marginTop: 10 }}>
                           <span>Duration: {loan.term_months != null && Number(loan.term_months) > 0 ? `${loan.term_months} months` : 'Not set'}</span>
                           <span>Interest: {loan.interest_rate != null ? `${loan.interest_rate}%` : 'Not set'}</span>
                         </div>
                       </div>
+
+                      {(loan.term_months == null || Number(loan.term_months) <= 0) && (
+                        <p role="alert" className={`${ui.notice} ${ui.noticeDanger}`} style={{ margin: 0 }}>
+                          This application has no repayment term. It cannot be disbursed until its terms are reviewed and corrected through an authorized process. Changing the product does not change this application.
+                        </p>
+                      )}
+
+                      <div style={{ marginTop: 'auto' }}>
+                        {loan.status === 'pending' ? (
+                          can('loans:review') ? (
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 9, paddingTop: 14, borderTop: '1px solid #edf0f5' }}>
+                              <AdminButton type="button" variant="danger" onClick={() => handleLoanAction(loan.id, 'rejected', loan.member_id, parseFloat(loan.principal))} disabled={processingLoanId === loan.id}>Decline</AdminButton>
+                              <AdminButton type="button" variant="success" onClick={() => handleLoanAction(loan.id, 'approved', loan.member_id, parseFloat(loan.principal))} disabled={processingLoanId === loan.id || loan.term_months == null || Number(loan.term_months) <= 0}>{processingLoanId === loan.id ? 'Processing…' : 'Approve'}</AdminButton>
+                            </div>
+                          ) : (
+                            <p style={{ margin: 0, paddingTop: 14, borderTop: '1px solid #edf0f5', color: '#748197', fontSize: 11 }}>
+                              Awaiting review by a loan officer.
+                            </p>
+                          )
+                        ) : can('loans:disburse') ? (
+                          confirmDisburseId === loan.id ? (
+                            <div role="group" aria-label="Confirm loan disbursement" className={ui.notice} style={{ color: '#202d42', background: '#f8fafd', borderColor: '#e5eaf2' }}>
+                              <div className={ui.section} style={{ gap: 10 }}>
+                                <p style={{ margin: 0, fontSize: 12, lineHeight: 1.55 }}>Credit {UGX(loan.principal)} to this member’s account? This moves money.</p>
+                                <div className={ui.formActions}>
+                                  <AdminButton type="button" variant="success" size="small" disabled={processingLoanId === loan.id} onClick={() => handleLoanAction(loan.id, 'disbursed', loan.member_id, parseFloat(loan.principal))}>{processingLoanId === loan.id ? 'Disbursing…' : 'Confirm disbursement'}</AdminButton>
+                                  <AdminButton type="button" variant="secondary" size="small" disabled={processingLoanId === loan.id} onClick={() => setConfirmDisburseId(null)}>Cancel</AdminButton>
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <AdminButton type="button" variant="success" disabled={processingLoanId === loan.id || loan.term_months == null || Number(loan.term_months) <= 0} onClick={() => setConfirmDisburseId(loan.id)} style={{ width: '100%' }}>Disburse to member account</AdminButton>
+                          )
+                        ) : (
+                          <p style={{ margin: 0, paddingTop: 14, borderTop: '1px solid #edf0f5', color: '#748197', fontSize: 11 }}>
+                            Approved · awaiting cashier disbursement.
+                          </p>
+                        )}
+                      </div>
                     </div>
-
-                    {(loan.term_months == null || Number(loan.term_months) <= 0) && (
-                      <p role="alert" style={{ margin: 0, fontSize: 12, lineHeight: 1.5, color: T.red }}>
-                        This application has no repayment term. It cannot be disbursed until its terms are reviewed and corrected through an authorized process. Changing the product does not change this application.
-                      </p>
-                    )}
-                    {loan.status === 'pending' ? (
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, paddingTop: 10, borderTop: `1px solid ${T.border}` }}>
-                        <button type="button" onClick={() => handleLoanAction(loan.id, 'rejected', loan.member_id, parseFloat(loan.principal))} disabled={processingLoanId === loan.id} style={{ padding: 10, borderRadius: 12, background: '#FAF9F6', border: `1px solid ${T.border}`, color: T.red, fontWeight: 800, cursor: 'pointer' }}>Decline</button>
-                        <button type="button" onClick={() => handleLoanAction(loan.id, 'approved', loan.member_id, parseFloat(loan.principal))} disabled={processingLoanId === loan.id || loan.term_months == null || Number(loan.term_months) <= 0} style={{ padding: 10, borderRadius: 12, background: T.green, border: 'none', color: 'white', fontWeight: 800, cursor: 'pointer' }}>{processingLoanId === loan.id ? 'Processing…' : 'Approve'}</button>
-                      </div>
-                    ) : confirmDisburseId === loan.id ? (
-                      <div role="group" aria-label="Confirm loan disbursement" style={{ padding: 14, borderRadius: 12, background: T.cardWarm, border: `1px solid ${T.border}` }}>
-                        <p style={{ margin: '0 0 12px', color: T.text, fontSize: 13, lineHeight: 1.5 }}>Credit {UGX(loan.principal)} to this member’s account? This moves money.</p>
-                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                          <button type="button" disabled={processingLoanId === loan.id} onClick={() => handleLoanAction(loan.id, 'disbursed', loan.member_id, parseFloat(loan.principal))} style={{ padding: '10px 14px', borderRadius: 10, border: 0, background: T.green, color: 'white', fontWeight: 800, cursor: 'pointer' }}>{processingLoanId === loan.id ? 'Disbursing…' : 'Confirm disbursement'}</button>
-                          <button type="button" disabled={processingLoanId === loan.id} onClick={() => setConfirmDisburseId(null)} style={{ padding: '10px 14px', borderRadius: 10, border: `1px solid ${T.border}`, background: 'white', color: T.text, fontWeight: 800, cursor: 'pointer' }}>Cancel</button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button type="button" disabled={processingLoanId === loan.id || loan.term_months == null || Number(loan.term_months) <= 0} onClick={() => setConfirmDisburseId(loan.id)} style={{ padding: 10, borderRadius: 12, background: T.green, border: 'none', color: 'white', fontWeight: 800, cursor: 'pointer' }}>Disburse to member account</button>
-                    )}
-
-                  </div>
+                  </section>
                 ))}
               </div>
             ) : (
-              <div style={{ backgroundColor: T.card, borderRadius: 24, padding: 48, textAlign: 'center', border: `1px solid ${T.border}` }}>
-                <CheckCircle2 size={36} color={T.green} style={{ margin: '0 auto 12px' }} />
-                <h4 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 18, fontWeight: 800, color: T.text, margin: 0 }}>
-                  No loans awaiting action
-                </h4>
-                <p style={{ fontSize: 13, color: T.sub, marginTop: 4, margin: 0 }}>
-                  There are no applications to review or approved loans awaiting disbursement.
-                </p>
-              </div>
+              <section className={ui.panel}>
+                <div className={ui.emptyState}>
+                  <div className={ui.emptyIcon}><CheckCircle2 size={25} /></div>
+                  <h3>No loans awaiting action</h3>
+                  <p>There are no applications to review or approved loans awaiting disbursement.</p>
+                </div>
+              </section>
             )}
-
           </div>
         )}
 
@@ -1311,100 +1195,48 @@ New members become active automatically when they pay the activation fee. Declin
             TAB: SACCO BOOKS — dedicated full-page document downloads
         ───────────────────────────────────────────────────────────── */}
         {activeTab === 'books' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-
-            {/* Header Banner */}
-            <div style={{
-              background: `linear-gradient(135deg, ${T.cDeep} 0%, ${T.cRich} 100%)`,
-              borderRadius: 24,
-              padding: '28px 26px',
-              color: 'white',
-              boxShadow: `0 8px 28px ${T.cDeep}20`,
-              display: 'flex',
-              flexWrap: 'wrap',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 16
-            }}>
-              <div>
-                <span style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 800, color: T.goldLt }}>
-                  Records &amp; Compliance
-                </span>
-                <h2 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 24, fontWeight: 900, margin: '6px 0 0', color: 'white' }}>
-                  SACCO Books
-                </h2>
-                <p style={{ fontSize: 13, color: 'rgba(255,255,255,0.8)', marginTop: 4, margin: 0, maxWidth: 540 }}>
-                  Full exports of this SACCO&apos;s records as CSV for Excel or Google Sheets — ledgers, deposits, members, loans, savings and the SMS log.
-                </p>
-              </div>
-              <div style={{
-                backgroundColor: 'rgba(255,255,255,0.15)',
-                backdropFilter: 'blur(8px)',
-                borderRadius: 18,
-                padding: '14px 20px',
-                textAlign: 'center',
-                border: '1px solid rgba(255,255,255,0.2)'
-              }}>
-                <div style={{ fontSize: 11, textTransform: 'uppercase', fontWeight: 700, color: 'rgba(255,255,255,0.8)' }}>
-                  Available Books
-                </div>
-                <div style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 28, fontWeight: 900, color: 'white', marginTop: 2 }}>
-                  {BOOK_REPORTS.length}
+          <div className={ui.page}>
+            <AdminPageHeader
+              eyebrow="Records & Compliance"
+              title="SACCO Books"
+              description="Full exports of this SACCO's records as CSV for Excel or Google Sheets — ledgers, deposits, members, loans, savings and the SMS log."
+            >
+              <div className={ui.statCard}>
+                <span className={ui.statIcon}><FileSpreadsheet size={19} strokeWidth={1.8} /></span>
+                <div className={ui.statCopy}>
+                  <span className={ui.statLabel}>Available books</span>
+                  <strong className={ui.statValue}>{BOOK_REPORTS.length}</strong>
+                  <span className={ui.statHint}>Audit-logged CSV exports</span>
                 </div>
               </div>
-            </div>
+            </AdminPageHeader>
 
-            {/* Report cards */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280, 1fr))', gap: 16 }}>
+            <div className={ui.grid}>
               {BOOK_REPORTS.map(({ key, label, description, Icon }) => (
-                <div key={key} style={{
-                  background: T.card,
-                  borderRadius: 20,
-                  padding: '20px 20px 18px',
-                  boxShadow: '0 4px 24px rgba(5,7,26,0.06), 0 1px 4px rgba(5,7,26,0.04)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 12
-                }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                    <div style={{
-                      width: 42, height: 42, borderRadius: 13, flexShrink: 0,
-                      background: T.blueLt,
-                      display: 'flex', alignItems: 'center', justifyContent: 'center'
-                    }}>
-                      <Icon size={20} color={T.cRich} />
-                    </div>
-                    <h3 style={{ fontSize: 16, fontWeight: 800, margin: 0, color: T.text }}>
-                      {label}
-                    </h3>
+                <section key={key} className={ui.recordCard}>
+                  <div className={ui.recordCardTop}>
+                    <span className={ui.iconTile} style={{ width: 40, height: 40 }}>
+                      <Icon size={19} strokeWidth={1.8} />
+                    </span>
+                    <h3>{label}</h3>
                   </div>
-                  <p style={{ fontSize: 13, color: T.sub, lineHeight: 1.55, margin: 0, flex: 1 }}>
-                    {description}
-                  </p>
-                  <button
+                  <p style={{ flex: 1 }}>{description}</p>
+                  <AdminButton
                     type="button"
                     onClick={() => downloadReport(key)}
                     disabled={exportingReport !== null}
-                    style={{
-                      display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8,
-                      width: '100%', padding: '11px 14px', borderRadius: 12,
-                      background: exportingReport === key ? T.blueLt : T.cRich,
-                      color: exportingReport === key ? T.cRich : 'white',
-                      fontWeight: 700, fontSize: 13,
-                      border: 'none',
-                      cursor: exportingReport !== null ? 'wait' : 'pointer'
-                    }}
+                    style={{ width: '100%' }}
                   >
                     {exportingReport === key
-                      ? <Loader2 size={15} style={{ animation: 'kunitySmsSpin 1s linear infinite' }} />
-                      : <Download size={15} />}
+                      ? <Loader2 size={14} style={{ animation: 'kunitySmsSpin 1s linear infinite' }} />
+                      : <Download size={14} />}
                     {exportingReport === key ? 'Preparing…' : 'Download CSV'}
-                  </button>
-                </div>
+                  </AdminButton>
+                </section>
               ))}
             </div>
 
-            <p style={{ fontSize: 12, color: T.sub, textAlign: 'center', margin: 0 }}>
+            <p className={ui.help} style={{ textAlign: 'center', margin: 0 }}>
               CSV opens directly in Excel and Google Sheets · every download is audit-logged
             </p>
           </div>
@@ -1436,75 +1268,103 @@ New members become active automatically when they pay the activation fee. Declin
             TAB 6: TENANT CONFIGURATION & MEMBER JOIN
         ─────────────────────────────────────────────────────────── */}
         {activeTab === 'tenant' && (
-          <div style={{ backgroundColor: T.card, borderRadius: 24, padding: 32, border: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 24 }}>
-            <div>
-              <h3 style={{ fontFamily: 'var(--font-display), sans-serif', fontSize: 20, fontWeight: 900, color: T.text, margin: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Shield size={24} color={T.cMid} />
-                <span>Tenant Isolation & Cooperative Settings</span>
-              </h3>
-              <p style={{ fontSize: 13, color: T.sub, marginTop: 4, margin: 0 }}>
-                Technical identifiers, database schema partitioning, and the member join link.
-              </p>
-            </div>
-
-            <ProductsSettings orgId={orgId} onToast={setToastMessage} />
-
-            <WithdrawalSettings orgId={orgId} onToast={setToastMessage} />
-
-            <div style={{ backgroundColor: T.cardWarm, borderRadius: 16, padding: '20px 24px', border: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div>
-                <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 800 }}>Member Join Link</span>
-                <p style={{ fontSize: 13, color: T.sub, margin: '4px 0 0' }}>
-                  Send this link to members. Anyone who signs up with it joins your SACCO and waits for your approval.
-                  Regenerating it stops the old link from working. Members already registered are not affected.
-                </p>
-              </div>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-                <code style={{ flex: 1, minWidth: 240, padding: '10px 14px', borderRadius: 12, background: '#fff', border: `1px solid ${T.border}`, fontSize: 13, color: T.text, wordBreak: 'break-all' }}>
-                  {joinLink || (joinCodeBusy ? 'Loading…' : 'Not available')}
-                </code>
-                <button onClick={copyJoinLink} disabled={!joinLink || joinCodeBusy} style={{ padding: '10px 16px', borderRadius: 12, border: 'none', background: T.cMid, color: '#fff', fontWeight: 800, cursor: joinLink ? 'pointer' : 'not-allowed', opacity: joinLink ? 1 : 0.5 }}>
-                  Copy link
-                </button>
-                <button type="button" onClick={() => setConfirmJoinRotation(true)} disabled={!joinLink || joinCodeBusy || confirmJoinRotation} style={{ padding: '10px 16px', borderRadius: 12, border: `1px solid ${T.border}`, background: '#fff', color: T.text, fontWeight: 800, cursor: joinLink ? 'pointer' : 'not-allowed' }}>
-                  Regenerate
-                </button>
-              </div>
-              {confirmJoinRotation && (
-                <div role="group" aria-labelledby="rotate-join-link-title" style={{ padding: '16px', borderRadius: 14, background: '#fff7ed', border: '1px solid #fed7aa' }}>
-                  <strong id="rotate-join-link-title" style={{ color: T.text, fontSize: 14 }}>Create a new join link?</strong>
-                  <p style={{ color: T.sub, fontSize: 13, lineHeight: 1.5, margin: '5px 0 12px' }}>The current link will stop working immediately. Members already registered won’t be affected.</p>
-                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                    <button type="button" disabled={joinCodeBusy} onClick={() => { setConfirmJoinRotation(false); void loadJoinCode('regenerate'); }} style={{ padding: '10px 16px', border: 0, borderRadius: 10, background: T.cMid, color: '#fff', fontWeight: 800, cursor: 'pointer' }}>Yes, create new link</button>
-                    <button type="button" onClick={() => setConfirmJoinRotation(false)} style={{ padding: '10px 16px', border: `1px solid ${T.border}`, borderRadius: 10, background: '#fff', color: T.text, fontWeight: 800, cursor: 'pointer' }}>Keep current link</button>
-                  </div>
+          <div className={ui.page}>
+            <AdminPageHeader
+              eyebrow="Workspace administration"
+              title={can('settings:manage') ? 'Tenant Isolation & Cooperative Settings' : 'Account & Team Settings'}
+              description={can('settings:manage')
+                ? 'Account security, staff roles, product configuration, withdrawal controls, and the member join link.'
+                : 'Manage your sign-in credentials and review your staff access.'}
+            >
+              <div className={ui.statCard}>
+                <span className={ui.statIcon}><Shield size={19} strokeWidth={1.8} /></span>
+                <div className={ui.statCopy}>
+                  <span className={ui.statLabel}>Active tenant</span>
+                  <strong className={ui.statValue} style={{ fontSize: 15, letterSpacing: '-0.02em', overflowWrap: 'anywhere' }}>{saccoName}</strong>
+                  <span className={ui.statHint}>{tenantCode}</span>
                 </div>
+              </div>
+            </AdminPageHeader>
+
+            <div className={ui.stack}>
+              <AccountSecuritySettings
+                email={adminProfile?.email || sessionUser?.email || ''}
+                onToast={setToastMessage}
+              />
+
+              {can('staff:manage') && (
+                <StaffSettings
+                  orgId={orgId}
+                  currentUserId={adminProfile?.id || sessionUser?.id || ''}
+                  onToast={setToastMessage}
+                />
               )}
-              {joinCode && <span style={{ fontSize: 11, color: T.ghost }}>Join code: {joinCode}</span>}
+
+              {can('settings:manage') && (<>
+                <ProductsSettings orgId={orgId} onToast={setToastMessage} />
+
+                <WithdrawalSettings orgId={orgId} onToast={setToastMessage} />
+
+                <AdminPanel
+                  eyebrow="Membership growth"
+                  title="Member Join Link"
+                  description="Send this link to members. Anyone who signs up with it joins your SACCO and waits for your approval. Regenerating it stops the old link from working. Members already registered are not affected."
+                  icon={ExternalLink}
+                >
+                  <div className={ui.section}>
+                    <div className={ui.toolbar}>
+                      <code className={ui.linkValue}>
+                        {joinLink || (joinCodeBusy ? 'Loading…' : 'Not available')}
+                      </code>
+                      <AdminButton onClick={copyJoinLink} disabled={!joinLink || joinCodeBusy}>
+                        Copy link
+                      </AdminButton>
+                      <AdminButton type="button" variant="secondary" onClick={() => setConfirmJoinRotation(true)} disabled={!joinLink || joinCodeBusy || confirmJoinRotation}>
+                        Regenerate
+                      </AdminButton>
+                    </div>
+                    {confirmJoinRotation && (
+                      <div role="group" aria-labelledby="rotate-join-link-title" className={ui.notice}>
+                        <div className={ui.section} style={{ gap: 9 }}>
+                          <strong id="rotate-join-link-title" style={{ color: '#202d42', fontSize: 12 }}>Create a new join link?</strong>
+                          <p style={{ margin: 0 }}>The current link will stop working immediately. Members already registered won’t be affected.</p>
+                          <div className={ui.formActions}>
+                            <AdminButton type="button" size="small" disabled={joinCodeBusy} onClick={() => { setConfirmJoinRotation(false); void loadJoinCode('regenerate'); }}>Yes, create new link</AdminButton>
+                            <AdminButton type="button" size="small" variant="secondary" onClick={() => setConfirmJoinRotation(false)}>Keep current link</AdminButton>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {joinCode && <span className={ui.help}>Join code: {joinCode}</span>}
+                  </div>
+                </AdminPanel>
+
+                <AdminPanel
+                  eyebrow="Tenant isolation"
+                  title="Cooperative identifiers"
+                  description="These read-only identifiers scope this workspace and its database records."
+                  icon={Building2}
+                >
+                  <div className={ui.detailGrid}>
+                    <div className={ui.detailItem}>
+                      <span className={ui.detailLabel}>Tenant Name</span>
+                      <div className={ui.detailValue} style={{ fontSize: 14 }}>{saccoName}</div>
+                      <span className={ui.help}>Organization ID: {orgId}</span>
+                    </div>
+                    <div className={ui.detailItem}>
+                      <span className={ui.detailLabel}>Tenant Code</span>
+                      <div className={ui.detailValue} style={{ fontSize: 14 }}>{tenantCode}</div>
+                      <span className={ui.help}>Scoped database prefix</span>
+                    </div>
+                    <div className={ui.detailItem}>
+                      <span className={ui.detailLabel}>Currency Standard</span>
+                      <div className={ui.detailValue} style={{ fontSize: 14 }}>UGX (Ugandan Shillings)</div>
+                      <span className={ui.help} style={{ color: '#12a779' }}>Mobile money integrated</span>
+                    </div>
+                  </div>
+                </AdminPanel>
+              </>)}
             </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 18 }}>
-              
-              <div style={{ backgroundColor: T.cardWarm, borderRadius: 16, padding: '16px 20px', border: `1px solid ${T.border}` }}>
-                <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 800 }}>Tenant Name</span>
-                <div style={{ fontSize: 16, fontWeight: 900, color: T.text, marginTop: 4 }}>{saccoName}</div>
-                <span style={{ fontSize: 11, color: T.sub, marginTop: 2 }}>Organization ID: {orgId}</span>
-              </div>
-
-              <div style={{ backgroundColor: T.cardWarm, borderRadius: 16, padding: '16px 20px', border: `1px solid ${T.border}` }}>
-                <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 800 }}>Tenant Code</span>
-                <div style={{ fontSize: 16, fontWeight: 900, color: T.cDeep, marginTop: 4 }}>{tenantCode}</div>
-                <span style={{ fontSize: 11, color: T.sub, marginTop: 2 }}>Scoped database prefix</span>
-              </div>
-
-              <div style={{ backgroundColor: T.cardWarm, borderRadius: 16, padding: '16px 20px', border: `1px solid ${T.border}` }}>
-                <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 800 }}>Currency Standard</span>
-                <div style={{ fontSize: 16, fontWeight: 900, color: T.text, marginTop: 4 }}>UGX (Ugandan Shillings)</div>
-                <span style={{ fontSize: 11, color: T.green, marginTop: 2 }}>Mobile money integrated</span>
-              </div>
-
-            </div>
-
           </div>
         )}
 
@@ -1512,110 +1372,71 @@ New members become active automatically when they pay the activation fee. Declin
           MODAL: MEMBER FULL DOSSIER
       ───────────────────────────────────────────────────────────── */}
       {selectedMemberModal && (
-        <div style={{
-          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-          backgroundColor: 'rgba(28,25,23,0.75)', backdropFilter: 'blur(6px)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          zIndex: 100, padding: 16
-        }}>
-          <div style={{
-            backgroundColor: 'white', borderRadius: 28, width: '100%', maxWidth: 520,
-            boxShadow: '0 24px 60px rgba(0,0,0,0.3)', overflow: 'hidden', border: `1px solid ${T.border}`
-          }}>
-            {/* Modal Header */}
-            <div style={{
-              background: `linear-gradient(135deg, ${T.cDeep} 0%, ${T.cRich} 100%)`,
-              padding: '24px 28px', color: 'white', display: 'flex', justifyContent: 'space-between', alignItems: 'center'
-            }}>
+        <div className={ui.modalScrim}>
+          <div className={ui.modal} role="dialog" aria-modal="true" aria-labelledby="member-dossier-title">
+            <div className={ui.modalHeader}>
               <div>
-                <span style={{ fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 800, color: T.goldLt }}>
+                <div className={ui.eyebrow}>
+                  <span className={ui.eyebrowDot} aria-hidden="true" />
                   Member Compliance Dossier
-                </span>
-                <h3 style={{ fontWeight: 900, fontSize: 20, margin: '4px 0 0', color: 'white' }}>
-                  {selectedMemberModal.first_name} {selectedMemberModal.last_name}
-                </h3>
+                </div>
+                <h3 id="member-dossier-title">{selectedMemberModal.first_name} {selectedMemberModal.last_name}</h3>
               </div>
-              <button
-                onClick={() => setSelectedMemberModal(null)}
-                style={{
-                  width: 32, height: 32, borderRadius: '50%', backgroundColor: 'rgba(255,255,255,0.2)',
-                  border: 'none', color: 'white', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800
-                }}
-              >
-                ✕
-              </button>
+              <AdminButton variant="secondary" size="small" onClick={() => setSelectedMemberModal(null)} aria-label="Close member dossier">
+                Close
+              </AdminButton>
             </div>
 
-            {/* Modal Body */}
-            <div style={{ padding: 28, display: 'flex', flexDirection: 'column', gap: 18 }}>
-              
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-                <div style={{ backgroundColor: T.cardWarm, borderRadius: 14, padding: 14, border: `1px solid ${T.border}` }}>
-                  <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Phone</span>
-                  <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>{selectedMemberModal.phone || 'N/A'}</div>
+            <div className={ui.modalBody}>
+              <div className={ui.detailGrid}>
+                <div className={ui.detailItem}>
+                  <span className={ui.detailLabel}>Phone</span>
+                  <div className={ui.detailValue}>{selectedMemberModal.phone || 'N/A'}</div>
                 </div>
-                <div style={{ backgroundColor: T.cardWarm, borderRadius: 14, padding: 14, border: `1px solid ${T.border}` }}>
-                  <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Email</span>
-                  <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>{selectedMemberModal.email || 'N/A'}</div>
+                <div className={ui.detailItem}>
+                  <span className={ui.detailLabel}>Email</span>
+                  <div className={ui.detailValue}>{selectedMemberModal.email || 'N/A'}</div>
                 </div>
-                <div style={{ backgroundColor: T.cardWarm, borderRadius: 14, padding: 14, border: `1px solid ${T.border}` }}>
-                  <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>National ID (NIN)</span>
-                  <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>{selectedMemberModal.national_id || 'Not specified'}</div>
+                <div className={ui.detailItem}>
+                  <span className={ui.detailLabel}>National ID (NIN)</span>
+                  <div className={ui.detailValue}>{selectedMemberModal.national_id || 'Not specified'}</div>
                 </div>
-                <div style={{ backgroundColor: T.cardWarm, borderRadius: 14, padding: 14, border: `1px solid ${T.border}` }}>
-                  <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Date of Birth</span>
-                  <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>{selectedMemberModal.date_of_birth || 'N/A'}</div>
+                <div className={ui.detailItem}>
+                  <span className={ui.detailLabel}>Date of Birth</span>
+                  <div className={ui.detailValue}>{selectedMemberModal.date_of_birth || 'N/A'}</div>
                 </div>
               </div>
 
-              <div style={{ backgroundColor: T.cardWarm, borderRadius: 14, padding: 14, border: `1px solid ${T.border}` }}>
-                <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Next of Kin</span>
-                <div style={{ fontSize: 13, fontWeight: 800, color: T.text, marginTop: 2 }}>
+              <div className={ui.detailGrid} style={{ display: 'block' }}>
+                <span className={ui.detailLabel}>Next of Kin</span>
+                <div className={ui.detailValue}>
                   {selectedMemberModal.next_of_kin_name || 'None'} {selectedMemberModal.next_of_kin_phone ? `(${selectedMemberModal.next_of_kin_phone})` : ''}
                 </div>
               </div>
 
-              <div style={{ backgroundColor: '#FAF9F6', borderRadius: 14, padding: 14, border: `1px solid ${T.border}` }}>
-                <span style={{ fontSize: 10, color: T.ghost, textTransform: 'uppercase', fontWeight: 700 }}>Current Status</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                  <span style={{
-                    padding: '3px 10px', borderRadius: 99, fontSize: 11, fontWeight: 800,
-                    backgroundColor: selectedMemberModal.status === 'active' ? `${T.green}20` : 'rgba(22,119,255,0.2)',
-                    color: selectedMemberModal.status === 'active' ? T.green : T.cMid
-                  }}>
+              <div className={ui.detailGrid} style={{ display: 'block' }}>
+                <span className={ui.detailLabel}>Current Status</span>
+                <div style={{ marginTop: 6 }}>
+                  <AdminBadge tone={selectedMemberModal.status === 'active' ? 'success' : 'info'} dot>
                     {selectedMemberModal.status || 'Pending'}
-                  </span>
+                  </AdminBadge>
                 </div>
               </div>
 
-              {/* Action Buttons in Modal */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 8 }}>
-                {selectedMemberModal.status === 'active' && (
-                  <button
+              <div className={ui.modalActions} style={{ marginTop: 2 }}>
+                {selectedMemberModal.status === 'active' && can('members:manage') && (
+                  <AdminButton
+                    variant="danger"
                     onClick={() => handleMemberAction(selectedMemberModal.id, 'suspend')}
                     disabled={processingMemberId === selectedMemberModal.id}
-                    style={{
-                      padding: '12px', borderRadius: 14,
-                      backgroundColor: T.redLt, color: T.red,
-                      border: `1px solid ${T.red}25`, fontWeight: 800, fontSize: 13, cursor: 'pointer'
-                    }}
                   >
                     Suspend Member
-                  </button>
+                  </AdminButton>
                 )}
-
-                <button
-                  onClick={() => setSelectedMemberModal(null)}
-                  style={{
-                    padding: '12px', borderRadius: 14,
-                    backgroundColor: '#FAF9F6', border: `1px solid ${T.border}`,
-                    color: T.text, fontWeight: 700, fontSize: 13, cursor: 'pointer'
-                  }}
-                >
+                <AdminButton variant="secondary" onClick={() => setSelectedMemberModal(null)}>
                   Close Dossier
-                </button>
+                </AdminButton>
               </div>
-
             </div>
           </div>
         </div>

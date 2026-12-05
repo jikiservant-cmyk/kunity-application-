@@ -1,7 +1,9 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { Wallet } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
+import { AdminBadge, AdminButton, AdminPanel, adminUiStyles as ui } from './AdminUi';
 
 // Admin Settings > Withdrawals
 //
@@ -16,23 +18,7 @@ import { supabase } from '@/lib/supabase';
 // everything to the admin's own SACCO. The SQL that enforces these values is
 // kunity.member_withdraw_atomic (file 06 of live-2026-11-30).
 
-const C = {
-  text: '#1C1917', sub: '#78716C', ghost: '#A8A29E', border: '#F0E8DF',
-  card: '#FFFFFF', cardWarm: '#FCFAEE', cMid: '#F97316', cDeep: '#7C2D12',
-  green: '#3D9970', red: '#EF4444', redLt: '#FEE2E2', greenLt: '#DCFCE7',
-  amberLt: '#FEF3C7', amber: '#B45309',
-};
-
 type Toast = { type: 'success' | 'error'; text: string };
-
-const inputStyle: React.CSSProperties = {
-  width: '100%', padding: '10px 12px', borderRadius: 12, border: `1px solid ${C.border}`,
-  fontSize: 14, background: '#F9FAFB', outline: 'none', boxSizing: 'border-box',
-};
-const labelStyle: React.CSSProperties = {
-  fontSize: 11, color: C.sub, fontWeight: 700, marginBottom: 4, display: 'block',
-};
-const helpStyle: React.CSSProperties = { fontSize: 11, color: C.ghost, marginTop: 4 };
 
 const money = (n: number) =>
   n.toLocaleString('en-UG', { maximumFractionDigits: 0 });
@@ -137,47 +123,28 @@ export default function WithdrawalSettings({
   };
 
   return (
-    <div style={{
-      backgroundColor: C.card, borderRadius: 16, padding: '20px 24px',
-      border: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: 18,
-    }}>
-      {/* ---------------- header ---------------- */}
-      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
-        <div>
-          <h4 style={{ margin: 0, fontSize: 16, fontWeight: 900, color: C.text }}>
-            Member Withdrawals
-          </h4>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: C.sub, maxWidth: 560 }}>
-            Turn member withdrawals on or off for this SACCO, and set the maximum a member
-            may take out. These limits are enforced by the database on every withdrawal.
-          </p>
-        </div>
-        <span style={{
-          fontSize: 11, fontWeight: 800, padding: '4px 10px', borderRadius: 999,
-          background: enabled ? C.greenLt : C.redLt,
-          color: enabled ? C.green : C.red,
-          whiteSpace: 'nowrap',
-        }}>
-          {enabled ? 'Withdrawals ON' : 'Withdrawals OFF'}
-        </span>
-      </div>
-
+    <AdminPanel
+      eyebrow="Member access"
+      title="Member Withdrawals"
+      description="Turn member withdrawals on or off for this SACCO, and set the maximum a member may take out. These limits are enforced by the database on every withdrawal."
+      icon={Wallet}
+      action={<AdminBadge tone={enabled ? 'success' : 'danger'} dot>{enabled ? 'Withdrawals ON' : 'Withdrawals OFF'}</AdminBadge>}
+    >
       {loading ? (
-        <span style={{ fontSize: 13, color: C.sub }}>Loading…</span>
+        <span className={ui.sectionDescription}>Loading…</span>
       ) : (
-        <>
-          {/* ---------------- master switch ---------------- */}
-          <div style={{
-            borderRadius: 14, padding: '16px 18px',
-            border: `1px solid ${enabled ? C.border : C.amberLt}`,
-            background: enabled ? C.cardWarm : C.amberLt,
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap',
-          }}>
-            <div style={{ maxWidth: 460 }}>
-              <span style={{ fontSize: 13, fontWeight: 900, color: C.text, display: 'block' }}>
+        <div className={ui.section}>
+          <div
+            className={ui.notice}
+            style={enabled
+              ? { color: '#17815f', background: '#eefaf5', borderColor: '#d8f1e5', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }
+              : { alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
+          >
+            <div style={{ maxWidth: 480 }}>
+              <strong style={{ display: 'block', color: '#202d42', fontSize: 12 }}>
                 {enabled ? 'Members can withdraw' : 'Members cannot withdraw'}
-              </span>
-              <span style={{ fontSize: 12, color: C.sub, display: 'block', marginTop: 2 }}>
+              </strong>
+              <span style={{ display: 'block', marginTop: 3, color: '#748197', fontSize: 11, lineHeight: 1.55 }}>
                 {!configured
                   ? 'This SACCO has never set this up, so withdrawals are off. Turn it on to allow them.'
                   : enabled
@@ -186,8 +153,9 @@ export default function WithdrawalSettings({
               </span>
             </div>
 
-            <button
+            <AdminButton
               type="button"
+              variant={enabled ? 'dangerSolid' : 'success'}
               disabled={busy || !orgId}
               onClick={() => {
                 if (enabled) {
@@ -196,135 +164,100 @@ export default function WithdrawalSettings({
                   toggle(true);
                 }
               }}
-              style={{
-                padding: '11px 20px', borderRadius: 12, border: 'none',
-                background: enabled ? C.red : C.green,
-                color: '#fff', fontWeight: 800, fontSize: 13,
-                cursor: busy || !orgId ? 'not-allowed' : 'pointer',
-                opacity: busy || !orgId ? 0.6 : 1,
-                minWidth: 150,
-              }}
+              style={{ minWidth: 150 }}
             >
               {busy ? 'Saving…' : enabled ? 'Turn withdrawals off' : 'Turn withdrawals on'}
-            </button>
+            </AdminButton>
           </div>
 
           {confirmingOff && (
-            <div style={{
-              borderRadius: 14, padding: '14px 18px', border: `1px solid ${C.red}`,
-              background: C.redLt, display: 'flex', flexDirection: 'column', gap: 10,
-            }}>
-              <span style={{ fontSize: 13, fontWeight: 800, color: C.red }}>
-                Disable withdrawals for this SACCO?
-              </span>
-              <span style={{ fontSize: 12, color: C.text }}>
-                Every member withdrawal will be rejected until you turn this back on.
-                No money moves, and no balances or history change.
-              </span>
-              <div style={{ display: 'flex', gap: 10 }}>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => toggle(false)}
-                  style={{
-                    padding: '9px 16px', borderRadius: 10, border: 'none', background: C.red,
-                    color: '#fff', fontWeight: 800, fontSize: 13, cursor: busy ? 'not-allowed' : 'pointer',
-                  }}
-                >
-                  {busy ? 'Saving…' : 'Yes, disable withdrawals'}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setConfirmingOff(false)}
-                  style={{
-                    padding: '9px 16px', borderRadius: 10, border: `1px solid ${C.border}`,
-                    background: '#fff', color: C.text, fontWeight: 800, fontSize: 13, cursor: 'pointer',
-                  }}
-                >
-                  Cancel
-                </button>
+            <div className={`${ui.notice} ${ui.noticeDanger}`} role="alertdialog" aria-labelledby="disable-withdrawals-title">
+              <div className={ui.section} style={{ gap: 9 }}>
+                <strong id="disable-withdrawals-title" style={{ fontSize: 12 }}>Disable withdrawals for this SACCO?</strong>
+                <span style={{ color: '#45536a', fontSize: 11 }}>
+                  Every member withdrawal will be rejected until you turn this back on.
+                  No money moves, and no balances or history change.
+                </span>
+                <div className={ui.formActions}>
+                  <AdminButton type="button" size="small" variant="dangerSolid" disabled={busy} onClick={() => toggle(false)}>
+                    {busy ? 'Saving…' : 'Yes, disable withdrawals'}
+                  </AdminButton>
+                  <AdminButton type="button" size="small" variant="secondary" disabled={busy} onClick={() => setConfirmingOff(false)}>
+                    Cancel
+                  </AdminButton>
+                </div>
               </div>
             </div>
           )}
 
-          {/* ---------------- limits ---------------- */}
-          <form onSubmit={saveLimits} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14 }}>
-              <div>
-                <label style={labelStyle} htmlFor="wd-txn">Maximum per withdrawal (UGX)</label>
+          <form onSubmit={saveLimits} className={ui.section}>
+            <div className={ui.formGrid} style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}>
+              <div className={ui.field}>
+                <label className={ui.label} htmlFor="wd-txn">Maximum per withdrawal (UGX)</label>
                 <input
                   id="wd-txn" type="number" min={1} step="1" inputMode="numeric"
                   value={maxPerTxn} onChange={(e) => setMaxPerTxn(e.target.value)}
-                  style={inputStyle} placeholder="500000"
+                  className={ui.input} placeholder="500000"
                 />
-                <span style={helpStyle}>
+                <span className={ui.help}>
                   {maxPerTxn && Number(maxPerTxn) > 0 ? `A single withdrawal may not exceed ${money(Number(maxPerTxn))} UGX.` : ' '}
                 </span>
               </div>
 
-              <div>
-                <label style={labelStyle} htmlFor="wd-day">Maximum per day (UGX)</label>
+              <div className={ui.field}>
+                <label className={ui.label} htmlFor="wd-day">Maximum per day (UGX)</label>
                 <input
                   id="wd-day" type="number" min={1} step="1" inputMode="numeric"
                   value={maxPerDay} onChange={(e) => setMaxPerDay(e.target.value)}
-                  style={inputStyle} placeholder="2000000"
+                  className={ui.input} placeholder="2000000"
                 />
-                <span style={helpStyle}>
+                <span className={ui.help}>
                   {maxPerDay && Number(maxPerDay) > 0 ? `Across all withdrawals in one day: ${money(Number(maxPerDay))} UGX.` : ' '}
                 </span>
               </div>
 
-              <div>
-                <label style={labelStyle} htmlFor="wd-count">Maximum withdrawals per day</label>
+              <div className={ui.field}>
+                <label className={ui.label} htmlFor="wd-count">Maximum withdrawals per day</label>
                 <input
                   id="wd-count" type="number" min={1} step="1" inputMode="numeric"
                   value={maxPerDayCount} onChange={(e) => setMaxPerDayCount(e.target.value)}
-                  style={inputStyle} placeholder="5"
+                  className={ui.input} placeholder="5"
                 />
-                <span style={helpStyle}>A count limit stops many tiny withdrawals.</span>
+                <span className={ui.help}>A count limit stops many tiny withdrawals.</span>
               </div>
 
-              <div>
-                <label style={labelStyle} htmlFor="wd-tz">Day resets at</label>
+              <div className={ui.field}>
+                <label className={ui.label} htmlFor="wd-tz">Day resets at</label>
                 <input
                   id="wd-tz" type="text" value={timezone}
                   onChange={(e) => setTimezone(e.target.value)}
-                  style={inputStyle} placeholder="Africa/Kampala"
+                  className={ui.input} placeholder="Africa/Kampala"
                 />
-                <span style={helpStyle}>
+                <span className={ui.help}>
                   IANA timezone. The daily limits reset at midnight in this zone.
                 </span>
               </div>
             </div>
 
             {Number(maxPerDay) > 0 && Number(maxPerTxn) > Number(maxPerDay) && (
-              <span style={{ fontSize: 12, color: C.red, fontWeight: 700 }}>
+              <span style={{ fontSize: 11, color: '#b91c1c', fontWeight: 700 }}>
                 The daily limit cannot be lower than the per-withdrawal limit.
               </span>
             )}
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-              <button
-                type="submit"
-                disabled={busy || !orgId}
-                style={{
-                  padding: '10px 18px', borderRadius: 12, border: 'none', background: C.cMid,
-                  color: '#fff', fontWeight: 800, fontSize: 13,
-                  cursor: busy || !orgId ? 'not-allowed' : 'pointer', opacity: busy || !orgId ? 0.6 : 1,
-                }}
-              >
+            <div className={ui.formActions}>
+              <AdminButton type="submit" disabled={busy || !orgId}>
                 {busy ? 'Saving…' : 'Save limits'}
-              </button>
-              <span style={{ fontSize: 11, color: C.ghost }}>
+              </AdminButton>
+              <span className={ui.help}>
                 {enabled
                   ? 'Saving limits does not change whether withdrawals are on.'
                   : 'Limits are saved, but members still cannot withdraw while the switch is off.'}
               </span>
             </div>
           </form>
-        </>
+        </div>
       )}
-    </div>
+    </AdminPanel>
   );
 }
