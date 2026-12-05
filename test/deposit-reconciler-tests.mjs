@@ -65,10 +65,10 @@ function makeDb(rows, rpcAnswer = { success: true, journal_entry_id: 'je-1' }) {
       order: () => builder,
       limit: () => builder,
       update: (patch) => { calls.updates.push({ table, patch, id: filterState.id }); return builder; },
-      // .select('id').maybeSingle() is how the tenant resolver reads org_settings.
+      // The resolver reads public.tenants; give it the authoritative tenant row.
       // It must answer with a tenant, or reconciliation stops before any lookup.
       maybeSingle: () => Promise.resolve({
-        data: table === 'org_settings' ? { value: 'kun-sac' } : null,
+        data: table === 'tenants' ? { code: 'kun-sac', is_active: true } : null,
         error: null,
       }),
       then: (resolve) => resolve({ data: rows, error: null }),
@@ -294,8 +294,8 @@ await check('stale rows are still REPORTED, never silently dropped', async () =>
 });
 
 await check('an unresolvable tenant is reported per row, not swallowed as an empty run', async () => {
-  // The fake returns no org_settings row, so the tenant resolver falls through
-  // and fails. Every candidate must come back as skipped with a reason.
+  // The fake returns no public.tenants row, so the tenant resolver fails.
+  // Every candidate must come back as skipped with a reason.
   const noTenantDb = {
     schema: () => ({
       from: (table) => {

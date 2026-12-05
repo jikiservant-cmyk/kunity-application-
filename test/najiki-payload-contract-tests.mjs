@@ -226,19 +226,20 @@ console.log('\n== 6. the deposit type is not silently an activation fee ==');
     route.includes("'loan_repayment'"));
 }
 
-console.log('\n== 7. tenant resolution never returns a guessed code ==');
+console.log('\n== 7. tenant resolution comes only from public.tenants.code ==');
 {
-  // A tiny stand-in for the supabase client: `schema(s).from(t)` returns the row
-  // we hand it, so the resolution ORDER can be asserted without a database.
+  // A tiny stand-in for the supabase client. It also records every table read so
+  // the test proves the resolver cannot silently fall back to a different code.
+  const reads = [];
   const fakeDb = (rows) => ({
     schema: (sc) => ({
       from: (t) => ({
         select: () => ({
-          eq: (col, val) => ({
-            eq: () => ({
-              maybeSingle: async () => ({ data: rows[`${sc}.${t}`] ?? null }),
-            }),
-            maybeSingle: async () => ({ data: rows[`${sc}.${t}`] ?? null }),
+          eq: () => ({
+            maybeSingle: async () => {
+              reads.push(`${sc}.${t}`);
+              return { data: rows[`${sc}.${t}`] ?? null, error: null };
+            },
           }),
         }),
       }),
@@ -247,41 +248,42 @@ console.log('\n== 7. tenant resolution never returns a guessed code ==');
 
   const ORG = '486ef96a-7073-4d62-8183-1135b55ff072';
 
-  const override = await resolveNajikiTenantCode(
+  // All three values deliberately disagree. NaJiki must receive the tenant
+  // table's code, not the org_settings override or the organization code.
+  const authoritative = await resolveNajikiTenantCode(
     fakeDb({
-      'kunity.org_settings': { value: 'kun-sac' },
-      'public.tenants': { code: 'OTHER', is_active: true },
-    }),
-    ORG
-  );
-  record('org_settings wins over the tenants table',
-    override.ok && override.tenantCode === 'kun-sac' && override.source === 'org_settings',
-    JSON.stringify(override));
-
-  const fromTenants = await resolveNajikiTenantCode(
-    fakeDb({ 'kunity.org_settings': null, 'public.tenants': { code: 'kun-sac', is_active: true } }),
-    ORG
-  );
-  record('public.tenants.code is used when there is no override',
-    fromTenants.ok && fromTenants.tenantCode === 'kun-sac', JSON.stringify(fromTenants));
-
-  // The live reality that broke this: the org code is "k-unity-sac" but the
-  // NaJiki tenant code is "kun-sac". The tenants table must therefore win over
-  // the organization code, or every payment would name a nonexistent tenant.
-  const orgCodeDiffers = await resolveNajikiTenantCode(
-    fakeDb({
-      'kunity.org_settings': null,
+      'kunity.org_settings': { value: 'override-sac' },
       'public.tenants': { code: 'kun-sac', is_active: true },
       'kunity.organizations': { code: 'k-unity-sac', name: 'k-unity sacco' },
     }),
     ORG
   );
-  record('the tenants table beats the organization code when they disagree',
-    orgCodeDiffers.tenantCode === 'kun-sac' && orgCodeDiffers.tenantCode !== 'k-unity-sac',
-    String(orgCodeDiffers.tenantCode));
+  record('public.tenants.code is the authoritative tenant code',
+    authoritative.ok && authoritative.tenantCode === 'kun-sac' && authoritative.source === 'tenants',
+    JSON.stringify(authoritative));
+  record('the resolver reads only public.tenants',
+    reads.length > 0 && reads.every((table) => table === 'public.tenants'), reads.join(','));
+
+  // A row may exist in the old override location while the tenant table is
+  // empty. It must not be used as a fallback.
+  const noTenantButOverride = await resolveNajikiTenantCode(
+    fakeDb({ 'kunity.org_settings': { value: 'kun-sac' } }),
+    ORG
+  );
+  record('org_settings is never a fallback tenant-code source',
+    !noTenantButOverride.ok, JSON.stringify(noTenantButOverride));
+
+  // The live organization code is k-unity-sac; the NaJiki code is kun-sac.
+  // With no tenant row, the organization code must not be sent.
+  const noTenantButOrg = await resolveNajikiTenantCode(
+    fakeDb({ 'kunity.organizations': { code: 'k-unity-sac', name: 'k-unity sacco' } }),
+    ORG
+  );
+  record('organizations.code is never a fallback tenant-code source',
+    !noTenantButOrg.ok, JSON.stringify(noTenantButOrg));
 
   for (const [label, rows] of [
-    ['no mapping at all', {}],
+    ['no tenant row', {}],
     ['blank tenant code', { 'public.tenants': { code: '   ', is_active: true } }],
   ]) {
     const out = await resolveNajikiTenantCode(fakeDb(rows), ORG);

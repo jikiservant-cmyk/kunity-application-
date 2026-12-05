@@ -1,92 +1,66 @@
 // ============================================================================
-// Resolving a Kunity organization to a NaJiki tenantCode.
+// Resolving a Kunity organization to its NaJiki tenant code.
 //
-// WHY THIS IS ITS OWN MODULE
+// NaJiki's `sacco` application requires `tenantCode` on every deposit, payout
+// and status lookup. The authoritative value is `public.tenants.code` on the
+// tenant row whose id is the Kunity organization id (for example `kun-sac`).
 //
-// NaJiki's `sacco` application requires a tenantCode on every deposit AND every
-// payout (TENANT_CREDENTIALS_REQUIRED_APP_CODES in their constants.ts). The
-// code decides which tenant wallet is credited or debited, so getting it wrong
-// is not a cosmetic bug: a deposit lands on the wrong balance sheet, and a
-// withdrawal takes money out of the wrong one.
-//
-// Three sources of confusion, all of which were live bugs:
-//
-//   * Kunity's organization id is a uuid. NaJiki's tenant id is also that uuid,
-//     but the field NaJiki wants is `.code` — the SHORT code.
-//   * Kunity's organization code is "k-unity-sac"; NaJiki's tenant code is
-//     "kun-sac". They are NOT the same string, so the organization code is only
-//     a fallback for installations where they were deliberately aligned.
-//   * A single global env var cannot express this: two SACCOs have two tenants.
-//
-// Order of resolution:
-//   1. kunity.org_settings key 'najiki.tenant_code' for THIS organization.
-//   2. public.tenants.code where id = organization uuid (the authoritative
-//      mapping, and what /api/payments/intent uses).
-//   3. kunity.organizations.code.
-// Nothing is guessed. If none exist, the caller must refuse the payment.
+// There is deliberately NO fallback to kunity.org_settings or
+// kunity.organizations.code. Those values are not guaranteed to be NaJiki
+// tenant codes: the organization code is `k-unity-sac`, while its NaJiki tenant
+// code is `kun-sac`. An override or a guess can reject the payment or, worse,
+// address another tenant's wallet. If the tenant row/code is missing or the
+// tenant is inactive, the caller must refuse the operation.
 // ============================================================================
 
 export interface TenantResolution {
   ok: boolean;
   tenantCode?: string;
-  source?: 'org_settings' | 'tenants' | 'organizations';
+  source?: 'tenants';
   error?: string;
 }
 
-/** service-role client bound to no schema (callers pass `.schema(...)` themselves). */
+/**
+ * Resolve `public.tenants.code` for this organization.
+ *
+ * `db` is a service-role client. Callers pass the SERVER-resolved organization
+ * id; a client-supplied tenant code is never accepted.
+ */
 export async function resolveNajikiTenantCode(db: any, organizationId: string): Promise<TenantResolution> {
   if (!organizationId) {
     return { ok: false, error: 'An organization is required to resolve a NaJiki tenant code' };
   }
 
-  // 1. Explicit per-organization override.
-  const { data: setting } = await db
-    .schema('kunity')
-    .from('org_settings')
-    .select('value')
-    .eq('organization_id', organizationId)
-    .eq('key', 'najiki.tenant_code')
-    .maybeSingle();
-
-  const fromSetting = String(setting?.value ?? '').trim();
-  if (fromSetting) return { ok: true, tenantCode: fromSetting, source: 'org_settings' };
-
-  // 2. The mapping NaJiki itself holds.
-  const { data: tenant } = await db
+  const { data: tenant, error } = await db
     .schema('public')
     .from('tenants')
     .select('code, is_active')
     .eq('id', organizationId)
     .maybeSingle();
 
-  const fromTenant = String(tenant?.code ?? '').trim();
-  if (fromTenant) {
-    if (tenant?.is_active === false) {
-      return {
-        ok: false,
-        error: 'This SACCO\'s NaJiki tenant is inactive, so it cannot collect or send money. No money was moved.',
-      };
-    }
-    return { ok: true, tenantCode: fromTenant, source: 'tenants' };
+  if (error) {
+    return {
+      ok: false,
+      error: `Could not read public.tenants.code for organization ${organizationId}: ${error.message || 'database error'}`,
+    };
   }
 
-  // 3. Last resort: the organization's own code, for installs where the two
-  //    were deliberately kept identical.
-  const { data: org } = await db
-    .schema('kunity')
-    .from('organizations')
-    .select('code, name')
-    .eq('id', organizationId)
-    .maybeSingle();
+  const tenantCode = String(tenant?.code ?? '').trim();
+  if (!tenantCode) {
+    return {
+      ok: false,
+      error:
+        `No NaJiki tenant code is configured in public.tenants.code for organization ${organizationId}. ` +
+        'NaJiki requires tenantCode on every tenant-scoped payment; refusing rather than guessing.',
+    };
+  }
 
-  const fromOrg = String(org?.code ?? '').trim();
-  if (fromOrg) return { ok: true, tenantCode: fromOrg, source: 'organizations' };
+  if (tenant?.is_active === false) {
+    return {
+      ok: false,
+      error: 'This SACCO\'s NaJiki tenant is inactive, so it cannot collect or send money. No money was moved.',
+    };
+  }
 
-  return {
-    ok: false,
-    error:
-      `No NaJiki tenant code is configured for organization ${organizationId}. ` +
-      'NaJiki requires one for every deposit and withdrawal because it decides whose wallet ' +
-      "moves. Set kunity.org_settings key 'najiki.tenant_code' to the tenant code from NaJiki Setup.",
-  };
+  return { ok: true, tenantCode, source: 'tenants' };
 }

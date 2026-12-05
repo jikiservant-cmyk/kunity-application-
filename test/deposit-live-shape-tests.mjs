@@ -85,7 +85,7 @@ function makeDb(rows) {
         order: () => b, limit: () => b,
         update: (patch) => { calls.updates.push({ table, patch }); return b; },
         maybeSingle: () => Promise.resolve({
-          data: table === 'org_settings' ? { value: 'kun-sac' } : null, error: null,
+          data: table === 'tenants' ? { code: 'kun-sac', is_active: true } : null, error: null,
         }),
         then: (r) => Promise.resolve({ data: table === 'payment_requests' ? rows : [], error: null }).then(r),
       };
