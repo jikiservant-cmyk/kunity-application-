@@ -300,8 +300,14 @@ export async function sendSms({
       let najikiSmsId: string | null = null;
       try {
         const body = await response.clone().json();
-        providerId = body?.messageId || body?.id || body?.data?.messageId || null;
-        najikiSmsId = body?.smsId ? String(body.smsId) : null;
+        // NaJiki's messaging response identifies the queued SMS as `smsId`.
+        // Keep it on the dispatch row so the delivery webhook and support can
+        // correlate the same provider message, rather than only the wallet
+        // debit that this id is already linked to below.
+        providerId =
+          body?.messageId || body?.id || body?.data?.messageId ||
+          body?.smsId || body?.data?.smsId || null;
+        najikiSmsId = body?.smsId ? String(body.smsId) : body?.data?.smsId ? String(body.data.smsId) : null;
       } catch {
         providerId = null;
       }

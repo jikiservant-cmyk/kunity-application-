@@ -37,6 +37,7 @@ const server = http.createServer(async (req, res) => {
     if (state.najikiMode === 'rate_limit') return json(429, { error: 'rate limited' });
     if (state.najikiMode === 'server_error') return json(502, { error: 'gateway down' });
     if (state.najikiMode === 'ok_no_id') return json(200, { success: true });
+    if (state.najikiMode === 'ok_sms_id') return json(200, { success: true, smsId: 'sms-provider-123' });
     return json(200, { success: true, messageId: 'NJ-TEST-1' });
   }
 
@@ -86,6 +87,11 @@ const server = http.createServer(async (req, res) => {
     assert.equal(req.headers['content-profile'], 'kunity');
     state.inserts.push(body);
     return json(201, {});
+  }
+  if (req.method === 'PATCH' && url.pathname === '/rest/v1/wallet_transactions') {
+    state.smsLinks = state.smsLinks || [];
+    state.smsLinks.push(body);
+    return json(204, {});
   }
   return json(404, { error: `unexpected ${req.method} ${url.pathname}` });
 });
@@ -140,6 +146,16 @@ await check('successful send without a provider id still records a unique "queue
   assert.equal(r.success, true, r.error);
   assert.equal(last().status, 'queued');
   assert.match(last().provider_message_id, /^sent_[0-9a-f-]{36}$/);
+});
+
+await check('NaJiki smsId is retained on the dispatch row and debit link', async () => {
+  state.inserts = []; state.smsLinks = []; state.balance = 5000;
+  state.najikiMode = 'ok_sms_id';
+  const r = await send();
+  state.najikiMode = 'ok';
+  assert.equal(r.success, true, r.error);
+  assert.equal(last().provider_message_id, 'sms-provider-123');
+  assert.equal(state.smsLinks.at(-1).description, 'najiki_sms:sms-provider-123');
 });
 
 await check('NaJiki 4xx: debit refunded and a "failed_refunded" row recorded', async () => {

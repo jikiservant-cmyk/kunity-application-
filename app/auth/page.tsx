@@ -4,6 +4,7 @@ import { useState, Suspense, useEffect } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { isLocalUgandanMsisdn, LOCAL_MSISDN_ERROR } from '@/lib/validators';
+import { isStaffRole, landingPathForRole } from '@/lib/admin-roles';
 import { Loader2, Landmark } from 'lucide-react';
 import Link from 'next/link';
 
@@ -37,7 +38,21 @@ function AuthContent() {
   const [nextOfKinPhone, setNextOfKinPhone] = useState('');
   const [orgId, setOrgId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(() => searchParams.get('expired') === '1' ? 'Your session has expired. Please sign in again.' : '');
+  const [error, setError] = useState(() => {
+    if (searchParams.get('expired') === '1') return 'Your session has expired. Please sign in again.';
+    if (searchParams.get('inactive') === '1') {
+      return 'This staff account has been deactivated. Ask your SACCO administrator to restore access.';
+    }
+    return '';
+  });
+
+  useEffect(() => {
+    if (searchParams.get('inactive') === '1') {
+      // Break the deactivated session so the auth page cannot bounce back to a
+      // workspace the middleware will refuse.
+      void supabase.auth.signOut();
+    }
+  }, [searchParams]);
   const [registeredUserId, setRegisteredUserId] = useState<string | null>(null);
 
   // Join-link registration: /auth?sacco=<code>. The code is resolved by the
@@ -256,43 +271,58 @@ function AuthContent() {
         
         if (data.user) {
           // Fetch the actual role to redirect cleanly.
-          // SECURITY: query the authoritative admin_profiles table first.
+          // SECURITY: the server reads the authoritative admin_profiles row.
           // user_metadata is client-writable and must never be trusted for
           // authorization decisions (the middleware re-checks authoritatively
           // on every page navigation, so this only affects the redirect target).
-          let isSaccoAdmin = false;
           let role: string | undefined;
+          let isActive = true;
 
           try {
-            const { data: profile } = await supabase
-              .schema('public')
-              .from('admin_profiles')
-              .select('role')
-              .eq('id', data.user.id)
-              .maybeSingle();
-
-            role = profile?.role;
+            let token = data.session?.access_token;
+            if (!token) {
+              const { data: sessionData } = await supabase.auth.getSession();
+              token = sessionData.session?.access_token;
+            }
+            if (token) {
+              // public.admin_profiles is intentionally not browser-readable.
+              // Resolve the caller's own role through a server route instead.
+              const workspaceResponse = await fetch('/api/auth/workspace', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token }),
+              });
+              const workspace = await workspaceResponse.json().catch(() => ({}));
+              if (!workspaceResponse.ok) {
+                throw new Error(workspace.error || 'Could not resolve your workspace.');
+              }
+              role = workspace.role;
+              isActive = workspace.isActive !== false;
+            }
           } catch (profileErr) {
             console.warn("⚠️ Failed to fetch profile role on login:", profileErr);
           }
 
+          if (!isActive) {
+            await supabase.auth.signOut();
+            setError('This staff account has been deactivated. Ask your SACCO administrator to restore access.');
+            setLoading(false);
+            return;
+          }
+
           // Fallback to metadata for redirect UX only — never a security decision.
+          // Middleware still verifies the authoritative profile on the next page.
           if (!role) {
             role = data.user.user_metadata?.role;
           }
 
           role = role || 'member';
-          isSaccoAdmin = ['sacco_admin', 'system_admin', 'super_admin'].includes(role);
 
           await supabase.auth.refreshSession();
           router.refresh();
 
           setTimeout(() => {
-            if (isSaccoAdmin) {
-              router.push('/admin');
-            } else {
-              router.push('/member');
-            }
+            router.push(isStaffRole(role) ? landingPathForRole(role) : '/member');
           }, 500);
         }
       }

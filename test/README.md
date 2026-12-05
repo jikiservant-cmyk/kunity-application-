@@ -336,3 +336,23 @@ while a valid UGX top-up credits exactly once.
 These are post-remediation regression tests: exit code 0 means unsafe behavior
 was blocked and the positive control worked. They do not certify production
 configuration or replace a staging payment-provider test.
+
+---
+
+## Staff invitation and role-restriction adversarial suite
+
+`pentest-staff-invites-tests.mjs` executes the real staff, invitation-completion,
+workspace, account-security, and admin-data route modules against a hostile local
+Supabase double. It attacks forged roles, cross-tenant IDs, existing/cross-app
+emails, direct API calls without a session, non-HTTPS action links, setup-link
+replay, and bearer-link leakage into responses/audits/profile rows. It also
+proves that a pending setup link cannot be used as a passwordless staff session.
+
+```bash
+node test/pentest-staff-invites-tests.mjs   # expected: 47/47 checks passed
+node test/staff-account-security-tests.mjs  # expected: 79/79 checks passed
+```
+
+No production Auth users, email quota, or external network calls are used. The
+mock records Auth mutations so a refused attack cannot silently create, delete,
+or re-bind an identity.

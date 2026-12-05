@@ -39,8 +39,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unsupported loan status transition' }, { status: 400 });
     }
 
-    // 1. Verify Admin Authentication & Tenant
-    const authResult = await verifyAdminAndTenant(supabaseAdmin, token);
+    // 1. Verify Admin Authentication & Tenant. Approval and cash disbursement
+    // are separate capabilities so a SACCO can enforce maker/checker between a
+    // loan officer and a cashier. Other admin endpoints stay admin-only.
+    const requiredPermission = status === 'disbursed' ? 'loans:disburse' : 'loans:review';
+    const authResult = await verifyAdminAndTenant(supabaseAdmin, token, {
+      permission: requiredPermission,
+    });
     if (authResult.error || !authResult.auth) {
       return NextResponse.json({ error: authResult.error }, { status: authResult.status });
     }

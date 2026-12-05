@@ -86,7 +86,9 @@ export async function GET(req: NextRequest) {
       auth: { autoRefreshToken: false, persistSession: false },
     });
 
-    const authResult = await verifyAdminAndTenant(supabaseAdmin, token);
+    const authResult = await verifyAdminAndTenant(supabaseAdmin, token, {
+      permission: 'reports:export',
+    });
     if (authResult.error || !authResult.auth) {
       return NextResponse.json({ error: authResult.error }, { status: authResult.status });
     }

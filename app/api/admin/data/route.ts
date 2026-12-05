@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAndTenant } from '@/lib/admin-auth';
+import { hasAdminPermission, isFullAdminRole, permissionsForRole } from '@/lib/admin-roles';
 import { apiLimiter } from '@/lib/rate-limit';
 import { LOW_SMS_BALANCE_CREDITS } from '@/lib/sms-alerts';
 import { internalApiError } from '@/lib/api-error';
@@ -29,11 +30,14 @@ export async function POST(req: NextRequest) {
     // 1. Cryptographically verify the session token AND the admin role.
     // verifyAdminAndTenant reads the caller's role strictly from the
     // server-side public.admin_profiles table.
-    const authResult = await verifyAdminAndTenant(supabaseAdmin, token);
+    const authResult = await verifyAdminAndTenant(supabaseAdmin, token, {
+      permission: 'console:view',
+    });
     if (authResult.error || !authResult.auth) {
       return NextResponse.json({ error: authResult.error }, { status: authResult.status });
     }
     const adminAuth = authResult.auth;
+    const fullAdmin = isFullAdminRole(adminAuth.adminProfile.role);
 
     // Rate limit admin console data requests per administrator
     try {
@@ -74,9 +78,12 @@ export async function POST(req: NextRequest) {
       orgId = adminAuth.tenantId;
     }
 
-    // Onboarding fallback: only fill a missing tenant binding, and only from
-    // server-side records (never from client-writable auth metadata).
-    if (!orgId) {
+    // Onboarding fallback for full administrators only: a staff profile is
+    // always bound by the inviting admin. Never let a tenant-less staff session
+    // bind itself to an organization through membership/ownership side effects.
+    // Also, only fill a missing binding from server-side records, never from
+    // client-writable auth metadata.
+    if (!orgId && fullAdmin) {
       // a) An organization this administrator founded/created. This is a
       //    SERVER-ASSIGNED signal (org creation is restricted to platform
       //    operators), so it takes priority over self-service records.
@@ -138,6 +145,26 @@ export async function POST(req: NextRequest) {
       .eq('id', adminAuth.user.id)
       .maybeSingle();
 
+    // Keep the display/contact copy in sync AFTER Supabase Auth has completed
+    // its confirmed email-change flow. This updates email only — never role or
+    // tenant — and uses the Auth user returned by the verified token.
+    const authEmail = adminAuth.user.email?.trim();
+    if (
+      adminProfile &&
+      authEmail &&
+      String(adminProfile.email || '').toLowerCase() !== authEmail.toLowerCase()
+    ) {
+      const { error: emailSyncError } = await supabaseAdmin
+        .from('admin_profiles')
+        .update({ email: authEmail, updated_at: new Date().toISOString() })
+        .eq('id', adminAuth.user.id);
+      if (emailSyncError) {
+        console.warn('[admin/data] could not sync confirmed Auth email:', emailSyncError.message);
+      } else {
+        adminProfile.email = authEmail;
+      }
+    }
+
     // 1. Fetch Organization Details from kunity.organizations & public.tenants
     const { data: kunityOrg } = await supabaseAdmin
       .schema('kunity')
@@ -170,7 +197,18 @@ export async function POST(req: NextRequest) {
       .eq('tenant_id', orgId)
       .maybeSingle();
 
-    if (!walletData && !walletErr) {
+    const canManageSettings = hasAdminPermission(adminAuth.adminProfile.role, 'settings:manage');
+    const canManageMembers = hasAdminPermission(adminAuth.adminProfile.role, 'members:manage');
+    const canViewLoanBook =
+      hasAdminPermission(adminAuth.adminProfile.role, 'loans:review') ||
+      hasAdminPermission(adminAuth.adminProfile.role, 'loans:disburse');
+    const canViewReports = hasAdminPermission(adminAuth.adminProfile.role, 'reports:export');
+    const canManageSms = hasAdminPermission(adminAuth.adminProfile.role, 'sms:manage');
+    const smsFlags = {
+      smsLowBalance: walletBalance < smsRate * LOW_SMS_BALANCE_CREDITS,
+    };
+
+    if (!walletData && !walletErr && canManageSettings) {
       const { data: newWallet } = await supabaseAdmin
         .schema('public').from('wallets')
         .insert({
@@ -317,7 +355,18 @@ export async function POST(req: NextRequest) {
       saccoName,
       tenantCode,
       allOrganizations: allOrgs,
-      currentOrganization: kunityOrg || { id: orgId, name: saccoName, code: tenantCode },
+      // Staff only need the display/tenant identity fields. The full
+      // organization row remains available to the existing administrator UI.
+      currentOrganization: fullAdmin
+        ? (kunityOrg || { id: orgId, name: saccoName, code: tenantCode })
+        : {
+            id: orgId,
+            name: saccoName,
+            code: tenantCode,
+            primary_color: kunityOrg?.primary_color ?? null,
+            currency: kunityOrg?.currency ?? null,
+            is_active: kunityOrg?.is_active ?? true,
+          },
       stats: {
         totalMembers,
         activeMembers,
@@ -336,18 +385,26 @@ export async function POST(req: NextRequest) {
         saccoWalletBalance,
         totalDepositsVolume
       },
-      members: membersList,
-      pendingLoans,
-      allLoans: tenantLoans,
-      savingsProducts: savingsProducts || [],
-      recentTransactions: transactions,
-      smsBalance: Math.floor(walletBalance / smsRate),
+      // The console bootstrap must not become a back door around the per-route
+      // permissions. Every staff member gets the shell and summary, while
+      // member PII, loan books, SMS data, and reports are only included for
+      // the capabilities that role actually holds.
+      members: canManageMembers ? membersList : [],
+      pendingLoans: canViewLoanBook ? pendingLoans : [],
+      allLoans: canViewLoanBook ? tenantLoans : [],
+      savingsProducts: canManageSettings ? (savingsProducts || []) : [],
+      recentTransactions: canViewReports ? transactions : [],
+      smsBalance: canManageSms ? Math.floor(walletBalance / smsRate) : 0,
       // SMS WORKFLOW FIX: automatic member SMS silently fail when the balance is too low.
       // The dashboard warns the admin before that happens.
-      smsLowBalance: walletBalance < smsRate * LOW_SMS_BALANCE_CREDITS,
-      smsRate,
-      smsHistory,
-      adminProfile: adminProfile || { full_name: adminAuth.user.email?.split('@')[0] || 'Administrator', role: 'sacco_admin' }
+      smsLowBalance: canManageSms && smsFlags.smsLowBalance,
+      smsRate: canManageSms ? smsRate : 0,
+      smsHistory: canManageSms ? smsHistory : [],
+      adminProfile: adminProfile || {
+        full_name: adminAuth.user.email?.split('@')[0] || 'Administrator',
+        role: adminAuth.adminProfile.role,
+      },
+      permissions: permissionsForRole(adminAuth.adminProfile.role)
     });
 
   } catch (err: unknown) {

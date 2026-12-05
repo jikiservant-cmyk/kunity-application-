@@ -253,11 +253,37 @@ async function runHealth(db: any): Promise<StageResult> {
 }
 
 async function runLoanReminders(db: any): Promise<StageResult> {
-  // The sweep itself is idempotent and sends at most once per member per day,
-  // so calling it every minute is safe (see app/api/cron/loan-reminders).
-  const { data, error } = await db.schema('kunity').rpc('run_loan_overdue_sweep');
+  // The sweep CLAIMS the rows it returns. Claiming and discarding them meant
+  // the minute-by-minute scheduler marked installments as reminded without
+  // sending anything, and the 24-hour cutoff then hid them from the dedicated
+  // reminder route. Consume the claimed rows here, exactly as
+  // /api/cron/loan-reminders does.
+  //
+  // Keep the batch bounded: notifications are awaited before the stage
+  // returns, and an unbounded 500-row batch would put the tick over its 60s
+  // budget. A normal scheduler drains the next batch on the following run.
+  const { data, error } = await db.schema('kunity').rpc('run_loan_overdue_sweep', {
+    p_organization_id: null,
+    p_reminder_cutoff: null,
+    p_default_grace_days: 30,
+    p_limit: 25,
+  });
   if (error) throw new Error(error.message);
-  return { ok: true, sweep: data ?? null };
+
+  const rows = Array.isArray(data) ? data : [];
+  if (rows.length === 0) {
+    return { ok: true, swept: 0, sent: 0, failed: 0, skipped: 0 };
+  }
+
+  const { notifyOverdueInstallments } = await import('@/lib/money-notifications');
+  const outcome = await notifyOverdueInstallments(db, rows);
+  return {
+    ok: true,
+    swept: rows.length,
+    sent: outcome.sent,
+    failed: outcome.failed,
+    skipped: outcome.skipped,
+  };
 }
 
 async function run(req: NextRequest) {
