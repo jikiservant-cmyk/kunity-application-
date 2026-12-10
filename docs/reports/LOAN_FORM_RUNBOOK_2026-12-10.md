@@ -1,0 +1,182 @@
+# Loan application form — deployment runbook
+
+**Date:** 2026-12-10
+**Scope:** migrations 52–54, three routes, one admin panel, one member form block
+**Status:** code complete, **not applied to the live database**
+
+---
+
+## What was built
+
+A SACCO can now choose which fields its loan application asks for, and which are
+mandatory. The default is **exactly today's form** (product + amount), so a SACCO
+that never opens the new admin panel sees no change at all.
+
+| Piece | File |
+|---|---|
+| Policy model (pure, no I/O) | `lib/loan-form-policy.ts` |
+| Admin save/load | `app/api/admin/loan-form/route.ts` |
+| Member: which fields to render | `app/api/member/loan-form/route.ts` |
+| Member: server-side enforcement | `app/api/member/transactions/route.ts` (loan action only) |
+| Admin UI | `app/admin/LoanFormSettings.tsx`, wired into `AdminConsole.tsx` |
+| Member UI | `app/member/page.tsx` (loan sheet) |
+| Schema | `52_loan_status_rejected.sql`, `53_loan_application_form_fields.sql`, `54_loan_apply_form_fields.sql` |
+| Rollbacks | `supabase/rollbacks/5x_*.down.sql` |
+| Tests | `loan-form-policy-tests`, `loan-form-schema-tests`, `loan-apply-form-rpc-tests`, `loan-form-wiring-tests` |
+
+Four selectable starting points: **Minimal (current)**, **Standard**,
+**Full (paper form)**, **Collateral-based**.
+
+---
+
+## The live bug this also fixes
+
+`kunity.loan_status` has no `'rejected'` value, so `POST /api/admin/loans
+{status:'rejected'}` fails with `22P02`. Declining a loan currently errors, and
+because a pending loan blocks a member's single open-loan slot, that member can
+never re-apply. Migration 52 adds the enum label. Verified live on 2026-12-10:
+`SELECT 'rejected'::kunity.loan_status` errors before, succeeds after.
+
+---
+
+## Deployment order (do not reorder)
+
+```
+1. DEPLOY THE APPLICATION CODE first
+2. APPLY migration 52
+3. APPLY migration 53
+4. APPLY migration 54
+```
+
+**Why the app goes first:** the new route sends `p_purpose` and
+`p_source_of_repayment` to the RPC unconditionally. PostgREST resolves an RPC by
+argument name, so those calls **fail against the old 5-argument function**. The
+app must be live before 54 lands.
+
+If you must apply the database first, apply **52 and 53 only** — both are safe
+against the old code. Hold **54** until the app is deployed. That split is the
+reason 54 is a separate file.
+
+### Applying 52
+
+```sql
+-- Run on its own. NOT inside a transaction: a value added inside a transaction
+-- block cannot be used until that block commits.
+ALTER TYPE kunity.loan_status ADD VALUE IF NOT EXISTS 'rejected';
+```
+
+Verify:
+```sql
+SELECT 'rejected'::kunity.loan_status;          -- must succeed
+```
+
+### Applying 53 and 54
+
+Each is a single transaction and idempotent. Apply as the normal migration files
+through your usual path (`create_migration` / SQL editor).
+
+Verify 53:
+```sql
+SELECT column_name, is_nullable FROM information_schema.columns
+WHERE table_schema='kunity' AND table_name='loans'
+  AND column_name IN ('amount_requested','purpose','source_of_repayment','decision_notes','loan_number');
+-- 5 rows, all is_nullable = YES
+
+SELECT to_regclass('kunity.loan_guarantors'), to_regclass('kunity.loan_collateral');
+```
+
+Verify 54 (exactly one overload):
+```sql
+SELECT p.proname, pg_get_function_identity_arguments(p.oid)
+FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+WHERE n.nspname='kunity' AND p.proname='member_apply_loan_for_product';
+-- 1 row, ending in p_idempotency_key, p_purpose, p_source_of_repayment
+```
+
+---
+
+## Post-deploy smoke test
+
+1. **Unconfigured SACCO (default).** Open the member loan sheet. It must look
+   exactly as before: product select + amount + Confirm. No new fields.
+2. **Configure.** Admin → Settings → Loan application form → apply
+   **Full (paper form)**. Reload the member sheet.
+3. **Required is enforced.** Submit with only amount → must be refused naming
+   *Purpose of the loan*. Fill purpose → refused naming *Source of repayment*.
+   Fill both → refused naming guarantors. This is the server refusing, not the
+   browser.
+4. **Happy path.** Fill everything, submit. Loan appears in the admin Approvals
+   list. Verify the rows:
+   ```sql
+   SELECT loan_number, purpose, source_of_repayment, amount_requested
+   FROM kunity.loans ORDER BY created_at DESC LIMIT 1;
+   SELECT * FROM kunity.loan_guarantors WHERE loan_id = '<id>';
+   SELECT * FROM kunity.loan_collateral WHERE loan_id = '<id>';
+   ```
+5. **Back to minimal.** Apply **Minimal (current)**. The sheet returns to
+   product + amount. Previously captured data is still on the loan row.
+6. **Reject still works.** Decline a pending loan. It must succeed now — before
+   migration 52 this returned 500.
+
+---
+
+## What deliberately did NOT change
+
+- **No money function moved.** `admin_approve_loan`, `disburse_loan_atomic`,
+  `member_repay_loan_atomic`, `_loan_build_schedule` are untouched. The only
+  function edited is `member_apply_loan_for_product`, and every guardrail in it
+  is preserved verbatim — the PGlite test asserts each one individually.
+- **No default behaviour changed.** `LOAN_FORM_DEFAULTS` asks for nothing.
+- **No approval of a lesser amount was implemented.** `amount_requested` now
+  exists to make that safe later, but `admin_approve_loan` still has no amount
+  parameter. That is the next slice, deliberately not bundled here.
+- **Guarantors and collateral are capture-only.** No ledger entry reads them.
+  Turning a guarantor into a liability is a separate product decision.
+
+---
+
+## One decision worth knowing about
+
+If the loan-form policy **cannot be read** (`org_settings` unreachable), the
+request proceeds under the default minimal policy and logs the failure.
+
+This is fail-open and was not the first design — fail-closed (assume every field
+required) was tried and rejected. The reasoning: these fields are documentation,
+not authorization. They do not gate money; membership, product limits, the
+one-open-loan rule and idempotency are all enforced inside the RPC, which fails
+independently. Failing closed would take lending offline for every SACCO during
+an `org_settings` blip, to prevent a paperwork gap an approving officer would
+catch anyway. At worst an application reaches the queue without its guarantor
+attached, which is visible and declinable. Full reasoning is in
+`lib/loan-form-policy.ts`.
+
+---
+
+## Rollback
+
+Reverse order: **54 → 53 → 52** (52 is documentation-only; the enum label cannot
+be removed and is harmless).
+
+`supabase/rollbacks/54_loan_apply_form_fields.down.sql` restores the exact
+5-argument function from file 47. Deploy the **older application code first**,
+for the mirror image of the reason above.
+
+`53`'s rollback drops the guarantor/collateral tables and the five loan columns —
+**export them first**, the SELECTs are in the file header.
+
+---
+
+## Verification performed before handing this over
+
+| Check | Result |
+|---|---|
+| Full test suite (`SKIP_LIVE=1`) | **90 passed, 0 failed**, 21 skipped, 1 pre-existing known |
+| Baseline before any change | 86 passed, 0 failed |
+| TypeScript (`tsc --noEmit`) | clean |
+| ESLint (all changed files) | 0 errors; 1 pre-existing warning in `member/page.tsx` |
+| PGlite: migrations 52/53 | 28 checks |
+| PGlite: migration 54 guardrails | 22 checks |
+| Policy model | 64 checks |
+| Wiring/static | 47 checks |
+| Production build | succeeds (Google-font fetch fails offline — pre-existing, verified on the untouched tree) |
+| Live database | **not modified** |

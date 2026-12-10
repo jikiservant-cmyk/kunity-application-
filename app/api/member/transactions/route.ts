@@ -7,6 +7,14 @@ import { memberMoneyResult, memberMoneyError } from '@/lib/member-money-response
 import { isLocalUgandanMsisdn } from '@/lib/validators';
 import { errorMessage } from '@/lib/errors';
 import { checkCookieMutation, checkMutationTransport, csrfFailure } from '@/lib/csrf';
+import {
+  LOAN_FORM_POLICY_KEY,
+  LOAN_FORM_DEFAULTS,
+  applyLoanFormPolicy,
+  parseLoanFormPolicy,
+  type LoanFormPolicy,
+  type LoanFormSubmission,
+} from '@/lib/loan-form-policy';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -179,6 +187,58 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Member profile not found' }, { status: 403 });
     }
 
+    // ------------------------------------------------- loan form policy (52/53) --
+    //
+    // A SACCO may require purpose, source of repayment, guarantors, collateral
+    // and/or a declaration. The policy is read from the caller's OWN
+    // organization — never from the request body — so a crafted request cannot
+    // relax its own form.
+    //
+    // IF THE READ FAILS, the loan proceeds under the DEFAULT (minimal) policy,
+    // and the failure is logged. This is a deliberate fail-open, and the reason
+    // is that these fields are DOCUMENTATION, not authorization:
+    //
+    //   * They do not gate money. The RPC below still enforces membership,
+    //     product limits, the one-open-loan rule and idempotency, and the
+    //     application still goes to an officer for approval.
+    //   * The worst case is an application in the queue that is missing its
+    //     guarantor or collateral — which the approving officer can see and
+    //     refuse. That is a paperwork gap, not a way past a control.
+    //
+    // Failing closed here would make an org_settings blip take loan applications
+    // completely offline for every SACCO, which is a worse and more certain harm
+    // than a missing form field on one application. A configured policy is still
+    // enforced in full whenever it can be read.
+    //
+    // Only 'loan' is affected. Withdraw and repay never read this.
+    let loanForm: LoanFormSubmission | null = null;
+    if (action === 'loan') {
+      const { data: policyRows, error: policyErr } = await supabaseAdminLocal
+        .schema('kunity')
+        .from('org_settings')
+        .select('key, value')
+        .eq('organization_id', member.organization_id)
+        .eq('key', LOAN_FORM_POLICY_KEY);
+
+      let policy: LoanFormPolicy = LOAN_FORM_DEFAULTS;
+      if (policyErr) {
+        console.error(
+          '[member/transactions] loan form policy unreadable; proceeding with defaults:',
+          policyErr.message
+        );
+      } else {
+        const policyRow = (policyRows || [])[0] as { value: string | null } | undefined;
+        policy = parseLoanFormPolicy(policyRow?.value ?? null);
+      }
+
+      const checked = applyLoanFormPolicy(body, policy);
+      if (!checked.ok) {
+        // 400: a correctable omission by the member, not a server fault.
+        return NextResponse.json({ error: checked.error }, { status: 400 });
+      }
+      loanForm = checked.value;
+    }
+
     // ------------------------------------------------------------ idempotency --
     const { resolveIdempotencyKey } = await import('@/lib/idempotency');
     const idem = resolveIdempotencyKey(req.headers.get('Idempotency-Key'), {
@@ -345,9 +405,89 @@ export async function POST(req: NextRequest) {
         p_product_id: body.productId,
         p_amount: amount,
         p_idempotency_key: idem.key,
+        // Added by migration 54. Always sent, so the call shape does not depend
+        // on whether the SACCO configured a form. NULL when the field is hidden.
+        p_purpose: loanForm?.purpose ?? null,
+        p_source_of_repayment: loanForm?.source_of_repayment ?? null,
       });
       if (error) return memberMoneyError(error);
       result = data;
+
+      // Guarantors, collateral and the declaration are stored AFTER the RPC has
+      // committed the loan. They are capture-only: no ledger entry reads them,
+      // and the loan already exists at this point.
+      //
+      // Deliberately best-effort. A capture failure is logged and the loan is
+      // NOT rolled back: a committed application without its paperwork attached
+      // is visible and correctable, whereas un-committing a loan the RPC has
+      // already created would be a money-path surprise.
+      const loanId = (data as { loan_id?: string } | null)?.loan_id;
+      if (loanId && loanForm && (
+        loanForm.guarantors.length > 0 || loanForm.collateral || loanForm.declarationAccepted
+      )) {
+        try {
+          const rows = loanForm.guarantors.map((g, index) => ({
+            organization_id: member.organization_id,
+            loan_id: loanId,
+            full_name: g.full_name,
+            membership_number: g.membership_number,
+            national_id: g.national_id,
+            phone: g.phone,
+            position: index + 1,
+          }));
+          if (rows.length) {
+            const { error: gErr } = await supabaseAdminLocal
+              .schema('kunity')
+              .from('loan_guarantors')
+              .upsert(rows, { onConflict: 'loan_id,position' });
+            if (gErr) console.error('[member/transactions] guarantor capture failed:', gErr.message);
+          }
+
+          if (loanForm.collateral) {
+            const { error: cErr } = await supabaseAdminLocal
+              .schema('kunity')
+              .from('loan_collateral')
+              .upsert(
+                {
+                  organization_id: member.organization_id,
+                  loan_id: loanId,
+                  collateral_type: loanForm.collateral.collateral_type,
+                  description: loanForm.collateral.description,
+                  estimated_value: loanForm.collateral.estimated_value,
+                  owner_name: loanForm.collateral.owner_name,
+                  location: loanForm.collateral.location,
+                },
+                { onConflict: 'loan_id' }
+              );
+            if (cErr) console.error('[member/transactions] collateral capture failed:', cErr.message);
+          }
+
+          if (loanForm.declarationAccepted) {
+            // Recorded in the audit trail rather than a column: it is evidence
+            // that the member accepted the terms, and every column on
+            // kunity.audit_events is nullable, so this insert cannot fail on a
+            // missing actor (kunity.profiles is empty live, as the withdrawals
+            // and loan-form routes already document).
+            const { error: dErr } = await supabaseAdminLocal
+              .schema('kunity')
+              .from('audit_events')
+              .insert({
+                organization_id: member.organization_id,
+                actor_id: null,
+                event_type: 'loan.declaration_accepted',
+                entity_type: 'loan',
+                entity_id: loanId,
+                description: 'Applicant accepted the loan declaration',
+                metadata: { source: 'member_app', loan_id: loanId },
+                ip_address: ipAddress,
+                user_agent: userAgent,
+              });
+            if (dErr) console.error('[member/transactions] declaration capture failed:', dErr.message);
+          }
+        } catch (captureErr) {
+          console.error('[member/transactions] form capture failed after the loan committed:', captureErr);
+        }
+      }
 
     } else {
       const { data, error } = await supabaseAdminLocal.schema('kunity').rpc('member_repay_loan_atomic', {

@@ -1,0 +1,27 @@
+-- ============================================================================
+-- ROLLBACK for 52_loan_status_rejected.sql
+--
+-- DOCUMENTATION ONLY. PostgreSQL has no ALTER TYPE ... DROP VALUE, so the enum
+-- label cannot be removed by SQL. This file deliberately does nothing rather
+-- than attempt a rewrite of the type (which would require recreating the enum,
+-- rewriting kunity.loans.status and every dependent function).
+--
+-- Leaving 'rejected' in the enum after rolling back the application code is
+-- HARMLESS:
+--   * no existing row uses it (unless a loan was actually rejected);
+--   * an unused enum label does not widen any CHECK constraint;
+--   * the pre-52 routes never write it.
+--
+-- If a loan WAS rejected before the rollback, check for it and decide the
+-- status by hand:
+--
+--   SELECT id, organization_id, member_id, principal, updated_at
+--   FROM kunity.loans
+--   WHERE status = 'rejected';
+--
+-- Rejecting a loan is a business decision, not a data error. This rollback
+-- never silently re-opens a declined loan.
+-- ============================================================================
+
+-- Intentionally empty. See the note above.
+SELECT 1;

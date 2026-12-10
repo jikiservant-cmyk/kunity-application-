@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import InlineNotice from '@/components/InlineNotice';
@@ -38,6 +38,17 @@ const T = {
   border:  "#F0E8DF",
   navBg:   "#7C2D12",
   navAct:  "#F97316",
+};
+
+// Shared styles for the per-SACCO loan form fields, so the block below stays
+// readable. Declared once rather than repeated on every input.
+const LOAN_FIELD_LABEL: React.CSSProperties = {
+  fontSize: 11, fontWeight: 800, color: '#A5927D', letterSpacing: '0.05em',
+  marginBottom: 6, display: 'block', textTransform: 'uppercase',
+};
+const LOAN_FIELD_INPUT: React.CSSProperties = {
+  width: '100%', padding: '12px 14px', borderRadius: 12, border: `1px solid ${T.border}`,
+  fontSize: 14, background: '#FCFAEE', color: '#3A271C', outline: 'none',
 };
 
 // A dashboard query that never resolves used to leave the page on its spinner
@@ -180,6 +191,40 @@ export default function MemberDashboard() {
   const [selectedLoanProductId, setSelectedLoanProductId] = useState('');
   const [loanProductsError, setLoanProductsError] = useState('');
 
+  // ---- loan application form (per-SACCO fields) ---------------------------
+  // `loanForm` is the shape the SACCO's admin saved; when it is null or
+  // `minimal`, the sheet renders exactly as it always has (product + amount).
+  // The server re-enforces every rule, so these fields are for presentation only.
+  const [loanForm, setLoanForm] = useState<{
+    minimal: boolean;
+    fields: { purpose: boolean; sourceOfRepayment: boolean; guarantors: boolean; guarantorCount: 1 | 2; collateral: boolean; declaration: boolean };
+    labels: Record<string, { label: string; hint: string }>;
+  } | null>(null);
+  const [loanPurpose, setLoanPurpose] = useState('');
+  const [loanSource, setLoanSource] = useState('');
+  const [loanGuarantors, setLoanGuarantors] = useState([
+    { full_name: '', membership_number: '', national_id: '', phone: '' },
+    { full_name: '', membership_number: '', national_id: '', phone: '' },
+  ]);
+  const [loanCollateral, setLoanCollateral] = useState({
+    collateral_type: '', description: '', estimated_value: '', owner_name: '', location: '',
+  });
+  const [loanDeclaration, setLoanDeclaration] = useState(false);
+
+  // Reset the form fields whenever the sheet opens, so a previous application's
+  // values can never leak into the next one.
+  useEffect(() => {
+    if (activeModal !== 'loan') return;
+    setLoanPurpose('');
+    setLoanSource('');
+    setLoanGuarantors([
+      { full_name: '', membership_number: '', national_id: '', phone: '' },
+      { full_name: '', membership_number: '', national_id: '', phone: '' },
+    ]);
+    setLoanCollateral({ collateral_type: '', description: '', estimated_value: '', owner_name: '', location: '' });
+    setLoanDeclaration(false);
+  }, [activeModal]);
+
   // Loan products are defined by the SACCO admin. Load them when the loan form opens.
   useEffect(() => {
     if (activeModal !== 'loan') return;
@@ -204,6 +249,34 @@ export default function MemberDashboard() {
     })();
     return () => { cancelled = true; };
   }, [activeModal]);
+
+  // Which extra fields this SACCO asks for. Loaded alongside the products.
+  //
+  // A failure here deliberately leaves loanForm as null, which renders the
+  // minimal form rather than blocking the sheet. That is only acceptable because
+  // the submit path re-fetches (see performAction): if the policy was missing,
+  // a rejection brings the real fields on screen instead of leaving the member
+  // stuck with the same form and the same refusal for ever.
+  const loadLoanForm = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/member/loan-form');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.fields) return false;
+      setLoanForm({
+        minimal: Boolean(data.minimal),
+        fields: data.fields,
+        labels: data.labels || {},
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeModal !== 'loan') return;
+    void loadLoanForm();
+  }, [activeModal, loadLoanForm]);
   const [phoneInput, setPhoneInput] = useState('');
   // Withdrawals pay the number registered with the SACCO by default. This is
   // the opt-in for "pay a different number instead".
@@ -833,8 +906,32 @@ export default function MemberDashboard() {
           setActionLoading(false);
           return;
         }
-        const res = await csrfFetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'loan', amount, productId: selectedLoanProductId }) });
-        if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
+        // Only send what this SACCO's form asks for. Hidden fields are omitted
+        // entirely rather than sent empty, so the payload shape matches the form
+        // the member is looking at.
+        const payload: Record<string, unknown> = { action: 'loan', amount, productId: selectedLoanProductId };
+        if (loanForm?.fields.purpose) payload.purpose = loanPurpose.trim();
+        if (loanForm?.fields.sourceOfRepayment) payload.source_of_repayment = loanSource.trim();
+        if (loanForm?.fields.guarantors) {
+          payload.guarantors = loanGuarantors
+            .slice(0, loanForm.fields.guarantorCount)
+            .filter((g) => g.full_name.trim() !== '');
+        }
+        if (loanForm?.fields.collateral) payload.collateral = loanCollateral;
+        if (loanForm?.fields.declaration) payload.declaration = loanDeclaration;
+
+        const res = await csrfFetch('/api/member/transactions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          // If we never managed to load this SACCO's form, the refusal is almost
+          // certainly about a field the member was never shown. Reload the form
+          // so the next attempt can actually satisfy it, rather than repeating
+          // the same refusal against a form that cannot express it.
+          const suffix = (await loadLoanForm())
+            ? ' The form has now been updated — please fill in the fields shown and submit again.'
+            : '';
+          throw new Error((err.error || 'Something went wrong. Please try again.') + suffix);
+        }
       } catch(e:any) {
         showError(e.message || 'Something went wrong. Please try again.');
       }
@@ -1924,6 +2021,148 @@ export default function MemberDashboard() {
                     fontSize: 18, background: '#F9FAFB', outline: 'none'
                   }}
                 />
+
+                {/* Extra fields this SACCO asks for. Renders nothing at all when
+                    the policy is minimal, which is the default — so a SACCO that
+                    has not configured the form sees exactly the old sheet. */}
+                {activeModal === 'loan' && loanForm && !loanForm.minimal && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    {loanForm.fields.purpose && (
+                      <div>
+                        <label htmlFor="loan-purpose" style={LOAN_FIELD_LABEL}>
+                          {loanForm.labels.purpose?.label || 'Purpose of the loan'}
+                        </label>
+                        <textarea
+                          id="loan-purpose"
+                          value={loanPurpose}
+                          onChange={e => setLoanPurpose(e.target.value)}
+                          rows={2}
+                          placeholder={loanForm.labels.purpose?.hint || ''}
+                          style={LOAN_FIELD_INPUT}
+                        />
+                      </div>
+                    )}
+
+                    {loanForm.fields.sourceOfRepayment && (
+                      <div>
+                        <label htmlFor="loan-source" style={LOAN_FIELD_LABEL}>
+                          {loanForm.labels.sourceOfRepayment?.label || 'Source of repayment'}
+                        </label>
+                        <input
+                          id="loan-source"
+                          value={loanSource}
+                          onChange={e => setLoanSource(e.target.value)}
+                          placeholder={loanForm.labels.sourceOfRepayment?.hint || ''}
+                          style={LOAN_FIELD_INPUT}
+                        />
+                      </div>
+                    )}
+
+                    {loanForm.fields.guarantors && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        <span style={LOAN_FIELD_LABEL}>
+                          {loanForm.labels.guarantors?.label || 'Guarantors'}
+                        </span>
+                        {Array.from({ length: loanForm.fields.guarantorCount }).map((_, gi) => (
+                          <div key={gi} style={{ border: `1px solid ${T.border}`, borderRadius: 14, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: T.sub }}>
+                              Guarantor {gi + 1}
+                            </span>
+                            <input
+                              aria-label={`Guarantor ${gi + 1} full name`}
+                              value={loanGuarantors[gi].full_name}
+                              onChange={e => setLoanGuarantors(prev => prev.map((g, i) => i === gi ? { ...g, full_name: e.target.value } : g))}
+                              placeholder="Full name"
+                              style={LOAN_FIELD_INPUT}
+                            />
+                            <input
+                              aria-label={`Guarantor ${gi + 1} membership number`}
+                              value={loanGuarantors[gi].membership_number}
+                              onChange={e => setLoanGuarantors(prev => prev.map((g, i) => i === gi ? { ...g, membership_number: e.target.value } : g))}
+                              placeholder="Membership no. (if a member)"
+                              style={LOAN_FIELD_INPUT}
+                            />
+                            <input
+                              aria-label={`Guarantor ${gi + 1} national ID`}
+                              value={loanGuarantors[gi].national_id}
+                              onChange={e => setLoanGuarantors(prev => prev.map((g, i) => i === gi ? { ...g, national_id: e.target.value } : g))}
+                              placeholder="National ID (NIN)"
+                              style={LOAN_FIELD_INPUT}
+                            />
+                            <input
+                              aria-label={`Guarantor ${gi + 1} phone`}
+                              type="tel"
+                              value={loanGuarantors[gi].phone}
+                              onChange={e => setLoanGuarantors(prev => prev.map((g, i) => i === gi ? { ...g, phone: e.target.value } : g))}
+                              placeholder="07..."
+                              style={LOAN_FIELD_INPUT}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {loanForm.fields.collateral && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, border: `1px solid ${T.border}`, borderRadius: 14, padding: 12 }}>
+                        <span style={LOAN_FIELD_LABEL}>
+                          {loanForm.labels.collateral?.label || 'Collateral'}
+                        </span>
+                        <input
+                          aria-label="Collateral type"
+                          value={loanCollateral.collateral_type}
+                          onChange={e => setLoanCollateral(prev => ({ ...prev, collateral_type: e.target.value }))}
+                          placeholder="Type (e.g. Motorcycle, Land)"
+                          style={LOAN_FIELD_INPUT}
+                        />
+                        <input
+                          aria-label="Collateral description"
+                          value={loanCollateral.description}
+                          onChange={e => setLoanCollateral(prev => ({ ...prev, description: e.target.value }))}
+                          placeholder="Description"
+                          style={LOAN_FIELD_INPUT}
+                        />
+                        <input
+                          aria-label="Collateral estimated value"
+                          type="number"
+                          value={loanCollateral.estimated_value}
+                          onChange={e => setLoanCollateral(prev => ({ ...prev, estimated_value: e.target.value }))}
+                          placeholder="Estimated value (UGX)"
+                          style={LOAN_FIELD_INPUT}
+                        />
+                        <input
+                          aria-label="Collateral owner"
+                          value={loanCollateral.owner_name}
+                          onChange={e => setLoanCollateral(prev => ({ ...prev, owner_name: e.target.value }))}
+                          placeholder="Owner name"
+                          style={LOAN_FIELD_INPUT}
+                        />
+                        <input
+                          aria-label="Collateral location"
+                          value={loanCollateral.location}
+                          onChange={e => setLoanCollateral(prev => ({ ...prev, location: e.target.value }))}
+                          placeholder="Location"
+                          style={LOAN_FIELD_INPUT}
+                        />
+                      </div>
+                    )}
+
+                    {loanForm.fields.declaration && (
+                      <label htmlFor="loan-declaration" style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer' }}>
+                        <input
+                          id="loan-declaration"
+                          type="checkbox"
+                          checked={loanDeclaration}
+                          onChange={e => setLoanDeclaration(e.target.checked)}
+                          style={{ marginTop: 3, width: 18, height: 18, flexShrink: 0 }}
+                        />
+                        <span style={{ fontSize: 13, color: T.sub, lineHeight: 1.5 }}>
+                          I confirm the information above is true, and I accept my SACCO&apos;s loan terms.
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                )}
+
                 <button disabled={actionLoading || (activeModal === 'loan' && (loanProducts.length === 0 || !selectedLoanProductId))} type="submit" style={{
                   width: '100%', padding: '16px', borderRadius: 16, background: T.blue, color: 'white',
                   fontSize: 16, fontWeight: 700, border: 'none', cursor: 'pointer',
