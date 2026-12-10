@@ -22,7 +22,7 @@ that never opens the new admin panel sees no change at all.
 | Member UI | `app/member/page.tsx` (loan sheet) |
 | Schema | `52_loan_status_rejected.sql`, `53_loan_application_form_fields.sql`, `54_loan_apply_form_fields.sql` |
 | Rollbacks | `supabase/rollbacks/5x_*.down.sql` |
-| Tests | `loan-form-policy-tests`, `loan-form-schema-tests`, `loan-apply-form-rpc-tests`, `loan-form-wiring-tests` |
+| Tests | `loan-form-policy-tests`, `loan-form-schema-tests`, `loan-apply-form-rpc-tests`, `loan-form-wiring-tests`, `loan-form-e2e-tests` |
 
 Four selectable starting points: **Minimal (current)**, **Standard**,
 **Full (paper form)**, **Collateral-based**.
@@ -170,7 +170,7 @@ for the mirror image of the reason above.
 
 | Check | Result |
 |---|---|
-| Full test suite (`SKIP_LIVE=1`) | **90 passed, 0 failed**, 21 skipped, 1 pre-existing known |
+| Full test suite (`SKIP_LIVE=1`) | **90 passed, 0 failed**, 22 skipped, 1 pre-existing known (113 files) |
 | Baseline before any change | 86 passed, 0 failed |
 | TypeScript (`tsc --noEmit`) | clean |
 | ESLint (all changed files) | 0 errors; 1 pre-existing warning in `member/page.tsx` |
@@ -178,5 +178,36 @@ for the mirror image of the reason above.
 | PGlite: migration 54 guardrails | 22 checks |
 | Policy model | 64 checks |
 | Wiring/static | 47 checks |
+| **End to end over real HTTP** | **51 checks** — `test/loan-form-e2e-tests.mjs`, see below |
+
+### What the end-to-end test actually exercises
+
+`test/loan-form-e2e-tests.mjs` boots a real `next dev` against
+`test/e2e/postgrest-shim.mjs`, a PostgREST-compatible HTTP shim over PGlite that
+loads the **real** migrations 52/53/54 plus the **real** production caller guard
+(`live-2026-11-30/32_money_rpc_caller_guard.sql`). Only the PostgREST wire is
+simulated; the route code, the policy code and the SQL are the shipped ones.
+
+It signs in as a member with the same session cookie the browser uses, takes a
+CSRF token from `/api/security/csrf`, and asserts:
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Unconfigured SACCO: minimal form, bare payload still accepted | 5 checks |
+| 2 | Admin lists (unconfigured) then applies the "Full" preset; audited | 7 checks |
+| 3 | Member is refused in turn for purpose, source, 2nd guarantor, collateral — and none of those refusals created a loan | 8 checks |
+| 4 | Complete application commits: loan, `amount_requested`, purpose, source, `LN-` number, 2 guarantors in order, collateral value as a number, declaration evidence | 15 checks |
+| 5 | The other SACCO is untouched and its member is not held to Alpha's form | 2 checks |
+| 6 | Posting your own `policy`/`form`/`minimal` in the body does not relax enforcement | 1 check |
+| 7 | A stale client sending now-hidden fields still succeeds, and the hidden values are **not** stored | 4 checks |
+| 8 | `status = 'rejected'` is now assignable — the exact write that raised 22P02 before migration 52 | 1 check |
+| 9 | Admin validation: bad state, bad preset, no token, cross-SACCO body ignored (own tenant wins), no rows written for the other SACCO, audit row on the admin's own SACCO | 8 checks |
+
+One finding worth recording: supabase-js sends both `columns=` and
+`on_conflict=` on an array upsert. The shim initially ignored `columns` as a
+filter and the guarantor capture failed *inside the route's documented
+best-effort path* — the loan still committed and only the guarantors went
+missing. That is the intended degradation, so the test now asserts the
+successful path explicitly rather than relying on the log.
 | Production build | succeeds (Google-font fetch fails offline — pre-existing, verified on the untouched tree) |
 | Live database | **not modified** |

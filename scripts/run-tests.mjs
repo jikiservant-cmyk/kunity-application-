@@ -42,6 +42,9 @@ const NEEDS_BUNDLER = new Set([
   'broadcast-recipients-e2e-tests.mjs',
   'health-probe-tests.mjs',
   'inline-feedback-tests.mjs',
+  // Boots a real `next dev` against a PGlite-backed PostgREST shim and drives
+  // the member/admin loan-form routes over HTTP end to end.
+  'loan-form-e2e-tests.mjs',
   'loan-products-route-tests.mjs',
   'money-engine-webhook-adversarial-tests.mjs',
   'najiki-contract-tests.mjs',
