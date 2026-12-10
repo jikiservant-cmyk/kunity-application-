@@ -42,20 +42,74 @@ never re-apply. Migration 52 adds the enum label. Verified live on 2026-12-10:
 ## Deployment order (do not reorder)
 
 ```
-1. DEPLOY THE APPLICATION CODE first
-2. APPLY migration 52
-3. APPLY migration 53
-4. APPLY migration 54
+1. APPLY migration 52   (rejected status)
+2. APPLY migration 53   (columns + capture tables)
+3. APPLY migration 54   (7-arg apply RPC)
+4. DEPLOY THE APPLICATION CODE
 ```
 
-**Why the app goes first:** the new route sends `p_purpose` and
-`p_source_of_repayment` to the RPC unconditionally. PostgREST resolves an RPC by
-argument name, so those calls **fail against the old 5-argument function**. The
-app must be live before 54 lands.
+**Migrations first, application second.** This is the opposite of what an
+earlier draft of this document said, and the earlier draft was wrong. It was
+verified by executing both directions against PGlite (script reproduced below):
 
-If you must apply the database first, apply **52 and 53 only** — both are safe
-against the old code. Hold **54** until the app is deployed. That split is the
-reason 54 is a separate file.
+| Database state | Old app (5 named args) | New app (7 named args) |
+|---|---|---|
+| 5-arg function only, 54 not applied | ✅ works | ❌ **`42883` function does not exist** |
+| 54 applied (7-arg + defaults; 5-arg dropped) | ✅ **works** — the 5 named args resolve to the surviving function, and the new args take their defaults | ✅ works |
+
+So applying 54 first is **zero-downtime in both directions**: the old
+deployment keeps taking loan applications while the new one is rolled out, and
+no request sees a missing function. Deploying the app first creates a window in
+which **every loan application fails with `42883`** — the member route sends
+`p_purpose` and `p_source_of_repayment` unconditionally.
+
+That unconditional send is deliberate and should stay: it keeps the call shape
+identical whether or not a SACCO configured a form. The cost is only that the
+schema must lead.
+
+52 and 53 are additive and safe against the old code on their own, so the
+migrations can be applied and left sitting there indefinitely before the deploy.
+
+### Reproducing the ordering proof
+
+```js
+// node order-check.mjs   (inside the repo, so PGlite resolves)
+import { PGlite } from '@electric-sql/pglite';
+const db = new PGlite();
+await db.exec(`CREATE SCHEMA kunity;
+CREATE FUNCTION kunity.member_apply_loan_for_product(
+  p_member_id uuid,p_organization_id uuid,p_product_id uuid,p_amount numeric,
+  p_idempotency_key text DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql AS $$ BEGIN RETURN '{"ok":1}'::jsonb; END $$;`);
+
+const call = (extra) => `SELECT kunity.member_apply_loan_for_product(
+  p_member_id=>gen_random_uuid(), p_organization_id=>gen_random_uuid(),
+  p_product_id=>gen_random_uuid(), p_amount=>100::numeric,
+  p_idempotency_key=>'k'${extra})`;
+
+// before 54: old app OK, new app 42883
+await db.query(call(''));                                   // ok
+await db.query(call(', p_purpose=>NULL::text, p_source_of_repayment=>NULL::text')); // throws
+
+// apply 54's shape, then both work
+await db.exec(`CREATE OR REPLACE FUNCTION kunity.member_apply_loan_for_product(
+  p_member_id uuid,p_organization_id uuid,p_product_id uuid,p_amount numeric,
+  p_idempotency_key text DEFAULT NULL,p_purpose text DEFAULT NULL,
+  p_source_of_repayment text DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql AS $$ BEGIN RETURN '{"ok":1}'::jsonb; END $$;
+DROP FUNCTION IF EXISTS kunity.member_apply_loan_for_product(uuid,uuid,uuid,numeric,text);`);
+await db.query(call(''));                                   // ok, resolves to 7-arg
+await db.query(call(', p_purpose=>NULL::text, p_source_of_repayment=>NULL::text')); // ok
+```
+
+### If the migrations cannot be applied first
+
+Rolling back the app is not needed: apply **52 and 53** (both safe against the
+old code), keep **54** in hand, and deploy the app in the same change window as
+54. The bad state to avoid is a running new app against a database without 54.
+If that happens, loan applications fail closed with `42883` — no money moves and
+no loan is created, but members see an error, so fix it by applying 54 (a
+`CREATE OR REPLACE` round trip) rather than by reverting the deployment.
 
 ### Applying 52
 
@@ -154,12 +208,13 @@ attached, which is visible and declinable. Full reasoning is in
 
 ## Rollback
 
-Reverse order: **54 → 53 → 52** (52 is documentation-only; the enum label cannot
-be removed and is harmless).
+App code first, then **54 → 53 → 52** (52 is documentation-only; the enum label
+cannot be removed and is harmless — leave it).
 
 `supabase/rollbacks/54_loan_apply_form_fields.down.sql` restores the exact
-5-argument function from file 47. Deploy the **older application code first**,
-for the mirror image of the reason above.
+5-argument function from file 47. On the way *back* the order inverts: roll the
+**application code back first**, then 54. (Mirror of the forward rule — the
+schema that is compatible with both deployments is 54 applied, not 54 reverted.)
 
 `53`'s rollback drops the guarantor/collateral tables and the five loan columns —
 **export them first**, the SELECTs are in the file header.
