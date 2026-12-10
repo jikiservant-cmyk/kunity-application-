@@ -7,6 +7,7 @@ import { getAdminAccessToken } from './admin-session';
 import TopupOverlay, { type TopupPrompt } from './TopupOverlay';
 import InlineNotice from '@/components/InlineNotice';
 import ProductsSettings from './ProductsSettings';
+import LoanFormSettings from './LoanFormSettings';
 import WithdrawalSettings from './WithdrawalSettings';
 import AdminOverview, { type AdminConsoleTab } from './AdminOverview';
 import AdminSmsWorkspace, { type AdminSmsRecipientType } from './AdminSmsWorkspace';
@@ -1302,6 +1303,8 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
 
               {can('settings:manage') && (<>
                 <ProductsSettings orgId={orgId} onToast={setToastMessage} />
+
+                <LoanFormSettings orgId={orgId} onToast={setToastMessage} />
 
                 <WithdrawalSettings orgId={orgId} onToast={setToastMessage} />
 

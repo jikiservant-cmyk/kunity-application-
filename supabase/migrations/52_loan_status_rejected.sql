@@ -1,0 +1,55 @@
+-- ============================================================================
+-- 52_loan_status_rejected.sql
+--
+-- FIXES A LIVE DEFECT: a loan can never be rejected.
+--
+-- THE DEFECT
+--
+--   kunity.loan_status is an ENUM with:
+--     pending, approved, disbursed, active, completed, defaulted, written_off
+--
+--   'rejected' is NOT in that list. But POST /api/admin/loans with
+--   status:'rejected' writes the string anyway (app/api/admin/loans/route.ts),
+--   and the column is typed kunity.loan_status, so PostgreSQL refuses it:
+--
+--     ERROR: 22P02 invalid input value for enum kunity.loan_status: "rejected"
+--
+--   Verified against the live database on 2026-12-10. Every "reject" in the
+--   admin console therefore fails. Worse, a declined loan stays 'pending'
+--   forever, and member_apply_loan_for_product() refuses a second application
+--   while any loan is pending — so a declined member can never re-apply.
+--
+-- WHY AN ENUM VALUE AND NOT A COLUMN CHANGE
+--
+--   Every other status the app writes already exists in the enum. Adding the
+--   missing member is the smallest change that makes the documented behaviour
+--   true. No row is touched, no type is widened, no constraint is relaxed.
+--
+-- SAFETY
+--
+--   * ALTER TYPE ... ADD VALUE IF NOT EXISTS is additive and idempotent.
+--   * New values are appended at the END of enumsortorder, so any ORDER BY on
+--     the enum that relies on declaration order keeps its current behaviour
+--     for every existing value.
+--   * Existing rows are untouched. The live database currently holds 0 loans,
+--     so nothing can be re-interpreted either way.
+--   * Deliberately NOT wrapped in BEGIN/COMMIT, matching file 44: on PG12+ a
+--     new enum value cannot be USED by the same transaction that adds it, so
+--     keeping this file to one statement keeps it re-runnable and order-safe.
+--   * This does not run inside a transaction with anything else, so there is
+--     nothing to roll back if a later file fails.
+--
+-- VERIFY AFTER APPLYING
+--
+--   SELECT 'rejected'::kunity.loan_status;            -- must succeed
+--   SELECT e.enumlabel
+--   FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+--   JOIN pg_namespace n ON n.oid = t.typnamespace
+--   WHERE n.nspname='kunity' AND t.typname='loan_status'
+--   ORDER BY e.enumsortorder;
+--
+-- ROLLBACK: supabase/rollbacks/52_loan_status_rejected.down.sql
+--           (documentation only — PostgreSQL cannot remove an enum value)
+-- ============================================================================
+
+ALTER TYPE kunity.loan_status ADD VALUE IF NOT EXISTS 'rejected';
