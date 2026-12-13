@@ -248,15 +248,48 @@ match the tenant that owns the payout row being settled. That is a cheap
 consistency check that catches mislabelled forgeries and misrouted legitimate
 notifications, and it works **today**, without any per-tenant secret.
 
+### Status: BUILT (this branch)
+
+Both parts are implemented, and the §5 design is what shipped:
+
+- `lib/payments/webhook-tenant-verifier.ts` — reads `tenantCode`/`tenantId`,
+  resolves `public.tenants.webhook_secret_encrypted` for that tenant, tries the
+  tenant secret first and then the application secret, and refuses if neither
+  verifies.
+- `app/api/webhooks/najiki/route.ts` — the local single-secret verifier is
+  **gone**; the route calls the tenant-aware one. The payout branch now compares
+  the body's tenant against the organization that owns the payout row and
+  returns **403** on a mismatch.
+- `test/pentest-tenant-webhook-verifier-tests.mjs` — **29/29**, including the
+  cross-tenant forgery itself.
+- `test/pentest-najiki-webhook-tests.mjs` — **24/24**. Sections 3 and 4 of this
+  suite used to assert the vulnerability as passing checks ("the receiver
+  resolves ONE secret, not one per SACCO"). They are inverted into regression
+  guards that must never become true again.
+
+Two properties are deliberately preserved, because getting them wrong is worse
+than the bug being fixed:
+
+1. **The application secret still verifies.** Every tenant has no secret today,
+   so if this stopped, NaJiki's empty payout fallback list would turn each 401
+   into `failed_exhausted` and that SACCO would silently stop receiving payouts.
+2. **An undecryptable tenant secret degrades instead of failing.** A rotated
+   `KUNITY_SECRETS_KEY` must not take the whole webhook down; we fall back to the
+   application secret (the pre-existing behaviour) and log a warning.
+
 ---
 
 ## 6. Rollout ordering — revised
 
 Because of §3:
 
-1. **Do not distribute per-tenant webhook secrets before the tenant-aware
-   verifier exists.** Otherwise a wrong or missing secret silently stops that
-   SACCO's payout notifications.
+1. ~~Do not distribute per-tenant webhook secrets before the tenant-aware
+   verifier exists.~~ **The verifier now exists (§5), so this prerequisite is
+   met.** The ordering below still applies: provision secrets one SACCO at a
+   time and confirm delivery before moving on. Note that there is still **no
+   endpoint to issue a per-tenant webhook secret** — NaJiki's
+   `generateTenantWebhookSecret()` has no API surface — so this remains a
+   manual, deliberate step rather than a rollout button.
 2. API keys (already shipped) are unaffected — they authenticate inbound calls
    and have no bearing on webhook delivery. **Migration 55 is now applied
    (§0b), so per-SACCO API keys can be entered in the admin UI today.** All

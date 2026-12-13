@@ -103,9 +103,28 @@ const { register } = await import('node:module');
 register(
   'data:text/javascript,' +
     encodeURIComponent(`
+import { existsSync as fileExists } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
 export async function resolve(specifier, context, nextResolve) {
   if (specifier === '@supabase/supabase-js') {
     return { url: ${JSON.stringify(stubUrl)}, shortCircuit: true };
+  }
+  // The route imports the tenant-aware verifier through the tsconfig alias
+  // '@/lib/...', which is how every other app route imports lib code. Node has
+  // no idea what '@/' means, so map it to the repository root and resolve the
+  // extensionless .ts file the way TypeScript would.
+  if (specifier.startsWith('@/')) {
+    const base = new URL(specifier.slice(2), ${JSON.stringify(ROOT)}).href;
+    for (const candidate of [base, base + '.ts', base + '.tsx', base + '/index.ts']) {
+      try {
+        if (fileExists(fileURLToPath(candidate))) {
+          return { url: candidate, shortCircuit: true };
+        }
+      } catch {
+        // fall through to the next candidate
+      }
+    }
   }
   // Next's package has no "exports" map that Node's ESM resolver accepts for
   // the extensionless specifier used in app source; point at the real file.

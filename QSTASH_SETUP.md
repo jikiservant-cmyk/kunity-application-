@@ -168,3 +168,69 @@ The route is only reachable by something that can prove itself:
 
 Verified by `test/qstash-auth-tests.mjs` — **19/19**, driving the real
 `@upstash/qstash` `Receiver`, signing real JWTs with the real algorithm.
+
+---
+
+## 6. Current live state — verified 2026-12-13, and what it cost
+
+This section exists because the rest of this document describes how to wire the
+scheduler, and for a while **nobody had**. Reading the plan is not the same as
+the plan being live, so here is the measured state.
+
+### What is live right now
+
+`cron.job` in project `vzvtirgkjvhnnqwmpsbj` contains five jobs:
+
+| Job | Schedule | Kind |
+|---|---|---|
+| `auto-complete-stale-events-hourly` | `55 * * * *` | pg_cron |
+| `birthday-sms-daily-0600utc` | `0 6 * * *` | pg_cron |
+| `process-inactive-30-days-followups-daily` | `10 2 * * *` | pg_cron |
+| `refresh-consecutive-event-flags-daily` | `20 2 * * *` | pg_cron |
+| `refresh-inactive-30-days-daily` | `0 2 * * *` | pg_cron |
+
+**None of them is a payout worker.** There is no `vercel.json`, no
+`netlify.toml` and no scheduled Netlify function, so `/api/cron/tick` and
+`/api/cron/payouts` are reachable but never called on a schedule.
+
+### What that cost
+
+A payout for `k-unity-sac` (UGX 1,000, ref `0944d94e-c9b4-435d-a874-dd97b44773e4`)
+was claimed at `2026-12-13 04:30:09` and had no outcome recorded. It sat in
+`sending` for **18.5 hours** before anyone looked.
+
+It is not a silent loss — every piece of detection worked:
+
+- `kunity.payout_queue_health()` reported `unreconcilable: 1,
+  oldest_unreconcilable_age_seconds: 66760`;
+- `kunity.v_payouts_needing_review` listed the exact row with a plain-English
+  `review_reason`;
+- `checkMoneyHealth` was written to raise `payouts_unreconcilable` as critical.
+
+Nothing ran step 3, and even if it had, `raiseAlert` is **log-only unless
+`OPS_ALERT_WEBHOOK` is set** (`lib/ops-alerts.ts`). A log line nobody is reading
+is not an alert. That is the whole failure: correct detection, no delivery.
+
+### What is now in the code (this branch)
+
+- `GET /api/admin/payout-review` — the operator screen that was missing. It
+  lists unreconcilable payouts with member, amount, age and why each needs a
+  human. It is **deliberately read-only**: a payout in this state has an unknown
+  provider outcome, so reversing or re-sending from a button would be a guess.
+- `checkMoneyHealth` now throttles repeat alerts per code (first occurrence
+  always pages, then at most every 6 hours) and reports the age in hours with an
+  `overdue` flag past 24 hours.
+- The NaJiki webhook verifies per-tenant secrets, which is a prerequisite for
+  ever giving a SACCO its own webhook secret.
+
+### What is still required, and cannot be done from the repository
+
+1. **Create the QStash schedule against `/api/cron/tick`** (§2). Until this
+   exists, a payout whose request dies mid-send is only rescued by the next
+   withdrawal or by a human.
+2. **Set `OPS_ALERT_WEBHOOK` to an HTTPS destination a person watches**, and
+   confirm a test alert actually arrives. Without it, every alert in
+   `lib/ops-alerts.ts` is a log line.
+3. **Monitor for the absence of ticks.** A cron cannot alert on its own absence;
+   the 18-hour gap above was invisible precisely because everything that would
+   have complained was itself part of the thing that was not running.

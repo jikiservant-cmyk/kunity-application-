@@ -31,6 +31,38 @@ import type { SupabaseClient } from '@supabase/supabase-js';
  *   enough to page someone, and it cannot run up a bill.
  */
 
+/**
+ * Re-alert an unresolved condition, but not on every tick.
+ *
+ * WHY THIS IS NEEDED
+ *
+ *   checkMoneyHealth runs every few minutes. A condition that needs a human —
+ *   an unreconcilable payout, say — used to be reported once per invocation and
+ *   therefore every few minutes, which trains people to ignore it. Worse, on a
+ *   deployment where the scheduler is not wired the check never ran at all and
+ *   nothing was said for 18 hours.
+ *
+ *   This throttles by code so a standing problem is repeated on a human cadence
+ *   (hours), not a machine one (minutes), and the FIRST occurrence always
+ *   pages. In-process state only: a cold start re-pages, which is correct for
+ *   something that still needs a human.
+ */
+const ALERT_REPEAT_MS = 6 * 60 * 60 * 1000;
+const lastAlertedAt = new Map<string, number>();
+
+/** Exposed for tests: forget which alerts have fired. */
+export function resetAlertThrottle(): void {
+  lastAlertedAt.clear();
+}
+
+function shouldAlertNow(code: string, now: number): boolean {
+  const last = lastAlertedAt.get(code);
+  if (last !== undefined && now - last < ALERT_REPEAT_MS) return false;
+  if (lastAlertedAt.size > 500) lastAlertedAt.clear();
+  lastAlertedAt.set(code, now);
+  return true;
+}
+
 export type AlertSeverity = 'info' | 'warning' | 'critical';
 
 export interface OpsAlert {
@@ -161,20 +193,36 @@ export async function checkMoneyHealth(
     unreconcilableAge === null || unreconcilableAge === undefined ? null : Number(unreconcilableAge);
 
   if (unreconcilable > 0) {
-    await raiseAlert({
-      severity: 'critical',
-      code: 'payouts_unreconcilable',
-      message:
-        `${unreconcilable} payout(s) have no provider reference and can never be reconciled ` +
-        `automatically. The member may have been debited without being paid. ` +
-        `Check each member's phone and NaJiki's record, then reverse deliberately if unpaid.`,
-      details: {
-        unreconcilable,
-        oldest_age_seconds: result.oldestUnreconcilableAgeSeconds,
-        view: 'kunity.v_payouts_needing_review',
-      },
-    });
-    result.raised.push('payouts_unreconcilable');
+    // This state is terminal: no waiting, retrying or polling resolves it. Only
+    // a human comparing NaJiki's record with the member's phone can. So it keeps
+    // alerting until the row leaves the view, at a cadence that stays noticeable
+    // (see shouldAlertNow) instead of one that is ignored.
+    const ageHours =
+      result.oldestUnreconcilableAgeSeconds === null
+        ? null
+        : Math.round((result.oldestUnreconcilableAgeSeconds / 3600) * 10) / 10;
+
+    if (shouldAlertNow('payouts_unreconcilable', Date.now())) {
+      await raiseAlert({
+        severity: 'critical',
+        code: 'payouts_unreconcilable',
+        message:
+          `${unreconcilable} payout(s) have no provider reference and can never be reconciled ` +
+          `automatically. The member may have been debited without being paid` +
+          `${ageHours !== null ? ` (oldest: ${ageHours}h ago)` : ''}. ` +
+          `Check each member's phone and NaJiki's record, then reverse deliberately if unpaid.`,
+        details: {
+          unreconcilable,
+          oldest_age_seconds: result.oldestUnreconcilableAgeSeconds,
+          oldest_age_hours: ageHours,
+          view: 'kunity.v_payouts_needing_review',
+          // A standing alarm that has been ignored is not just stale information,
+          // it is money that has been missing for a day. Say so.
+          overdue: ageHours !== null && ageHours >= 24,
+        },
+      });
+      result.raised.push('payouts_unreconcilable');
+    }
   }
 
   if (result.staleClaimed > 0) {
