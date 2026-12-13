@@ -7,6 +7,7 @@ import { createClient } from '@supabase/supabase-js';
 import { messagingLimiter } from '@/lib/rate-limit';
 import { normalizeNajikiBaseUrl } from '@/lib/najiki-url';
 import { internalApiError } from '@/lib/api-error';
+import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 
 // API-key SMS gateway. Sends through NaJiki (POST /api/messaging/send); NaJiki owns the
 // Africa's Talking dispatch and the sms_messages log.
@@ -142,11 +143,32 @@ export async function POST(req: NextRequest) {
     //    NaJiki queues each message and answers 202 with its smsId. A later delivery failure
     //    arrives as an SMS_DELIVERY_UPDATE webhook, which refunds that recipient's charge.
     const najikiUrl = process.env.NAJIKI_API_URL;
-    const najikiKey = process.env.NAJIKI_API_KEY;
     const najikiAppCode = process.env.NAJIKI_APPLICATION_CODE || 'sacco';
+
+    // WHICH credential bills this SACCO's bulk SMS. Resolved BEFORE the wallet is
+    // debited, so a SACCO whose own key cannot be read is refused while it still
+    // has its money. With no per-SACCO key configured this is the shared
+    // NAJIKI_API_KEY — unchanged behaviour.
+    //
+    // This route previously read the shared key inline, which is why it was the
+    // one SACCO-scoped SMS path a provisioned SACCO would have broken on.
+    const credential = await resolveNajikiCredentialForOrganization(supabaseAdmin, tenant.id);
+    for (const warning of credential.warnings) console.warn(warning);
+    const najikiKey = credential.apiKey;
+
     if (!najikiUrl || !najikiKey) {
-      console.error('[messaging] NaJiki is not configured (NAJIKI_API_URL / NAJIKI_API_KEY). Request rejected (fail-closed).');
-      return NextResponse.json({ error: 'SMS service unavailable: NaJiki gateway is not configured on server' }, { status: 503 });
+      console.error(
+        `[messaging] NaJiki is not configured (source=${credential.source}, ` +
+          `refused=${credential.refused === true}). Request rejected (fail-closed).`
+      );
+      return NextResponse.json(
+        {
+          error: credential.refused
+            ? 'This SACCO has a NaJiki credential that cannot be read. No SMS were sent and nothing was charged.'
+            : 'SMS service unavailable: NaJiki gateway is not configured on server',
+        },
+        { status: 503 }
+      );
     }
     const najikiBase = normalizeNajikiBaseUrl(najikiUrl);
 

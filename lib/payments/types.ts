@@ -89,7 +89,17 @@ export interface PayoutResult {
 
 export interface PaymentProvider {
   name: string;
-  createPaymentIntent(amount: number, currency: string, metadata?: any): Promise<PaymentIntent>;
+  createPaymentIntent(
+    amount: number,
+    currency: string,
+    metadata?: any,
+    /**
+     * Optional SACCO-scoped credential. Resolved by the CALLER (route), because
+     * resolving it needs a service-role client and a provider module must not own
+     * database access. Omitted => shared NAJIKI_API_KEY, unchanged behaviour.
+     */
+    credentials?: { apiKey?: string | null }
+  ): Promise<PaymentIntent>;
   /**
    * Send money out. Optional because a provider may not support withdrawals;
    * callers must treat its absence as "cannot pay out", never as "paid".

@@ -37,6 +37,7 @@
 import { resolveNajikiBaseUrl } from '../najiki-url';
 import { raiseAlert } from '../ops-alerts';
 import { resolveNajikiTenantCode } from './tenant-code';
+import { resolveNajikiCredential, resolveNajikiCredentialForOrganization } from './tenant-credentials';
 
 /**
  * Timeout for ONE provider status call.
@@ -132,7 +133,18 @@ export interface DepositReconcileDeps {
  */
 export async function defaultFetchDepositStatus(
   reference: string,
-  tenantCode: string
+  tenantCode: string,
+  /**
+   * The SACCO this deposit belongs to, and an optional service-role client.
+   *
+   * Both optional so the injectable `fetchStatus` seam and every existing test
+   * double with signature `(reference, tenantCode)` keep working untouched.
+   * When supplied, the lookup authenticates with that SACCO's own NaJiki key
+   * instead of the shared one — otherwise a provisioned SACCO's deposits would
+   * stop being reconciled against NaJiki.
+   */
+  organizationId?: string | null,
+  resolveDb?: any
 ): Promise<ProviderDepositState> {
   let apiUrl: string;
   try {
@@ -143,9 +155,20 @@ export async function defaultFetchDepositStatus(
     return { ok: false, httpStatus: 0, error: message };
   }
 
-  const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
+  const credential = resolveDb
+    ? await resolveNajikiCredentialForOrganization(resolveDb, organizationId ?? null)
+    : resolveNajikiCredential(null, {});
+  for (const warning of credential.warnings) console.warn(warning);
+  const apiKey = (credential.apiKey || '').trim();
+
   if (!apiKey) {
-    return { ok: false, httpStatus: 0, error: 'NAJIKI_API_KEY is not configured' };
+    return {
+      ok: false,
+      httpStatus: 0,
+      error: credential.refused
+        ? 'This SACCO has a NaJiki credential that cannot be read; refusing to reconcile its deposit'
+        : 'NAJIKI_API_KEY is not configured',
+    };
   }
 
   try {
@@ -356,7 +379,12 @@ export async function reconcilePendingDeposits(
     const reference = String(row.internal_reference);
     const expected = Number(row.amount);
 
-    const result = await fetchStatus(reference, tenant.tenantCode);
+    // Pass the SACCO (and the client) so a provisioned tenant's deposit is read
+    // with its own key. An injected fetchStatus keeps its `(reference, code)`
+    // shape and is unaffected.
+    const result = deps.fetchStatus
+      ? await fetchStatus(reference, tenant.tenantCode)
+      : await defaultFetchDepositStatus(reference, tenant.tenantCode, organizationId, db);
 
     if (!result.ok) {
       outcomes.push({

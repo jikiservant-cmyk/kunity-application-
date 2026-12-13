@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
+import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 import { createServerClient } from "@supabase/ssr";
 import { verifyAdminAndTenant } from '@/lib/admin-auth';
 import { smsSendLimiter } from '@/lib/rate-limit';
@@ -117,7 +118,8 @@ export async function POST(req: NextRequest) {
 
     // Double check status with Najiki
     const apiUrl = resolveNajikiBaseUrl();
-    const apiKey = process.env.NAJIKI_API_KEY || "";
+    // Placeholder; the tenant-scoped credential below replaces it before any call.
+    let apiKey = '';
     // NaJiki (GET /api/payments/[reference]) returns 404 for a tenant-scoped payment unless the
     // request names the same tenant code. Without this, every confirmation failed.
     // Same resolver as the create path. This used to fall back to `tenantId`
@@ -132,6 +134,23 @@ export async function POST(req: NextRequest) {
       );
     }
     const najikiTenantCode: string = tenantResolution.tenantCode;
+
+    // WHICH credential may ask NaJiki about this top-up. The SACCO's own key when
+    // provisioned; otherwise the shared one, exactly as before. Resolved after we
+    // know which SACCO the payment request belongs to, before the network call.
+    const confirmCredential = await resolveNajikiCredentialForOrganization(supabaseAdmin, tenantId);
+    for (const warning of confirmCredential.warnings) console.warn(warning);
+    apiKey = confirmCredential.apiKey || '';
+    if (!apiKey) {
+      return NextResponse.json(
+        {
+          error: confirmCredential.refused
+            ? 'This SACCO has a NaJiki credential that cannot be read, so the top-up cannot be confirmed. No credits were added.'
+            : 'NaJiki is not configured on the server, so the top-up cannot be confirmed. No credits were added.',
+        },
+        { status: 503 }
+      );
+    }
     const najikiRes = await fetch(
       `${apiUrl}/api/payments/${encodeURIComponent(intentId)}?tenantCode=${encodeURIComponent(najikiTenantCode)}`,
       {

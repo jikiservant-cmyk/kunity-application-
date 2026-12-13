@@ -13,6 +13,8 @@ import AdminOverview, { type AdminConsoleTab } from './AdminOverview';
 import AdminSmsWorkspace, { type AdminSmsRecipientType } from './AdminSmsWorkspace';
 import AccountSecuritySettings from './AccountSecuritySettings';
 import StaffSettings from './StaffSettings';
+import NajikiCredentialSettings from './NajikiCredentialSettings';
+import SettingsTabs, { SETTINGS_TABS, type SettingsTabKey } from './SettingsTabs';
 import { AdminBadge, AdminButton, AdminPageHeader, AdminPanel, adminUiStyles as ui } from './AdminUi';
 import { hasAdminPermission, type AdminPermission } from '@/lib/admin-roles';
 import styles from './AdminConsole.module.css';
@@ -64,7 +66,22 @@ const BOOK_REPORTS: { key: string; label: string; description: string; Icon: Luc
   { key: 'sms', label: 'SMS Message Log', description: 'Every message sent by this SACCO with its event type, delivery status and cost.', Icon: MessageSquare },
 ];
 
-export default function AdminConsole({ initialTab = 'overview' }: { initialTab?: AdminConsoleTab }) {
+export default function AdminConsole({
+  initialTab = 'overview',
+  settingsSection,
+}: {
+  initialTab?: AdminConsoleTab;
+  /**
+   * Which settings group to render on the 'tenant' tab.
+   *
+   * Settings used to be one long scroll of seven panels. Each /admin/settings/*
+   * route passes one section here so it renders a single group, while sharing
+   * this component's session, permission and organization loading rather than
+   * reimplementing it. `undefined` (the legacy /admin/settings route) renders
+   * every section, so nothing that links to the old path breaks.
+   */
+  settingsSection?: SettingsTabKey;
+}) {
   const router = useRouter();
 
   // State Management
@@ -669,6 +686,10 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
   const adminInitials = adminDisplayName.split(/\s+/).slice(0, 2).map((part: string) => part[0]).join('').toUpperCase() || 'AD';
   const currentRole = typeof adminProfile?.role === 'string' ? adminProfile.role : null;
   const can = (permission: AdminPermission) => hasAdminPermission(currentRole, permission);
+
+  // Which settings group is on screen. With no `settingsSection` every group is
+  // visible, which is the legacy all-in-one /admin/settings page.
+  const show = (section: SettingsTabKey) => !settingsSection || settingsSection === section;
   const visibleNavItems = ADMIN_NAV_ITEMS.filter((item) => {
     if (item.key === 'overview' || item.key === 'members' || item.key === 'tenant') return can('console:view');
     if (item.key === 'approvals') return can('members:manage');
@@ -1272,10 +1293,28 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
           <div className={ui.page}>
             <AdminPageHeader
               eyebrow="Workspace administration"
-              title={can('settings:manage') ? 'Tenant Isolation & Cooperative Settings' : 'Account & Team Settings'}
-              description={can('settings:manage')
-                ? 'Account security, staff roles, product configuration, withdrawal controls, and the member join link.'
-                : 'Manage your sign-in credentials and review your staff access.'}
+              title={
+                settingsSection
+                  ? SETTINGS_TABS.find((t) => t.key === settingsSection)?.label || 'Settings'
+                  : can('settings:manage')
+                    ? 'Tenant Isolation & Cooperative Settings'
+                    : 'Account & Team Settings'
+              }
+              description={
+                settingsSection
+                  ? settingsSection === 'sacco'
+                    ? 'Who this SACCO is, the link members join with, and the NaJiki credential its money movements use.'
+                    : settingsSection === 'money'
+                      ? 'What members may withdraw, and the ceilings that apply per transaction and per day.'
+                      : settingsSection === 'lending'
+                        ? 'The loan application form members fill in, and the savings products behind it.'
+                        : settingsSection === 'people'
+                          ? 'Staff accounts for this SACCO and exactly what each person is allowed to do.'
+                          : 'Your own sign-in details and password.'
+                  : can('settings:manage')
+                    ? 'Account security, staff roles, product configuration, withdrawal controls, and the member join link.'
+                    : 'Manage your sign-in credentials and review your staff access.'
+              }
             >
               <div className={ui.statCard}>
                 <span className={ui.statIcon}><Shield size={19} strokeWidth={1.8} /></span>
@@ -1287,13 +1326,21 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
               </div>
             </AdminPageHeader>
 
-            <div className={ui.stack}>
-              <AccountSecuritySettings
-                email={adminProfile?.email || sessionUser?.email || ''}
-                onToast={setToastMessage}
-              />
+            {/* Section navigation. Hidden on the legacy all-in-one route so that
+                path keeps behaving exactly as it did. */}
+            {settingsSection && <SettingsTabs current={settingsSection} />}
 
-              {can('staff:manage') && (
+            <div className={ui.stack}>
+              {/* show() renders a panel only when its group is active. With no
+                  settingsSection every group is active, which is the old page. */}
+              {show('security') && (
+                <AccountSecuritySettings
+                  email={adminProfile?.email || sessionUser?.email || ''}
+                  onToast={setToastMessage}
+                />
+              )}
+
+              {show('people') && can('staff:manage') && (
                 <StaffSettings
                   orgId={orgId}
                   currentUserId={adminProfile?.id || sessionUser?.id || ''}
@@ -1301,12 +1348,20 @@ export default function AdminConsole({ initialTab = 'overview' }: { initialTab?:
                 />
               )}
 
-              {can('settings:manage') && (<>
+              {show('lending') && can('settings:manage') && (
                 <ProductsSettings orgId={orgId} onToast={setToastMessage} />
+              )}
 
+              {show('lending') && can('settings:manage') && (
                 <LoanFormSettings orgId={orgId} onToast={setToastMessage} />
+              )}
 
+              {show('money') && can('settings:manage') && (
                 <WithdrawalSettings orgId={orgId} onToast={setToastMessage} />
+              )}
+
+              {show('sacco') && can('settings:manage') && (<>
+                <NajikiCredentialSettings onToast={setToastMessage} />
 
                 <AdminPanel
                   eyebrow="Membership growth"

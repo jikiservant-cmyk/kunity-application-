@@ -16,6 +16,7 @@ import {
 } from '@/lib/sms-bundles';
 import { paymentIntentLimiter } from '@/lib/rate-limit';
 import { normalizeNajikiBaseUrl, resolveNajikiBaseUrl } from '@/lib/najiki-url';
+import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 
 export async function POST(req: NextRequest) {
   try {
@@ -230,6 +231,13 @@ export async function POST(req: NextRequest) {
     }
     const tenantCode = String(tenantData.code).trim();
 
+    // WHICH credential authenticates the classification lookup below. This is a
+    // SACCO's own top-up, so it uses that SACCO's key when one is provisioned.
+    // Resolved here rather than inline so the failure is a clear message instead
+    // of a silent Bearer with an empty string.
+    const topupCredential = await resolveNajikiCredentialForOrganization(supabaseAdmin, tenantId);
+    for (const warning of topupCredential.warnings) console.warn(warning);
+
     // SMS WALLET FIX (2026-10-13): write the pending ledger row BEFORE asking NaJiki for a
     // payment. Before, the row was written after the call and its insert result was ignored.
     // If that insert failed, the admin could pay NaJiki with nothing to credit later.
@@ -262,7 +270,7 @@ export async function POST(req: NextRequest) {
         tenantCode: tenantCode,
         paymentTypeCode: 'BUY_SMS',
         reference: localRef
-      });
+      }, { apiKey: topupCredential.apiKey });
     } catch (gatewayErr: any) {
       // The pending row stays. If NaJiki did take a payment, its webhook or the confirm route
       // still credits it. A pending row with no NaJiki payment credits nothing.
@@ -356,7 +364,7 @@ export async function POST(req: NextRequest) {
         const apiUrl = resolveNajikiBaseUrl();
         const classificationRes = await fetch(
           `${apiUrl}/api/payments/${encodeURIComponent(najikiRef)}?tenantCode=${encodeURIComponent(tenantCode)}`,
-          { headers: { Authorization: `Bearer ${process.env.NAJIKI_API_KEY || ''}` } },
+          { headers: { Authorization: `Bearer ${topupCredential.apiKey || ''}` } },
         );
         if (classificationRes.ok) {
           const classification = await classificationRes.json();
