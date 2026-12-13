@@ -16,6 +16,7 @@ import {
 } from '@/lib/sms-bundles';
 import { paymentIntentLimiter } from '@/lib/rate-limit';
 import { normalizeNajikiBaseUrl, resolveNajikiBaseUrl } from '@/lib/najiki-url';
+import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 
 export async function POST(req: NextRequest) {
   try {
@@ -230,6 +231,33 @@ export async function POST(req: NextRequest) {
     }
     const tenantCode = String(tenantData.code).trim();
 
+    // WHICH credential authenticates the classification lookup below. This is a
+    // SACCO's own top-up, so it uses that SACCO's key when one is provisioned.
+    // Resolved here rather than inline so the failure is a clear message instead
+    // of a silent Bearer with an empty string.
+    const topupCredential = await resolveNajikiCredentialForOrganization(supabaseAdmin, tenantId);
+    for (const warning of topupCredential.warnings) console.warn(warning);
+
+    // Refuse BEFORE writing the pending ledger row or asking for a mobile-money
+    // prompt. If this SACCO's own key is unreadable, `createPaymentIntent` below
+    // gets an empty apiKey and NaJiki rejects the request — but by then the admin
+    // has already been shown a prompt to approve on their phone. Failing here
+    // means nothing to undo.
+    if (!topupCredential.apiKey) {
+      console.error(
+        `[SMS Topup API] No usable NaJiki credential for tenant ${tenantId} ` +
+          `(source=${topupCredential.source}, refused=${topupCredential.refused === true}).`
+      );
+      return NextResponse.json(
+        {
+          error: topupCredential.refused
+            ? 'This SACCO has a NaJiki key that cannot be read, so an SMS top-up cannot be paid for. No money was taken.'
+            : 'NaJiki is not configured on the server, so an SMS top-up cannot be paid for. No money was taken.',
+        },
+        { status: 503 }
+      );
+    }
+
     // SMS WALLET FIX (2026-10-13): write the pending ledger row BEFORE asking NaJiki for a
     // payment. Before, the row was written after the call and its insert result was ignored.
     // If that insert failed, the admin could pay NaJiki with nothing to credit later.
@@ -262,7 +290,7 @@ export async function POST(req: NextRequest) {
         tenantCode: tenantCode,
         paymentTypeCode: 'BUY_SMS',
         reference: localRef
-      });
+      }, { apiKey: topupCredential.apiKey });
     } catch (gatewayErr: any) {
       // The pending row stays. If NaJiki did take a payment, its webhook or the confirm route
       // still credits it. A pending row with no NaJiki payment credits nothing.
@@ -356,7 +384,7 @@ export async function POST(req: NextRequest) {
         const apiUrl = resolveNajikiBaseUrl();
         const classificationRes = await fetch(
           `${apiUrl}/api/payments/${encodeURIComponent(najikiRef)}?tenantCode=${encodeURIComponent(tenantCode)}`,
-          { headers: { Authorization: `Bearer ${process.env.NAJIKI_API_KEY || ''}` } },
+          { headers: { Authorization: `Bearer ${topupCredential.apiKey || ''}` } },
         );
         if (classificationRes.ok) {
           const classification = await classificationRes.json();

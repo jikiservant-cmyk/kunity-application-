@@ -23,6 +23,18 @@ export interface PayoutRequest {
   description?: string;
   providerCode?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Kunity organization this payout belongs to, used ONLY to select which NaJiki
+   * credential sends it (lib/payments/tenant-credentials.ts).
+   *
+   * Optional on purpose. Callers that have not been updated, and every unit test
+   * that builds a request by hand, keep working unchanged: absent means "no
+   * per-SACCO key lookup", which sends the shared application key — exactly the
+   * behaviour before per-SACCO credentials existed. Optional also means this is
+   * not a new requirement on a money path; getting it wrong can only select a
+   * credential, never bypass a validation.
+   */
+  organizationId?: string | null;
 }
 
 export interface PayoutResult {
@@ -77,7 +89,17 @@ export interface PayoutResult {
 
 export interface PaymentProvider {
   name: string;
-  createPaymentIntent(amount: number, currency: string, metadata?: any): Promise<PaymentIntent>;
+  createPaymentIntent(
+    amount: number,
+    currency: string,
+    metadata?: any,
+    /**
+     * Optional SACCO-scoped credential. Resolved by the CALLER (route), because
+     * resolving it needs a service-role client and a provider module must not own
+     * database access. Omitted => shared NAJIKI_API_KEY, unchanged behaviour.
+     */
+    credentials?: { apiKey?: string | null }
+  ): Promise<PaymentIntent>;
   /**
    * Send money out. Optional because a provider may not support withdrawals;
    * callers must treat its absence as "cannot pay out", never as "paid".

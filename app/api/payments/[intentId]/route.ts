@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeNajikiBaseUrl, resolveNajikiBaseUrl } from '@/lib/najiki-url';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
+import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 import { isKunityPlaceholderReference } from '@/lib/payments/reference-shape';
 import { isProviderTransportFailure, PROVIDER_SLOW_NOTE } from '@/lib/payments/provider-status';
 
@@ -186,7 +187,26 @@ export async function GET(
     }
 
     const apiUrl = resolveNajikiBaseUrl();
-    const apiKey = process.env.NAJIKI_API_KEY || "";
+    // WHICH credential may read this payment's status. Resolved for the SACCO
+    // that owns the request row, so a provisioned SACCO's status is read with
+    // its own key rather than the shared one. No per-SACCO key => shared key and
+    // the previous behaviour exactly.
+    const statusCredential = await resolveNajikiCredentialForOrganization(
+      supabaseAdmin,
+      requestRecord.organization_id
+    );
+    for (const warning of statusCredential.warnings) console.warn(warning);
+    const apiKey = statusCredential.apiKey || "";
+    if (!apiKey) {
+      return NextResponse.json(
+        {
+          error: statusCredential.refused
+            ? 'This SACCO has a NaJiki credential that cannot be read, so payment status cannot be checked.'
+            : 'Payment status is unavailable: the NaJiki gateway is not configured on the server.',
+        },
+        { status: 503 }
+      );
+    }
     // NaJiki returns 404 for a tenant-scoped payment unless the caller names the
     // same tenant code that was sent when the payment was created. Resolve it
     // through the SAME one resolver the create path uses.

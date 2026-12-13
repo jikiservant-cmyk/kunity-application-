@@ -57,7 +57,12 @@ export interface DispatcherDeps {
   /** service-role client bound to the kunity schema. */
   db: any;
   /** Optional override for the reconciliation read, mostly for tests. */
-  statusFetcher?: (reference: string) => Promise<PayoutResult>;
+  /**
+   * The second argument is the SACCO the payout belongs to, so a provisioned
+   * SACCO's status is read with ITS key. It is optional in the type so existing
+   * test doubles written as `async () => ({...})` keep type-checking.
+   */
+  statusFetcher?: (reference: string, organizationId?: string) => Promise<PayoutResult>;
   /** Optional override, mostly for tests. */
   sender?: (req: {
     tenantCode: string;
@@ -454,6 +459,10 @@ export async function dispatchPendingPayouts(
     const send = deps.sender ?? sendPayout;
     const result = await send({
       tenantCode: String(tenant.tenantCode),
+      // Lets the payout use THIS SACCO's NaJiki key when it has one. Absent on
+      // a test double's request is harmless: no second argument is passed to it
+      // and it never reads this field.
+      organizationId: row.organization_id,
       amount: Number(row.amount),
       currency: row.currency || 'UGX',
       phoneNumber: row.destination_phone,
@@ -470,7 +479,10 @@ export async function dispatchPendingPayouts(
         journalEntryId: row.journal_entry_id,
         kunityPayoutId: row.id,
       },
-    });
+    // Only the real sender takes a client; a test double is called with one
+    // argument above. Passing `db` here lets sendPayout resolve the SACCO's own
+    // credential and changes nothing else.
+    }, deps.sender ? undefined : db);
 
     // Say why. Before this, a refused send produced an error string that was
     // wrapped in an outcome object and dropped: no log line, no alert, nothing
@@ -533,7 +545,7 @@ export async function reconcileUnconfirmedPayouts(
   olderThanMs = RECONCILE_AFTER_MS
 ): Promise<PayoutOutcome[]> {
   const { db } = deps;
-  const statusFetcher = deps.statusFetcher ?? fetchPayoutStatus;
+  const statusFetcher = deps.statusFetcher;
   const outcomes: PayoutOutcome[] = [];
 
   const { data: rows, error } = await db
@@ -605,7 +617,11 @@ export async function reconcileUnconfirmedPayouts(
       continue;
     }
 
-    const state = await statusFetcher(reference);
+    // Pass the SACCO so a provisioned tenant's payout is read with its own key.
+    // An injected fetcher keeps its old `(reference)` shape working.
+    const state = statusFetcher
+      ? await statusFetcher(reference, organizationId)
+      : await fetchPayoutStatus(reference, organizationId, db);
 
     if (state.status === 'success') {
       await db

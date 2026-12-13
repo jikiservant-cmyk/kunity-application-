@@ -36,6 +36,7 @@ export type PayoutStatus = 'pending' | 'processing' | 'success' | 'failed';
 
 import type { PayoutRequest, PayoutResult } from './types';
 import { resolveNajikiBaseUrl } from '../najiki-url';
+import { resolveNajikiCredential, resolveNajikiCredentialForOrganization } from './tenant-credentials';
 
 export type { PayoutRequest, PayoutResult };
 
@@ -176,7 +177,16 @@ const AMBIGUOUS_PATTERNS =
  * an exception invites a retry, and retrying a mobile-money send is how a
  * member gets paid twice.
  */
-export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
+export async function sendPayout(
+  req: PayoutRequest,
+  /**
+   * Optional service-role client. When absent, no per-SACCO credential lookup is
+   * attempted and the shared NAJIKI_API_KEY is used — which is what every caller
+   * and test did before per-SACCO credentials existed, so omitting it can never
+   * be a regression.
+   */
+  resolveDb?: any
+): Promise<PayoutResult> {
   const base = buildPayoutResult({ status: 'unknown', httpStatus: 0, amount: Number(req.amount) });
 
   // ---- Everything below this point is LOCAL: no byte reaches NaJiki. ---------
@@ -202,10 +212,32 @@ export async function sendPayout(req: PayoutRequest): Promise<PayoutResult> {
     return { ...base, ok: false, attempted: false, error: message };
   }
 
-  const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
+  // WHICH credential sends this payout. Option A: a SACCO may have its own
+  // NaJiki key, so the key that debits kun-sac cannot debit lun-sac.
+  //
+  // Resolution happens AFTER local validation and BEFORE any money moves, and a
+  // SACCO with an unreadable own key is refused rather than quietly downgraded
+  // to the shared key. Falling back here would be worse than on a deposit: the
+  // shared key could debit a wallet the operator was trying to isolate.
+  //
+  // With no per-SACCO key configured (every row today) this returns the shared
+  // NAJIKI_API_KEY, so behaviour is unchanged.
+  //
+  // `resolveDb` is supplied by the caller (lib/payments/gateway.ts) rather than
+  // constructed here, so this module stays free of the Supabase client and every
+  // existing test that calls sendPayout() keeps working with the shared key.
+  const credential = resolveDb
+    ? await resolveNajikiCredentialForOrganization(resolveDb, req.organizationId ?? null)
+    : resolveNajikiCredential(null, {});
+  for (const warning of credential.warnings) console.warn(warning);
+  const apiKey = (credential.apiKey || '').trim();
   if (!apiKey) {
-    const message = 'NAJIKI_API_KEY is not configured; cannot send a payout';
-    console.error(`[najiki-payout] refusing to send: ${message}`);
+    const message = credential.refused
+      ? 'This SACCO has a NaJiki credential that cannot be read; refusing to send a payout. No money was moved.'
+      : 'NAJIKI_API_KEY is not configured; cannot send a payout';
+    console.error(
+      `[najiki-payout] refusing to send: ${message} (source=${credential.source}, refused=${credential.refused === true})`
+    );
     return { ...base, ok: false, attempted: false, error: message };
   }
 
@@ -467,13 +499,41 @@ function buildPayoutResult(seed: Partial<PayoutResult>): PayoutResult {
  * `reference` is NaJiki's own reference (NJK-…), never our idempotency key —
  * the endpoint looks the row up by reference and 404s on anything else.
  */
-export async function fetchPayoutStatus(reference: string): Promise<PayoutResult> {
+export async function fetchPayoutStatus(
+  reference: string,
+  organizationId?: string | null,
+  resolveDb?: any
+): Promise<PayoutResult> {
   const base = buildPayoutResult({ status: 'unknown', httpStatus: 0 });
 
   const apiUrl = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
-  const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
+
+  // WHICH credential may read this payout.
+  //
+  // This lookup was the last NaJiki call that authenticated with the shared key
+  // while already holding a SACCO in hand: reconcileUnconfirmedPayouts() passes
+  // an organizationId, but the request underneath it was tenant-blind. Once a
+  // SACCO is provisioned with its own key its payouts would stop reconciling —
+  // and reconciliation is the path that refunds a debited member, so the failure
+  // would look like a member stuck without their money rather than a credential
+  // problem.
+  //
+  // Both new arguments are optional. With no `resolveDb` this is the previous
+  // behaviour exactly, so a test double with signature `(reference)` and any
+  // caller that has not been updated keep working unchanged.
+  const credential = resolveDb
+    ? await resolveNajikiCredentialForOrganization(resolveDb, organizationId ?? null)
+    : resolveNajikiCredential(null, {});
+  for (const warning of credential.warnings) console.warn(warning);
+  const apiKey = (credential.apiKey || '').trim();
+
   if (!apiUrl || !apiKey) {
-    return { ...base, error: 'NAJIKI_API_URL / NAJIKI_API_KEY are not configured; cannot reconcile' };
+    return {
+      ...base,
+      error: credential.refused
+        ? 'This SACCO has a NaJiki credential that cannot be read; refusing to reconcile its payout.'
+        : 'NAJIKI_API_URL / NAJIKI_API_KEY are not configured; cannot reconcile',
+    };
   }
   if (!reference) {
     return { ...base, error: 'A NaJiki payout reference is required to reconcile' };

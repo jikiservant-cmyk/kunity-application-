@@ -53,12 +53,32 @@ export interface DepositMetadata {
 export class NajikiProvider implements PaymentProvider {
   name = "najiki";
 
-  async createPaymentIntent(amount: number, currency: string, metadata?: DepositMetadata): Promise<PaymentIntent> {
+  /**
+   * `credentials` lets the caller name the SACCO whose NaJiki key signs this
+   * request. It is optional: with none supplied this uses the shared
+   * NAJIKI_API_KEY and behaves exactly as before, so the PaymentProvider
+   * interface and every other caller are untouched.
+   *
+   * It cannot be resolved inside this method because that needs a service-role
+   * Supabase client, and a provider module must not own database access —
+   * the same rule the payout and deposit paths follow.
+   */
+  async createPaymentIntent(
+    amount: number,
+    currency: string,
+    metadata?: DepositMetadata,
+    credentials?: { apiKey?: string | null }
+  ): Promise<PaymentIntent> {
     // No fallback origin: guessing where the provider lives is how real payments
     // reached a stale deployment and every top-up failed with an HTML 500.
     const apiUrl = resolveNajikiBaseUrl();
     const host = najikiHostLabel(apiUrl);
-    const apiKey = process.env.NAJIKI_API_KEY || "";
+    // `in`, not `??`: an explicitly empty key from the caller must stay empty and
+    // fail loudly rather than silently fall back to the shared key.
+    const apiKey =
+      credentials && 'apiKey' in credentials
+        ? String(credentials.apiKey ?? '')
+        : process.env.NAJIKI_API_KEY || '';
     const applicationCode = process.env.NAJIKI_APPLICATION_CODE || "sacco";
 
     const md = metadata || {};
@@ -210,7 +230,11 @@ export class NajikiProvider implements PaymentProvider {
    * payload contract lives in najiki-payout.ts. This method exists so a caller
    * holding a PaymentProvider can pay out without knowing which provider it is.
    */
-  async createPayout(request: PayoutRequest): Promise<PayoutResult> {
-    return sendPayout(request);
+  async createPayout(request: PayoutRequest, db?: any): Promise<PayoutResult> {
+    // `db` is optional: the dispatcher passes its service-role client so the
+    // payout can use the SACCO's own NaJiki key. Omitting it keeps the previous
+    // behaviour (shared application key) for any caller that has not been given
+    // one, including the tests that drive this interface directly.
+    return sendPayout(request, db);
   }
 }

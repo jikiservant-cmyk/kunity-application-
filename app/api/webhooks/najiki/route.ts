@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
+import { verifyNajikiWebhook } from '@/lib/payments/webhook-tenant-verifier';
 
 // Initialize a Supabase client with the service role key to bypass RLS for webhook posting.
 function getSupabaseAdmin() {
@@ -10,59 +11,17 @@ function getSupabaseAdmin() {
   );
 }
 
-// Verify a NaJiki notification. Matches NaJiki's signer
-// (najiki-finance2/src/lib/notification-signature.ts):
-//   X-Najiki-Timestamp: <unix ms>
-//   X-Najiki-Signature: t=<unix ms>,v=<hex HMAC-SHA256 of "<t>.<raw body>">
-// Current NaJiki setup/seed creates a dedicated application webhook secret, so
-// production must set NAJIKI_WEBHOOK_SECRET to that exact one-time value. The
-// API-key fallback is retained only for legacy NaJiki application rows that do
-// not have webhookSecretEncrypted configured.
-// The timestamp is inside the signed string and must be within 5 minutes, so a captured body
-// cannot be replayed later.
-const NAJIKI_MAX_SKEW_MS = 5 * 60 * 1000;
-let warnedAboutLegacySecretFallback = false;
+// Webhook verification lives in its own module now, because it is tenant-aware:
+// the SACCO that signed a notification is named in the body (tenantCode /
+// tenantId), so we try that tenant's own secret first and then the application
+// secret. See lib/payments/webhook-tenant-verifier.ts for the full reasoning,
+// including why the application secret must keep working today.
+//
+// The old single-secret check that used to live here is gone: it compared only
+// the application secret, so any holder of that one shared value could forge a
+// notification naming any SACCO's payout — and settle_payout_from_notification
+// resolves by a global payout id with no organization filter.
 
-function verifyWebhookSignature(
-  rawBody: string,
-  signatureHeader: string | null,
-  timestampHeader: string | null
-): boolean {
-  const dedicatedSecret = process.env.NAJIKI_WEBHOOK_SECRET?.trim();
-  const secret = dedicatedSecret || process.env.NAJIKI_API_KEY?.trim();
-
-  if (!dedicatedSecret && process.env.NODE_ENV === 'production' && !warnedAboutLegacySecretFallback) {
-    warnedAboutLegacySecretFallback = true;
-    console.error(
-      '[Najiki Webhook] NAJIKI_WEBHOOK_SECRET is not configured. The API-key fallback only works ' +
-      'for legacy NaJiki application rows without a dedicated webhook secret.'
-    );
-  }
-
-  // Security Guard: fail closed
-  if (!secret || secret === 'your-najiki-webhook-secret-here') {
-    console.error('[Najiki Webhook] ERROR: NaJiki webhook secret not configured. Webhook rejected for security.');
-    return false;
-  }
-  if (!signatureHeader || !timestampHeader) {
-    console.error('[Najiki Webhook] Missing X-Najiki-Signature or X-Najiki-Timestamp header');
-    return false;
-  }
-
-  const match = /^t=(\d+),v=([0-9a-f]+)$/i.exec(signatureHeader.trim());
-  if (!match) return false;
-  const signedAt = Number(match[1]);
-  if (!Number.isFinite(signedAt) || String(signedAt) !== timestampHeader.trim()) return false;
-  if (Math.abs(Date.now() - signedAt) > NAJIKI_MAX_SKEW_MS) {
-    console.error('[Najiki Webhook] Stale or future timestamp rejected');
-    return false;
-  }
-
-  const expected = crypto.createHmac('sha256', secret).update(`${signedAt}.${rawBody}`).digest('hex');
-  const received = Buffer.from(match[2].toLowerCase(), 'hex');
-  const want = Buffer.from(expected, 'hex');
-  return received.length === want.length && crypto.timingSafeEqual(received, want);
-}
 
 // Refund the wallet debit that paid for a NaJiki SMS that failed to deliver. Idempotent: the refund
 // reference is derived from smsId, and refund_sms_wallet never refunds the same reference twice.
@@ -103,12 +62,10 @@ export async function POST(req: Request) {
     const signatureHeader = req.headers.get('x-najiki-signature');
     const timestampHeader = req.headers.get('x-najiki-timestamp');
 
-    // 1. Verify webhook signature FIRST!
-    if (!verifyWebhookSignature(rawBody, signatureHeader, timestampHeader)) {
-      console.error('[Najiki Webhook] Invalid signature');
-      return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
-    }
-
+    // The body has to be parsed BEFORE verification now, because the tenant that
+    // signed it is named inside the payload (tenantCode/tenantId). Parsing is
+    // not a trust decision: nothing below acts on `body` until verification has
+    // succeeded, and a body that fails to parse is rejected either way.
     let body;
     try {
       body = JSON.parse(rawBody);
@@ -116,6 +73,31 @@ export async function POST(req: Request) {
       console.error('[Najiki Webhook] Invalid JSON payload');
       return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 });
     }
+
+    // 1. Verify webhook signature FIRST, and for the tenant the body names.
+    //
+    //    The tenant's own secret is tried first, then the application secret.
+    //    With no per-tenant webhook secrets configured (every tenant today) this
+    //    reduces exactly to the previous application-secret-only behaviour.
+    const verification = await verifyNajikiWebhook({
+      rawBody,
+      signatureHeader,
+      timestampHeader,
+      body,
+      db: getSupabaseAdmin(),
+    });
+
+    for (const warning of verification.warnings) console.warn(`[Najiki Webhook] ${warning}`);
+
+    if (!verification.ok) {
+      console.error(`[Najiki Webhook] Invalid signature: ${verification.detail}`);
+      return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
+    }
+
+    console.log(
+      `[Najiki Webhook] Signature accepted (${verification.verifiedWith} secret` +
+        `${verification.tenantCode ? `, tenant=${verification.tenantCode}` : ''})`
+    );
 
     // SMS delivery updates share this endpoint (NaJiki sends them to the same webhook path).
     // They are not payments: acknowledge them so NaJiki does not treat the call as failed.
@@ -185,6 +167,81 @@ export async function POST(req: Request) {
       }
 
       const admin = getSupabaseAdmin();
+
+      // SECURITY: the body names the tenant, and `settle_payout_from_notification`
+      // resolves by a GLOBAL payout id with no organization filter. So the tenant
+      // in the body must be the tenant that owns the payout row we are about to
+      // settle. Without this, a legitimate signature for SACCO B could settle
+      // SACCO A's payout — a mislabelled forgery, or a genuinely misrouted
+      // notification. This check works today, with no per-tenant secret.
+      //
+      // Fail closed: if we can name the payout but cannot confirm which tenant
+      // owns it, we refuse (500) so NaJiki retries rather than settling blind.
+      {
+        const claimedCode = (payloadData.tenantCode ?? body?.tenantCode ?? null) as string | null;
+        const claimedId = (payloadData.tenantId ?? body?.tenantId ?? null) as string | null;
+
+        if (claimedCode || claimedId) {
+          const { data: owner, error: ownerErr } = await admin
+            .schema('kunity')
+            .from('withdrawal_payouts')
+            .select('id, organization_id')
+            .eq(kunityPayoutId ? 'id' : 'provider_ref', kunityPayoutId || payoutReference)
+            .maybeSingle();
+
+          if (ownerErr) {
+            console.error('[Najiki Webhook] Could not resolve payout owner:', ownerErr);
+            return NextResponse.json({ error: 'Could not verify payout tenant' }, { status: 500 });
+          }
+
+          if (owner?.organization_id) {
+            const { data: org, error: orgErr } = await admin
+              .schema('kunity')
+              .from('organizations')
+              .select('id, code')
+              .eq('id', owner.organization_id)
+              .maybeSingle();
+
+            if (orgErr) {
+              console.error('[Najiki Webhook] Could not read owning organization:', orgErr);
+              return NextResponse.json({ error: 'Could not verify payout tenant' }, { status: 500 });
+            }
+
+            // `public.tenants.code` is the NaJiki tenant code and does NOT always
+            // match the organization code (org `k-unity-sac` is tenant `kun-sac`),
+            // so the comparison is on the tenant id, which is the organization id.
+            const orgMatchesId =
+              claimedId && String(org?.id ?? '').toLowerCase() === String(claimedId).toLowerCase();
+
+            if (!orgMatchesId) {
+              // No UUID cast: live tenant codes include non-UUID strings.
+              const { data: tenant, error: tenantErr } = await admin
+                .schema('public')
+                .from('tenants')
+                .select('id, code')
+                .eq('code', String(claimedCode ?? ''))
+                .maybeSingle();
+
+              if (tenantErr) {
+                console.error('[Najiki Webhook] Could not resolve claimed tenant:', tenantErr);
+                return NextResponse.json({ error: 'Could not verify payout tenant' }, { status: 500 });
+              }
+
+              const tenantMatchesOrg =
+                tenant && String(tenant.id).toLowerCase() === String(org?.id ?? '').toLowerCase();
+
+              if (!tenantMatchesOrg) {
+                console.error(
+                  `[Najiki Webhook] Payout tenant mismatch: payout=${kunityPayoutId || payoutReference} ` +
+                    `belongs to org=${org?.code ?? owner.organization_id} but the body claims ` +
+                    `tenantCode=${claimedCode ?? 'none'} tenantId=${claimedId ?? 'none'}. Refusing to settle.`
+                );
+                return NextResponse.json({ error: 'Payout tenant mismatch' }, { status: 403 });
+              }
+            }
+          }
+        }
+      }
       const { data: settled, error: settleErr } = await admin.schema('kunity').rpc(
         'settle_payout_from_notification',
         {

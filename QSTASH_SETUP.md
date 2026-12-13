@@ -168,3 +168,107 @@ The route is only reachable by something that can prove itself:
 
 Verified by `test/qstash-auth-tests.mjs` — **19/19**, driving the real
 `@upstash/qstash` `Receiver`, signing real JWTs with the real algorithm.
+
+---
+
+## 6. Current live state — verified 2026-12-13, and what it cost
+
+This section exists because the rest of this document describes how to wire the
+scheduler, and for a while **nobody had**. Reading the plan is not the same as
+the plan being live, so here is the measured state.
+
+### What is live right now
+
+`cron.job` in project `vzvtirgkjvhnnqwmpsbj` contains five jobs:
+
+| Job | Schedule | Kind |
+|---|---|---|
+| `auto-complete-stale-events-hourly` | `55 * * * *` | pg_cron |
+| `birthday-sms-daily-0600utc` | `0 6 * * *` | pg_cron |
+| `process-inactive-30-days-followups-daily` | `10 2 * * *` | pg_cron |
+| `refresh-consecutive-event-flags-daily` | `20 2 * * *` | pg_cron |
+| `refresh-inactive-30-days-daily` | `0 2 * * *` | pg_cron |
+
+**None of them is a payout worker.** There is no `vercel.json`, no
+`netlify.toml` and no scheduled Netlify function, so `/api/cron/tick` and
+`/api/cron/payouts` are reachable but never called on a schedule.
+
+### What that cost
+
+A payout for `k-unity-sac` (UGX 1,000, ref `0944d94e-c9b4-435d-a874-dd97b44773e4`)
+was claimed at `2026-12-13 04:30:09` and had no outcome recorded. It sat in
+`sending` for **18.5 hours** before anyone looked.
+
+It is not a silent loss — every piece of detection worked:
+
+- `kunity.payout_queue_health()` reported `unreconcilable: 1,
+  oldest_unreconcilable_age_seconds: 66760`;
+- `kunity.v_payouts_needing_review` listed the exact row with a plain-English
+  `review_reason`;
+- `checkMoneyHealth` was written to raise `payouts_unreconcilable` as critical.
+
+Nothing ran step 3, and even if it had, `raiseAlert` is **log-only unless
+`OPS_ALERT_WEBHOOK` is set** (`lib/ops-alerts.ts`). A log line nobody is reading
+is not an alert. That is the whole failure: correct detection, no delivery.
+
+### What is now in the code (this branch)
+
+- `GET /api/admin/payout-review` — the operator screen that was missing. It
+  lists unreconcilable payouts with member, amount, age and why each needs a
+  human. It is **deliberately read-only**: a payout in this state has an unknown
+  provider outcome, so reversing or re-sending from a button would be a guess.
+- `checkMoneyHealth` now throttles repeat alerts per code (first occurrence
+  always pages, then at most every 6 hours) and reports the age in hours with an
+  `overdue` flag past 24 hours.
+- The NaJiki webhook verifies per-tenant secrets, which is a prerequisite for
+  ever giving a SACCO its own webhook secret.
+
+### What is still required, and cannot be done from the repository
+
+1. **Create the QStash schedule against `/api/cron/tick`** (§2). Until this
+   exists, a payout whose request dies mid-send is only rescued by the next
+   withdrawal or by a human.
+2. **Set `OPS_ALERT_WEBHOOK` to an HTTPS destination a person watches**, and
+   confirm a test alert actually arrives. Without it, every alert in
+   `lib/ops-alerts.ts` is a log line.
+3. **Monitor for the absence of ticks.** A cron cannot alert on its own absence;
+   the 18-hour gap above was invisible precisely because everything that would
+   have complained was itself part of the thing that was not running.
+
+### Resolution — 2026-12-13 23:30 UTC
+
+The row was resolved deliberately, by a human, after confirming NaJiki never
+returned a provider reference and no transfer existed for the payout.
+
+```
+kunity.reverse_failed_payout(
+  p_payout_id        => '0944d94e-c9b4-435d-a874-dd97b44773e4',
+  p_reason           => 'Operator-confirmed: no provider reference, no transfer found',
+  p_confirm_not_sent => true
+)
+```
+
+The RPC refuses to reverse a `sending` payout without `p_confirm_not_sent`, which
+is exactly the confirmation this needed — it cannot be done by accident.
+
+Before → after, verified in the database:
+
+| | Before | After |
+|---|---|---|
+| Payout status | `sending` | `failed` |
+| Member balance | 8,000 | **9,000** |
+| SACCO wallet | 5,315.00 | **6,315.00** |
+| `reversal_entry_id` | null | `c61387a8-…` |
+| `unreconcilable` | 1 | **0** |
+| Rows needing review | 1 | **0** |
+
+The reversal journal entry is balanced (debit 1,000 cash-not-paid-out / credit
+1,000 returned-to-member), and the member's last two journal lines net to zero:
+`-1000` from the withdrawal debit and `+1000` from the reversal.
+
+This did **not** clear the 7 pre-existing rows in `kunity.v_balance_drift`. All
+7 are diagnosed `opening_balance_missing` — seeded balances with no opening
+journal entry. For this member's account the journal net was `-1,560.00` before
+and `-560.00` after, so the reversal moved it 1,000 toward the cached balance,
+exactly as intended. The remaining 9,560 is the pre-existing opening-balance
+gap, which is a separate data-quality issue and not caused by this.
