@@ -309,8 +309,17 @@ export function resolveNajikiCredential(
   const label = org?.code ?? org?.id ?? 'unknown';
 
   // ── 1. A SACCO's own key wins outright ────────────────────────────────────
-  if (org?.najiki_api_key_encrypted) {
-    const primary = decryptCandidate(org.najiki_api_key_encrypted, org, options.secretsKey);
+  //
+  // `!== null && !== undefined`, NOT a truthiness test. An empty-string column is
+  // a value someone wrote — a blanked provisioning script, a partial restore, a
+  // hand-run UPDATE — and it must be treated as a BROKEN credential, not as
+  // "never configured". With a truthiness test, `''` fell through to the shared
+  // key, which is exactly the silent downgrade this whole feature exists to
+  // prevent: a cut-over SACCO would keep transacting on the shared credential
+  // and nothing would say so. The pentest suite catches this.
+  const stored = org?.najiki_api_key_encrypted;
+  if (org && stored !== null && stored !== undefined) {
+    const primary = decryptCandidate(stored, org, options.secretsKey);
     if (primary.apiKey) {
       return { apiKey: primary.apiKey, source: 'tenant', warnings, hint: keyHint(primary.apiKey) };
     }

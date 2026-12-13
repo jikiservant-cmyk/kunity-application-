@@ -499,13 +499,41 @@ function buildPayoutResult(seed: Partial<PayoutResult>): PayoutResult {
  * `reference` is NaJiki's own reference (NJK-…), never our idempotency key —
  * the endpoint looks the row up by reference and 404s on anything else.
  */
-export async function fetchPayoutStatus(reference: string): Promise<PayoutResult> {
+export async function fetchPayoutStatus(
+  reference: string,
+  organizationId?: string | null,
+  resolveDb?: any
+): Promise<PayoutResult> {
   const base = buildPayoutResult({ status: 'unknown', httpStatus: 0 });
 
   const apiUrl = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
-  const apiKey = (process.env.NAJIKI_API_KEY || '').trim();
+
+  // WHICH credential may read this payout.
+  //
+  // This lookup was the last NaJiki call that authenticated with the shared key
+  // while already holding a SACCO in hand: reconcileUnconfirmedPayouts() passes
+  // an organizationId, but the request underneath it was tenant-blind. Once a
+  // SACCO is provisioned with its own key its payouts would stop reconciling —
+  // and reconciliation is the path that refunds a debited member, so the failure
+  // would look like a member stuck without their money rather than a credential
+  // problem.
+  //
+  // Both new arguments are optional. With no `resolveDb` this is the previous
+  // behaviour exactly, so a test double with signature `(reference)` and any
+  // caller that has not been updated keep working unchanged.
+  const credential = resolveDb
+    ? await resolveNajikiCredentialForOrganization(resolveDb, organizationId ?? null)
+    : resolveNajikiCredential(null, {});
+  for (const warning of credential.warnings) console.warn(warning);
+  const apiKey = (credential.apiKey || '').trim();
+
   if (!apiUrl || !apiKey) {
-    return { ...base, error: 'NAJIKI_API_URL / NAJIKI_API_KEY are not configured; cannot reconcile' };
+    return {
+      ...base,
+      error: credential.refused
+        ? 'This SACCO has a NaJiki credential that cannot be read; refusing to reconcile its payout.'
+        : 'NAJIKI_API_URL / NAJIKI_API_KEY are not configured; cannot reconcile',
+    };
   }
   if (!reference) {
     return { ...base, error: 'A NaJiki payout reference is required to reconcile' };

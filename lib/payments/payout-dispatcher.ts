@@ -57,7 +57,12 @@ export interface DispatcherDeps {
   /** service-role client bound to the kunity schema. */
   db: any;
   /** Optional override for the reconciliation read, mostly for tests. */
-  statusFetcher?: (reference: string) => Promise<PayoutResult>;
+  /**
+   * The second argument is the SACCO the payout belongs to, so a provisioned
+   * SACCO's status is read with ITS key. It is optional in the type so existing
+   * test doubles written as `async () => ({...})` keep type-checking.
+   */
+  statusFetcher?: (reference: string, organizationId?: string) => Promise<PayoutResult>;
   /** Optional override, mostly for tests. */
   sender?: (req: {
     tenantCode: string;
@@ -540,7 +545,7 @@ export async function reconcileUnconfirmedPayouts(
   olderThanMs = RECONCILE_AFTER_MS
 ): Promise<PayoutOutcome[]> {
   const { db } = deps;
-  const statusFetcher = deps.statusFetcher ?? fetchPayoutStatus;
+  const statusFetcher = deps.statusFetcher;
   const outcomes: PayoutOutcome[] = [];
 
   const { data: rows, error } = await db
@@ -612,7 +617,11 @@ export async function reconcileUnconfirmedPayouts(
       continue;
     }
 
-    const state = await statusFetcher(reference);
+    // Pass the SACCO so a provisioned tenant's payout is read with its own key.
+    // An injected fetcher keeps its old `(reference)` shape working.
+    const state = statusFetcher
+      ? await statusFetcher(reference, organizationId)
+      : await fetchPayoutStatus(reference, organizationId, db);
 
     if (state.status === 'success') {
       await db
