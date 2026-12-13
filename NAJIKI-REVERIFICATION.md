@@ -24,7 +24,7 @@ All figures below were re-measured on `vzvtirgkjvhnnqwmpsbj` on 2026-12-10.
 | `sacco` tenants | **2** — `kun-sac`, `lun-sac` ✅ |
 | Tenants with their own API key | **0** ✅ |
 | Tenants with their own webhook secret | **0** ✅ |
-| `kunity.organizations` NaJiki columns | **none** — migration 55 **not applied** ✅ |
+| `kunity.organizations` NaJiki columns | **1** — `najiki_api_key_encrypted`, migration 55 **APPLIED** ✅ (see §0b) |
 | `kunity.process_najiki_webhook` | 7 args, live ✅ |
 | `kunity.settle_payout_from_notification` | 5 args, live ✅ |
 | `kunity.organizations` / payment_requests / withdrawal_payouts | 2 / 88 / 5 rows |
@@ -49,6 +49,89 @@ All figures below were re-measured on `vzvtirgkjvhnnqwmpsbj` on 2026-12-10.
 - Naming inconsistency worth knowing: `public.tenants.code` for
   `k-unity-sac` is **`kun-sac`**, while its own tenant id is
   `486ef96a-…`. Do not assume the org code and tenant code match.
+
+---
+
+## 0b. Migration 55 applied to the live database — with before/after proof
+
+Applied to `vzvtirgkjvhnnqwmpsbj` on 2026-12-10 as a **single committed
+transaction** (one migration, `BEGIN … COMMIT`). It only runs
+`ADD COLUMN IF NOT EXISTS` + `COMMENT` + `CREATE INDEX IF NOT EXISTS`.
+There is no `UPDATE`, no `DROP`, no `ALTER TYPE`, no data rewrite.
+
+### The change
+
+| Object | Before | After |
+|---|---|---|
+| `kunity.organizations.najiki_api_key_encrypted` | absent | `text`, nullable, **all NULL** |
+| `idx_organizations_has_najiki_key` | absent | present, partial `WHERE … IS NOT NULL` |
+| Column comment | — | documents `v1.<iv>.<tag>.<ct>`, `KUNITY_SECRETS_KEY`, "never a plaintext credential" |
+
+### Nothing else moved
+
+| Invariant | Baseline | After |
+|---|---|---|
+| `kunity.organizations` row count | 2 | **2** ✅ |
+| Org ids / codes / names | `486ef96a…`/`k-unity-sac`, `75a2df81…`/`lun-sac` | **identical** ✅ |
+| `join_code`, `is_active`, `created_at` | — | **identical** ✅ |
+| `updated_at` on both rows | `2026-06-10`, `2026-06-15` | **unchanged** — proves no UPDATE fired ✅ |
+| `kunity` tables | 35 | **35** ✅ |
+| `kunity` functions | 51 | **51** ✅ |
+| `kunity` indexes | 65 | **66** (+1 = the new partial index) ✅ |
+| RLS policies on `organizations` | 4 | **4** ✅ |
+| Dependent views on `organizations` | 0 | **0** ✅ |
+| Triggers on `organizations` | 2, both `AFTER INSERT` only | **unchanged**, an additive column cannot affect them ✅ |
+| Rows with a key configured | 0 | **0** — nothing was backfilled ✅ |
+
+*On checksums:* the whole-row `md5(string_agg(t::text))` necessarily changes when
+a column is added, because `t::text` serialises the new NULL too. It went
+`7ce1cdb4…` → `27d954d2…`. That is not a data change; the per-column comparison
+above is the real evidence, and `updated_at` is untouched.
+
+### Security did not regress
+
+Column privileges after the migration, verbatim:
+
+```
+authenticated : SELECT (id)
+authenticated : SELECT (name)
+```
+
+Byte-identical to baseline — **still only `id` and `name`**, and still **no
+`anon` grants at all**. Checked explicitly with `has_column_privilege`:
+
+| Role | reads `najiki_api_key_encrypted` |
+|---|---|
+| `anon` | **false** ✅ |
+| `authenticated` | **false** ✅ |
+| `service_role` | true (required — this is the only reader) |
+
+So even if a ciphertext were ever written, it is not reachable from a browser
+session. The RLS policy set is unchanged: three `no_insert/no_update/no_delete`
+deny policies plus `organizations_select_own` for `authenticated`.
+
+### The write path works, and was proven without persisting anything
+
+A `BEGIN; UPDATE … SET najiki_api_key_encrypted='v1.probe.probe.probe'; SELECT …; ROLLBACK;`
+round-trip showed the column accepts and returns a write (`1` row visible
+inside the transaction). After the rollback: **2 rows, 0 configured** — the
+probe left no trace.
+
+### Post-migration test state
+
+Identical to baseline: `tsc --noEmit` exit 0; `SKIP_LIVE=1 node scripts/run-tests.mjs`
+→ **95 passed, 0 failed, 22 skipped, 2 known (119 files)**. The six NaJiki
+credential suites pass individually: 8/8, 52/52, 18/18, 34/34, 20/20, 17/17.
+
+> Run the full runner with `SKIP_LIVE=1`. Without it, 20 suites that need a
+> bundler or a live server are executed anyway and fail — that is the runner's
+> documented behaviour, not a regression, and it can easily be mistaken for one.
+
+### Rollback
+
+`supabase/rollbacks/55_najiki_per_tenant_credentials.down.sql` drops the index
+and the column. Safe to run while every row is NULL; once a SACCO has a key,
+dropping the column destroys that key and it must be re-entered.
 
 ---
 
@@ -175,6 +258,10 @@ Because of §3:
    verifier exists.** Otherwise a wrong or missing secret silently stops that
    SACCO's payout notifications.
 2. API keys (already shipped) are unaffected — they authenticate inbound calls
-   and have no bearing on webhook delivery.
+   and have no bearing on webhook delivery. **Migration 55 is now applied
+   (§0b), so per-SACCO API keys can be entered in the admin UI today.** All
+   existing rows are NULL, so every SACCO still uses the shared
+   `NAJIKI_API_KEY` until someone sets its own — the rollout is opt-in per
+   SACCO and needs no cutover.
 3. Order: tenant-aware verifier → provision secrets one SACCO at a time →
    confirm delivery in `payoutNotification` before the next.
