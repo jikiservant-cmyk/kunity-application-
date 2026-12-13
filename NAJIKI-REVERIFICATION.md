@@ -8,23 +8,47 @@ Where I could not verify something, it says so.
 
 ---
 
-## 0. One thing I could not verify
+## 0. Live figures — RE-VERIFIED on the correct project
 
-**The live database is unreachable.** The Supabase project
-`idfesngzkzsybhgijnqs` reports status **`INACTIVE`** and every query returns
-`Database is possibly not accessible at the moment`.
+There are two Supabase projects on this account:
 
-So these earlier figures are **stale — do not treat them as current:**
+| Project | Status | Relevance |
+|---|---|---|
+| `idfesngzkzsybhgijnqs` | **INACTIVE** | no `kunity` access — the one I was reading earlier |
+| `vzvtirgkjvhnnqwmpsbj` | **ACTIVE_HEALTHY** | **the real one** — `kunity` + `public` both present |
 
-| Claim | Status |
+All figures below were re-measured on `vzvtirgkjvhnnqwmpsbj` on 2026-12-10.
+
+| Claim | Verified value |
 |---|---|
-| `sacco` application has 2 tenants (`kun-sac`, `lun-sac`) | ⚠️ unverified (measured earlier) |
-| 0 of 38 tenants have their own API key | ⚠️ unverified (earlier) |
-| 0 tenants have their own webhook secret | ⚠️ unverified (earlier) |
-| migration 55 not applied | ⚠️ unverified — **re-check before provisioning** |
+| `sacco` tenants | **2** — `kun-sac`, `lun-sac` ✅ |
+| Tenants with their own API key | **0** ✅ |
+| Tenants with their own webhook secret | **0** ✅ |
+| `kunity.organizations` NaJiki columns | **none** — migration 55 **not applied** ✅ |
+| `kunity.process_najiki_webhook` | 7 args, live ✅ |
+| `kunity.settle_payout_from_notification` | 5 args, live ✅ |
+| `kunity.organizations` / payment_requests / withdrawal_payouts | 2 / 88 / 5 rows |
 
-Nothing in the code changed because of this; only my confidence in the rollout
-numbers. Restore the project and I will re-run them.
+### New, and it changes the provisioning design
+
+- **`kunity.payment_requests.external_reference` is NULL on all 88 rows.**
+  Nothing writes it. My ownership proof read that column, so it could never
+  find a reference and every provisioning attempt would have degraded to
+  "authenticity-only" without anyone noticing. **Fixed.**
+- **Our `internal_reference` values are not NaJiki's references.** They look
+  like `SACCO-DEP-…` / `KUNITY-DEP-…` but they are Kunity's own keys.
+- **`KUNITY-DEP-%` references DO exist in NaJiki** (45 rows in
+  `public.payment_intents`), so those are real upstream references after all —
+  the mistake was reading the wrong table, not the wrong prefix.
+- The ownership proof now reads **`public.payment_intents`**, joined to
+  `public.tenants` by the same `tenant.id = organization.id` rule used
+  everywhere else. Verified live: `k-unity-sac` → `SACCO-DEP-5E9F9DA9-…`,
+  `lun-sac` → none (so ownership genuinely cannot be proven for it yet).
+- The join is done **in code, not as a `::uuid` cast in SQL**, because live has
+  non-UUID tenant codes (`"BHL hospital"`) and a cast would throw.
+- Naming inconsistency worth knowing: `public.tenants.code` for
+  `k-unity-sac` is **`kun-sac`**, while its own tenant id is
+  `486ef96a-…`. Do not assume the org code and tenant code match.
 
 ---
 

@@ -461,25 +461,59 @@ export async function POST(req: NextRequest) {
 /**
  * One recent NaJiki payment reference belonging to this SACCO.
  *
- * Used only to prove WHICH tenant a candidate key can see. Any recent
- * `external_reference` from this SACCO's own payment requests works — the point
- * is that it is this SACCO's, so a key scoped to a different tenant gets a 404.
+ * Used only to prove WHICH tenant a candidate key can see. It must be a
+ * reference NaJiki ITSELF holds for this tenant, so a key scoped to a different
+ * tenant gets a 404 while this SACCO's key gets a 200.
  *
- * Returns null when this SACCO has never taken a NaJiki payment, which is the
- * honest "cannot prove ownership" case.
+ * THE BUG THIS FIXES (found by re-verifying against the live database)
+ *   This read `kunity.payment_requests.external_reference`. On the live project
+ *   that column is NULL on ALL 88 rows — nothing writes it — so the query
+ *   returned null for every SACCO, ownership could never be proven, and every
+ *   provisioning attempt would have fallen through to "authenticity-only" and
+ *   asked the operator to confirm a key we never actually checked. The feature
+ *   would have looked like it worked while proving nothing.
+ *
+ *   It also came close to a worse version of the same mistake: our
+ *   `internal_reference` values look like `SACCO-DEP-…`/`KUNITY-DEP-…`, but they
+ *   are Kunity's OWN keys for those rows, not proof that NaJiki knows them.
+ *
+ * WHY public.payment_intents IS THE RIGHT SOURCE
+ *   Both applications share this database, so NaJiki's own table is the only
+ *   place a reference is guaranteed to be one NaJiki recognises. Verified live:
+ *   45 rows with `KUNITY-…` references exist in NaJiki, so these are real
+ *   upstream references, not fabricated ids.
+ *
+ *   The join is `tenants.id = organizations.id`, the same identity rule the rest
+ *   of this feature uses, and it is applied in CODE rather than as a UUID cast
+ *   in SQL — a cast would throw on a non-UUID tenant row (live has tenant codes
+ *   like "BHL hospital"), and a settings read must never 500.
+ *
+ * Returns null when this SACCO has no NaJiki payment history — the honest
+ * "ownership cannot be proven" case.
  */
 async function findSampleReference(db: any, orgId: string): Promise<string | null> {
   try {
-    const { data } = await db
-      .schema('kunity')
-      .from('payment_requests')
-      .select('external_reference')
-      .eq('organization_id', orgId)
-      .not('external_reference', 'is', null)
+    const { data: tenant } = await db
+      .schema('public')
+      .from('tenants')
+      .select('id, code')
+      .eq('id', orgId)
+      .maybeSingle();
+
+    if (!tenant?.id) return null;
+
+    const { data, error } = await db
+      .schema('public')
+      .from('payment_intents')
+      .select('reference')
+      .eq('tenant_id', tenant.id)
+      .not('reference', 'is', null)
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
-    const ref = data?.external_reference;
+
+    if (error) return null;
+    const ref = data?.reference;
     return typeof ref === 'string' && ref.trim() ? ref.trim() : null;
   } catch {
     return null;
