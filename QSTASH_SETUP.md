@@ -234,3 +234,41 @@ is not an alert. That is the whole failure: correct detection, no delivery.
 3. **Monitor for the absence of ticks.** A cron cannot alert on its own absence;
    the 18-hour gap above was invisible precisely because everything that would
    have complained was itself part of the thing that was not running.
+
+### Resolution — 2026-12-13 23:30 UTC
+
+The row was resolved deliberately, by a human, after confirming NaJiki never
+returned a provider reference and no transfer existed for the payout.
+
+```
+kunity.reverse_failed_payout(
+  p_payout_id        => '0944d94e-c9b4-435d-a874-dd97b44773e4',
+  p_reason           => 'Operator-confirmed: no provider reference, no transfer found',
+  p_confirm_not_sent => true
+)
+```
+
+The RPC refuses to reverse a `sending` payout without `p_confirm_not_sent`, which
+is exactly the confirmation this needed — it cannot be done by accident.
+
+Before → after, verified in the database:
+
+| | Before | After |
+|---|---|---|
+| Payout status | `sending` | `failed` |
+| Member balance | 8,000 | **9,000** |
+| SACCO wallet | 5,315.00 | **6,315.00** |
+| `reversal_entry_id` | null | `c61387a8-…` |
+| `unreconcilable` | 1 | **0** |
+| Rows needing review | 1 | **0** |
+
+The reversal journal entry is balanced (debit 1,000 cash-not-paid-out / credit
+1,000 returned-to-member), and the member's last two journal lines net to zero:
+`-1000` from the withdrawal debit and `+1000` from the reversal.
+
+This did **not** clear the 7 pre-existing rows in `kunity.v_balance_drift`. All
+7 are diagnosed `opening_balance_missing` — seeded balances with no opening
+journal entry. For this member's account the journal net was `-1,560.00` before
+and `-560.00` after, so the reversal moved it 1,000 toward the cached balance,
+exactly as intended. The remaining 9,560 is the pre-existing opening-balance
+gap, which is a separate data-quality issue and not caused by this.
