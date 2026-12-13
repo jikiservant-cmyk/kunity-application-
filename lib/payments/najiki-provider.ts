@@ -210,7 +210,11 @@ export class NajikiProvider implements PaymentProvider {
    * payload contract lives in najiki-payout.ts. This method exists so a caller
    * holding a PaymentProvider can pay out without knowing which provider it is.
    */
-  async createPayout(request: PayoutRequest): Promise<PayoutResult> {
-    return sendPayout(request);
+  async createPayout(request: PayoutRequest, db?: any): Promise<PayoutResult> {
+    // `db` is optional: the dispatcher passes its service-role client so the
+    // payout can use the SACCO's own NaJiki key. Omitting it keeps the previous
+    // behaviour (shared application key) for any caller that has not been given
+    // one, including the tests that drive this interface directly.
+    return sendPayout(request, db);
   }
 }

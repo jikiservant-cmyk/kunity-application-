@@ -6,6 +6,7 @@ import { paymentIntentLimiter } from '@/lib/rate-limit';
 import { raiseAlert } from '@/lib/ops-alerts';
 import { najikiHostLabel, resolveNajikiBaseUrl, NajikiConfigError } from '@/lib/najiki-url';
 import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
+import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 import { checkNajikiAvailability, providerUnavailableMessage } from '@/lib/najiki-health';
 import { internalApiError } from '@/lib/api-error';
 
@@ -371,6 +372,31 @@ export async function POST(req: Request) {
     }
     const tenantCode: string = String(tenantResolution.tenantCode);
 
+    // Resolve WHICH credential authenticates this deposit. Option A: a SACCO may
+    // have its own NaJiki key, so a key leaked from one SACCO cannot act on
+    // another's wallet. With no per-SACCO key configured this returns the shared
+    // NAJIKI_API_KEY, which is exactly the previous behaviour.
+    //
+    // A SACCO that HAS a key we cannot decrypt resolves to null and is REFUSED
+    // here rather than silently transacting as the shared key — the same rule
+    // NaJiki applies to its own tenant signing secrets (outbound-signing.ts).
+    const credential = await resolveNajikiCredentialForOrganization(supabaseAdminLocal2, finalOrganizationId);
+    for (const warning of credential.warnings) console.warn(warning);
+    if (!credential.apiKey) {
+      console.error(
+        `[payments/intent] No usable NaJiki credential for org=${finalOrganizationId} ` +
+          `(source=${credential.source}, refused=${credential.refused === true}). Refusing before any money moves.`
+      );
+      return NextResponse.json(
+        { error: 'This SACCO cannot collect payments right now. No money was taken.' },
+        { status: 503, headers: corsHeaders }
+      );
+    }
+    console.log(
+      `[payments/intent] NaJiki credential source=${credential.source} hint=...${credential.hint ?? '?'} ` +
+        `tenant=${tenantCode}`
+    );
+
     // No default origin. A missing/malformed NAJIKI_API_URL must fail here, before
     // any payment request is made, rather than silently reaching a stale host.
     const baseUrl = resolveNajikiBaseUrl();
@@ -414,7 +440,8 @@ export async function POST(req: Request) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${process.env.NAJIKI_API_KEY}` // Secure server-side authentication
+          // Per-SACCO when configured, otherwise the shared application key.
+          'Authorization': `Bearer ${credential.apiKey}`
         },
         body: JSON.stringify(najikiPayload),
         signal: AbortSignal.timeout(20000),

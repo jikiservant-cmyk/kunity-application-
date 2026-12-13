@@ -5,6 +5,7 @@ import { normalizeUgandanPhone } from './validators';
 import { smsSegments } from './sms-segments';
 import { normalizeNajikiBaseUrl } from './najiki-url';
 import { resolveNajikiTenantCode } from './payments/tenant-code';
+import { resolveNajikiCredentialForOrganization } from './payments/tenant-credentials';
 
 export interface SmsResult {
   success: boolean;
@@ -210,7 +211,6 @@ export async function sendSms({
     //    tenant code does not resolve — returned an error with the charge already
     //    committed and no message sent and no refund. Fail closed before the debit.
     const najikiUrl = process.env.NAJIKI_API_URL;
-    const apiKey = process.env.NAJIKI_API_KEY;
     const applicationCode = process.env.NAJIKI_APPLICATION_CODE || 'sacco';
     // The caller's own key goes to NaJiki as well, so a retry of the same
     // logical send is recognised there as well as by the wallet debit.
@@ -231,6 +231,16 @@ export async function sendSms({
     } catch (e) {
       console.error('[SMS Service] Failed to fetch tenant code:', e);
     }
+
+    // WHICH credential sends this SMS. Option A: a SACCO may have its own NaJiki
+    // key. Resolved here, before the wallet debit below, so a SACCO with an
+    // unreadable own key is refused while the member still has their money.
+    //
+    // With no per-SACCO key configured this returns the shared NAJIKI_API_KEY —
+    // unchanged behaviour.
+    const credential = await resolveNajikiCredentialForOrganization(supabaseAdmin, tenantId);
+    for (const warning of credential.warnings) console.warn(warning);
+    const apiKey = credential.apiKey;
 
     // Nothing has been charged yet, so refusing here costs the member nothing.
     if (!najikiUrl || !apiKey || !tenantCode) {

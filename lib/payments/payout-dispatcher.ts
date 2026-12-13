@@ -454,6 +454,10 @@ export async function dispatchPendingPayouts(
     const send = deps.sender ?? sendPayout;
     const result = await send({
       tenantCode: String(tenant.tenantCode),
+      // Lets the payout use THIS SACCO's NaJiki key when it has one. Absent on
+      // a test double's request is harmless: no second argument is passed to it
+      // and it never reads this field.
+      organizationId: row.organization_id,
       amount: Number(row.amount),
       currency: row.currency || 'UGX',
       phoneNumber: row.destination_phone,
@@ -470,7 +474,10 @@ export async function dispatchPendingPayouts(
         journalEntryId: row.journal_entry_id,
         kunityPayoutId: row.id,
       },
-    });
+    // Only the real sender takes a client; a test double is called with one
+    // argument above. Passing `db` here lets sendPayout resolve the SACCO's own
+    // credential and changes nothing else.
+    }, deps.sender ? undefined : db);
 
     // Say why. Before this, a refused send produced an error string that was
     // wrapped in an outcome object and dropped: no log line, no alert, nothing

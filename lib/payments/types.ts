@@ -23,6 +23,18 @@ export interface PayoutRequest {
   description?: string;
   providerCode?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Kunity organization this payout belongs to, used ONLY to select which NaJiki
+   * credential sends it (lib/payments/tenant-credentials.ts).
+   *
+   * Optional on purpose. Callers that have not been updated, and every unit test
+   * that builds a request by hand, keep working unchanged: absent means "no
+   * per-SACCO key lookup", which sends the shared application key — exactly the
+   * behaviour before per-SACCO credentials existed. Optional also means this is
+   * not a new requirement on a money path; getting it wrong can only select a
+   * credential, never bypass a validation.
+   */
+  organizationId?: string | null;
 }
 
 export interface PayoutResult {
