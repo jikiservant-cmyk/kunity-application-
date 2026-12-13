@@ -58,8 +58,20 @@ function verifyWebhookSignature(
     return false;
   }
 
+  // Validate the exact shape BEFORE decoding. `Buffer.from(x, 'hex')` silently
+  // truncates at the first invalid character, so 'deadbeefzzzz' decodes to the
+  // same bytes as 'deadbeef' and is then accepted by length + timingSafeEqual.
+  // The signature is attacker-controlled, so a malleable encoding is a real
+  // weakness even though it did not change which bytes were compared: it made
+  // the check depend on a decoder's leniency rather than on the HMAC itself.
+  const hex = match[2].toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    console.error('[Najiki Webhook] Signature is not a 64-character hex HMAC-SHA256');
+    return false;
+  }
+
   const expected = crypto.createHmac('sha256', secret).update(`${signedAt}.${rawBody}`).digest('hex');
-  const received = Buffer.from(match[2].toLowerCase(), 'hex');
+  const received = Buffer.from(hex, 'hex');
   const want = Buffer.from(expected, 'hex');
   return received.length === want.length && crypto.timingSafeEqual(received, want);
 }

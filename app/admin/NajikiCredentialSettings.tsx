@@ -49,6 +49,13 @@ const call = async (body: Record<string, unknown>) => {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok && !data.needsConfirmation) throw new Error(data.error || 'Request failed');
+  if (!res.ok) {
+    // A 409 asking for confirmation is not a failure to report as one: the caller
+    // needs the flag and the reason, so it can show the right prompt.
+    const err: any = new Error(data.error || 'Confirmation required');
+    err.needsConfirmation = data.needsConfirmation;
+    throw err;
+  }
   return data;
 };
 
@@ -65,6 +72,7 @@ export default function NajikiCredentialSettings({ onToast }: { onToast: (t: Toa
   const [key, setKey] = useState('');
   const [reveal, setReveal] = useState(false);
   const [needReplaceConfirm, setNeedReplaceConfirm] = useState(false);
+  const [needUnverifiedConfirm, setNeedUnverifiedConfirm] = useState(false);
   const [confirmingClear, setConfirmingClear] = useState(false);
 
   const load = async () => {
@@ -86,12 +94,18 @@ export default function NajikiCredentialSettings({ onToast }: { onToast: (t: Toa
 
   useEffect(() => { void load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
 
-  const save = async (options?: { confirmReplace?: boolean }) => {
+  const save = async (options?: { confirmReplace?: boolean; confirmUnverified?: boolean }) => {
     if (!key.trim()) return;
     setBusy(true);
     setNeedReplaceConfirm(false);
+    setNeedUnverifiedConfirm(false);
     try {
-      const data = await call({ action: 'set', apiKey: key.trim(), confirmReplace: options?.confirmReplace === true });
+      const data = await call({
+        action: 'set',
+        apiKey: key.trim(),
+        confirmReplace: options?.confirmReplace === true,
+        confirmUnverified: options?.confirmUnverified === true,
+      });
       setKey('');
       setReveal(false);
       setState({
@@ -103,9 +117,12 @@ export default function NajikiCredentialSettings({ onToast }: { onToast: (t: Toa
       onToast({ type: 'success', text: data.message || 'Key saved and verified with NaJiki.' });
     } catch (e: any) {
       const message = e?.message || 'Could not save the key.';
-      if (/already has its own NaJiki key/i.test(message)) {
+      if (e?.needsConfirmation === 'replace' || /already has its own NaJiki key/i.test(message)) {
         // Replacing is irreversible, so never do it from a single click.
         setNeedReplaceConfirm(true);
+      } else if (e?.needsConfirmation === 'unverified') {
+        // The key is real, but which SACCO it belongs to could not be proven.
+        setNeedUnverifiedConfirm(true);
       }
       onToast({ type: 'error', text: message });
     } finally {
@@ -241,6 +258,35 @@ export default function NajikiCredentialSettings({ onToast }: { onToast: (t: Toa
                         Yes, replace it
                       </AdminButton>
                       <AdminButton type="button" size="small" variant="secondary" onClick={() => setNeedReplaceConfirm(false)}>
+                        Cancel
+                      </AdminButton>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {needUnverifiedConfirm && (
+                <div className={ui.notice} role="group" aria-labelledby="unverified-key-title">
+                  <div className={ui.section} style={{ gap: 8 }}>
+                    <strong
+                      id="unverified-key-title"
+                      style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#8a5a00' }}
+                    >
+                      <AlertTriangle size={14} aria-hidden="true" /> Which SACCO owns this key could not be proven
+                    </strong>
+                    <p style={{ margin: 0 }}>
+                      The key is valid, but this SACCO has no NaJiki payment history to test it against, so we
+                      cannot confirm it belongs to this SACCO. If it belongs to a different one, this
+                      SACCO&rsquo;s deposits, payouts and SMS will run under that SACCO&rsquo;s identity.
+                    </p>
+                    <p style={{ margin: 0 }}>
+                      Check the key against the tenant <strong>before</strong> continuing.
+                    </p>
+                    <div className={ui.formActions}>
+                      <AdminButton type="button" size="small" disabled={busy} onClick={() => void save({ confirmReplace: true, confirmUnverified: true })}>
+                        I have checked — save it
+                      </AdminButton>
+                      <AdminButton type="button" size="small" variant="secondary" onClick={() => setNeedUnverifiedConfirm(false)}>
                         Cancel
                       </AdminButton>
                     </div>

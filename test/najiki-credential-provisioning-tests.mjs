@@ -96,7 +96,7 @@ check('replacing an existing key requires explicit confirmation', () => {
 const SET_BRANCH = SRC.slice(SRC.indexOf("// -------------------------------------------------------------------- set --"));
 
 check('the key is verified with NaJiki BEFORE it is written', () => {
-  const verifyAt = SET_BRANCH.indexOf('await verifyKey(');
+  const verifyAt = SET_BRANCH.indexOf('await verifyKeyForTenant(');
   const writeAt = SET_BRANCH.indexOf('najiki_api_key_encrypted: ciphertext');
   assert.ok(verifyAt > -1, 'no verification step in the set branch');
   assert.ok(writeAt > -1, 'no write step in the set branch');
@@ -145,19 +145,23 @@ check('clearing writes NULL, not an empty string', () => {
 
 // ---------------------------------------------------------------- verification --
 check('verification treats 401/403 as a rejected key', () => {
-  const fn = SRC.slice(SRC.indexOf('async function verifyKey'), SRC.indexOf('export async function POST'));
-  assert.ok(/status === 401 \|\| res\.status === 403/.test(fn), 'auth failures are not detected');
+  const fn = SRC.slice(SRC.indexOf('async function probeReference'), SRC.indexOf('export async function POST'));
+  assert.ok(/authProbe\.status === 401 \|\| authProbe\.status === 403/.test(fn), 'auth failures are not detected');
 });
 
-check('verification does not treat a 404 as a rejected key', () => {
-  // A 404 means the key passed auth and the probe reference does not exist.
-  const fn = SRC.slice(SRC.indexOf('async function verifyKey'), SRC.indexOf('export async function POST'));
-  assert.ok(!/status === 404[^\n]*return \{ ok: false/.test(fn), 'a 404 is wrongly treated as a bad key');
+check('proof of OWNERSHIP is required, not just authenticity', () => {
+  // The round-2 flaw: a 404 on a bogus reference means "key is valid", and that
+  // was mistaken for "key belongs to this SACCO". A 404 on the SACCO's OWN
+  // reference must now be a rejection, because a per-tenant key only sees its
+  // own tenant's payments.
+  const fn = SRC.slice(SRC.indexOf('async function verifyKeyForTenant'), SRC.indexOf('export async function POST'));
+  assert.ok(/ownership\.status === 404[\s\S]{0,400}ok: false/.test(fn), 'a 404 on the SACCO own payment is not treated as a wrong-SACCO key');
+  assert.ok(/proof: 'tenant'/.test(fn), 'ownership proof is not distinguished from authenticity-only');
 });
 
 check('a 5xx during verification does not save', () => {
-  const fn = SRC.slice(SRC.indexOf('async function verifyKey'), SRC.indexOf('export async function POST'));
-  assert.ok(/res\.status >= 500[\s\S]{0,200}ok: false/.test(fn), 'a provider outage could still save the key');
+  const fn = SRC.slice(SRC.indexOf('async function verifyKeyForTenant'), SRC.indexOf('export async function POST'));
+  assert.ok(/authProbe\.status >= 500[\s\S]{0,200}ok: false/.test(fn), 'a provider outage could still save the key');
 });
 
 check('verification is bounded by a timeout', () => {

@@ -238,6 +238,26 @@ export async function POST(req: NextRequest) {
     const topupCredential = await resolveNajikiCredentialForOrganization(supabaseAdmin, tenantId);
     for (const warning of topupCredential.warnings) console.warn(warning);
 
+    // Refuse BEFORE writing the pending ledger row or asking for a mobile-money
+    // prompt. If this SACCO's own key is unreadable, `createPaymentIntent` below
+    // gets an empty apiKey and NaJiki rejects the request — but by then the admin
+    // has already been shown a prompt to approve on their phone. Failing here
+    // means nothing to undo.
+    if (!topupCredential.apiKey) {
+      console.error(
+        `[SMS Topup API] No usable NaJiki credential for tenant ${tenantId} ` +
+          `(source=${topupCredential.source}, refused=${topupCredential.refused === true}).`
+      );
+      return NextResponse.json(
+        {
+          error: topupCredential.refused
+            ? 'This SACCO has a NaJiki key that cannot be read, so an SMS top-up cannot be paid for. No money was taken.'
+            : 'NaJiki is not configured on the server, so an SMS top-up cannot be paid for. No money was taken.',
+        },
+        { status: 503 }
+      );
+    }
+
     // SMS WALLET FIX (2026-10-13): write the pending ledger row BEFORE asking NaJiki for a
     // payment. Before, the row was written after the call and its insert result was ignored.
     // If that insert failed, the admin could pay NaJiki with nothing to credit later.

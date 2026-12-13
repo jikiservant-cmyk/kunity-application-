@@ -86,21 +86,20 @@ async function readState(supabaseAdmin: any, orgId: string): Promise<CredentialS
 }
 
 /**
- * Ask NaJiki whether a candidate key authenticates for this SACCO's tenant code.
+ * Ask NaJiki about one payment reference, with a candidate key.
  *
- * Deliberately a harmless GET against the tenant-scoped payment lookup: it
- * touches no money and mutates nothing. 401/403 mean the key is wrong or is not
- * entitled to this tenant; a 404 can also mean "no such reference", so a 404 is
- * NOT treated as success or failure — see below.
+ * Returns the HTTP status plus the parsed `tenant.code` from the response body
+ * where NaJiki provides one. Never throws.
  */
-async function verifyKey(
+async function probeReference(
   apiKey: string,
+  reference: string,
   tenantCode: string | null
-): Promise<{ ok: boolean; detail: string }> {
+): Promise<{ status: number; tenantCode: string | null } | { unreachable: string }> {
   const base = (process.env.NAJIKI_API_URL || '').trim().replace(/\/+$/, '');
-  if (!base) return { ok: false, detail: 'NAJIKI_API_URL is not configured on this deployment.' };
+  if (!base) return { unreachable: 'NAJIKI_API_URL is not configured on this deployment.' };
 
-  const url = new URL(`${base}/api/payments/credential-probe`);
+  const url = new URL(`${base}/api/payments/${encodeURIComponent(reference)}`);
   if (tenantCode) url.searchParams.set('tenantCode', tenantCode);
 
   let res: Response;
@@ -111,34 +110,146 @@ async function verifyKey(
       signal: AbortSignal.timeout(15000),
     });
   } catch (e) {
-    return {
-      ok: false,
-      detail: `Could not reach NaJiki to verify the key (${
-        e instanceof Error ? e.message : String(e)
-      }). Nothing was saved.`,
-    };
+    return { unreachable: e instanceof Error ? e.message : String(e) };
   }
 
-  // The probe reference does not exist, so an AUTHENTICATED request should get
-  // 404 (or 400 for a malformed reference) — never 5xx. That distinction is the
-  // whole test: 401/403 is a rejected key, 404 means the key passed auth and
-  // NaJiki simply has no payment with that reference.
-  if (res.status === 401 || res.status === 403) {
+  let tenantCodeSeen: string | null = null;
+  if (res.ok) {
+    const body = await res.json().catch(() => null);
+    // NaJiki includes `tenant: { id, code, name }` on a payment it returns.
+    const code = body?.tenant?.code;
+    tenantCodeSeen = typeof code === 'string' && code ? code : null;
+  }
+  return { status: res.status, tenantCode: tenantCodeSeen };
+}
+
+/**
+ * Prove a candidate key authenticates AND belongs to the SACCO being configured.
+ *
+ * THE FLAW THIS REPLACES
+ *   The first version probed `GET /api/payments/credential-probe` and treated any
+ *   non-401 as success. Against NaJiki's real handler that is wrong in a way that
+ *   matters: it authenticates the key, then looks the payment up, then returns
+ *   404 — and *the tenant check runs after the lookup*. So a fresh, valid API key
+ *   for the WRONG SACCO also returns 404, which the first version read as "key
+ *   accepted". An admin could paste SACCO B's key into SACCO A's panel, get a
+ *   green tick, and from then on SACCO A's deposits, payouts and SMS would move
+ *   under SACCO B's identity — while looking correctly configured.
+ *
+ *   A probe reference is also never tenant-checked in practice, because NaJiki
+ *   cannot check a tenant it never finds. Authentication was therefore all that
+ *   was ever being tested.
+ *
+ * HOW OWNERSHIP IS PROVEN NOW
+ *   Use a REAL payment belonging to this SACCO. A per-tenant key is authority
+ *   over one tenant's money, and NaJiki fails closed on that:
+ *
+ *       if (tenantKey && paymentIntent.tenantId !== tenantKey.id) return 404
+ *
+ *   So on SACCO A's own reference: A's key returns 200 (and the body names
+ *   tenant A), while B's key returns 404 even though it authenticates fine. That
+ *   404-versus-200 difference is the only cheap way to distinguish "valid key"
+ *   from "valid key for the right SACCO".
+ *
+ *   The reference is read with the key being replaced, never the new one, and
+ *   reading a payment is free — no money moves.
+ *
+ * WHEN PROOF IS IMPOSSIBLE
+ *   A SACCO with no NaJiki history has no reference to test against. Rather than
+ *   silently accept a key we cannot tie to a tenant (the original flaw), the route
+ *   returns `unproven` and requires an explicit `confirmUnverified`. The key is
+ *   still checked for authenticity first, and the UI says plainly that ownership
+ *   was not proven.
+ */
+async function verifyKeyForTenant(
+  candidate: string,
+  tenantCode: string | null,
+  sampleReference: string | null
+): Promise<{ ok: boolean; proof: 'tenant' | 'authenticity-only'; detail: string }> {
+  // ── Step 1: does the key authenticate at all? ──────────────────────────────
+  const authProbe = await probeReference(candidate, 'credential-probe', tenantCode);
+  if ('unreachable' in authProbe) {
     return {
       ok: false,
+      proof: 'authenticity-only',
+      detail: `Could not reach NaJiki to verify the key (${authProbe.unreachable}). Nothing was saved.`,
+    };
+  }
+  if (authProbe.status === 401 || authProbe.status === 403) {
+    return {
+      ok: false,
+      proof: 'authenticity-only',
       detail:
-        `NaJiki rejected this key (HTTP ${res.status}). Check you copied the key for THIS SACCO's ` +
-        'tenant and not another application. Nothing was saved.',
+        `NaJiki rejected this key (HTTP ${authProbe.status}). It is not a valid credential for this ` +
+        'application. Nothing was saved.',
     };
   }
-  if (res.status >= 500) {
+  if (authProbe.status >= 500) {
     return {
       ok: false,
-      detail: `NaJiki returned HTTP ${res.status} while verifying. Not saved — try again shortly.`,
+      proof: 'authenticity-only',
+      detail: `NaJiki returned HTTP ${authProbe.status} while verifying. Not saved — try again shortly.`,
+    };
+  }
+  // Any non-auth-failure here (404 on a bogus reference) means the key is real.
+  // It does NOT yet mean it belongs to this SACCO.
+
+  // ── Step 2: does it authenticate AS THIS SACCO? ────────────────────────────
+  if (!sampleReference) {
+    return {
+      ok: true,
+      proof: 'authenticity-only',
+      detail:
+        'The key is valid for this application, but this SACCO has no NaJiki payment history to prove ' +
+        'which SACCO it belongs to. Confirm you copied the key for THIS SACCO.',
     };
   }
 
-  return { ok: true, detail: `Key accepted by NaJiki (HTTP ${res.status} on a harmless probe).` };
+  const ownership = await probeReference(candidate, sampleReference, tenantCode);
+  if ('unreachable' in ownership) {
+    return {
+      ok: false,
+      proof: 'authenticity-only',
+      detail: `Could not reach NaJiki to confirm which SACCO owns this key (${ownership.unreachable}). Nothing was saved.`,
+    };
+  }
+
+  if (ownership.status === 200) {
+    // Strongest signal: NaJiki itself named the tenant on this payment.
+    if (ownership.tenantCode && tenantCode && ownership.tenantCode !== tenantCode) {
+      return {
+        ok: false,
+        proof: 'tenant',
+        detail:
+          `NaJiki returned this payment as tenant "${ownership.tenantCode}", but this SACCO is ` +
+          `"${tenantCode}". That key belongs to a different SACCO. Nothing was saved.`,
+      };
+    }
+    return {
+      ok: true,
+      proof: 'tenant',
+      detail: `Key verified: NaJiki returned this SACCO's own payment (tenant ${ownership.tenantCode || tenantCode}).`,
+    };
+  }
+
+  if (ownership.status === 404) {
+    return {
+      ok: false,
+      proof: 'tenant',
+      detail:
+        'This key is valid, but NaJiki did NOT return this SACCO\'s own recent payment with it. A key ' +
+        'per-tenant key only sees its own tenant, so this key almost certainly belongs to a different ' +
+        'SACCO. Nothing was saved — refusing rather than letting one SACCO transact as another.',
+    };
+  }
+
+  return {
+    ok: false,
+    proof: 'tenant',
+    detail:
+      `Could not confirm key ownership: NaJiki answered HTTP ${ownership.status} for this SACCO's own ` +
+      'payment. Nothing was saved.',
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -154,12 +265,14 @@ export async function POST(req: NextRequest) {
     });
 
     const body = await req.json().catch(() => ({}));
-    const { token, organizationId, action = 'get', apiKey, confirmReplace } = body as {
+    const { token, organizationId, action = 'get', apiKey, confirmReplace, confirmUnverified } = body as {
       token?: string;
       organizationId?: string;
       action?: 'get' | 'set' | 'clear';
       apiKey?: string;
       confirmReplace?: boolean;
+      /** Required when the key's owning SACCO cannot be proven. See verifyKeyForTenant. */
+      confirmUnverified?: boolean;
     };
 
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -259,11 +372,29 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // RULE 4: prove the key works BEFORE it becomes the one we send.
+    // RULE 4: prove the key works — AND that it belongs to THIS SACCO — before
+    // it becomes the one we send.
     const tenantCode = await resolveTenantCodeFor(supabaseAdmin, targetOrgId);
-    const verdict = await verifyKey(candidate, tenantCode);
+    const sampleReference = await findSampleReference(supabaseAdmin, targetOrgId);
+
+    const verdict = await verifyKeyForTenant(candidate, tenantCode, sampleReference);
     if (!verdict.ok) {
       return NextResponse.json({ error: verdict.detail, verified: false }, { status: 400 });
+    }
+
+    // Ownership could not be proven (no NaJiki history to test against). Do not
+    // silently accept: a key that cannot be tied to this SACCO may belong to a
+    // different one, and storing it would move this SACCO's money under another
+    // SACCO's identity.
+    if (verdict.proof === 'authenticity-only' && !confirmUnverified) {
+      return NextResponse.json(
+        {
+          error: verdict.detail,
+          needsConfirmation: 'unverified',
+          proof: verdict.proof,
+        },
+        { status: 409 }
+      );
     }
 
     const ciphertext = encryptSecret(candidate);
@@ -305,17 +436,53 @@ export async function POST(req: NextRequest) {
       entityType: 'organization',
       entityId: targetOrgId,
       // Never the key, never the ciphertext, never enough of it to matter.
-      newData: { tenant_code: tenantCode, hint: `••••${candidate.slice(-4)}`, verified: true },
+      // `proof` records whether ownership was DEMONSTRATED or merely accepted on
+      // an operator's confirmation, so an incident review can tell them apart.
+      newData: {
+        tenant_code: tenantCode,
+        hint: `••••${candidate.slice(-4)}`,
+        verified: true,
+        proof: verdict.proof,
+      },
     });
 
     return NextResponse.json({
       ...(await readState(supabaseAdmin, targetOrgId)),
       verified: true,
+      proof: verdict.proof,
       message: verdict.detail,
     });
   } catch (e) {
     console.error('[admin/najiki-credential] unexpected failure', e);
     return NextResponse.json({ error: 'Could not process the request.' }, { status: 500 });
+  }
+}
+
+/**
+ * One recent NaJiki payment reference belonging to this SACCO.
+ *
+ * Used only to prove WHICH tenant a candidate key can see. Any recent
+ * `external_reference` from this SACCO's own payment requests works — the point
+ * is that it is this SACCO's, so a key scoped to a different tenant gets a 404.
+ *
+ * Returns null when this SACCO has never taken a NaJiki payment, which is the
+ * honest "cannot prove ownership" case.
+ */
+async function findSampleReference(db: any, orgId: string): Promise<string | null> {
+  try {
+    const { data } = await db
+      .schema('kunity')
+      .from('payment_requests')
+      .select('external_reference')
+      .eq('organization_id', orgId)
+      .not('external_reference', 'is', null)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const ref = data?.external_reference;
+    return typeof ref === 'string' && ref.trim() ? ref.trim() : null;
+  } catch {
+    return null;
   }
 }
 
