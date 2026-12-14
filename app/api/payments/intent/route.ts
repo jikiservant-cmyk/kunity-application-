@@ -9,6 +9,7 @@ import { resolveNajikiTenantCode } from '@/lib/payments/tenant-code';
 import { resolveNajikiCredentialForOrganization } from '@/lib/payments/tenant-credentials';
 import { checkNajikiAvailability, providerUnavailableMessage } from '@/lib/najiki-health';
 import { internalApiError } from '@/lib/api-error';
+import { classifyProviderRejection } from '@/lib/payments/provider-rejection';
 
 // Once a provider request has been sent, a timeout or malformed response does
 // not prove the collection failed. Never encourage an immediate second payment.
@@ -490,28 +491,47 @@ export async function POST(req: Request) {
       // Log the provider's own words for operators; never hand them to a member.
       // "NaJiki Error (503): Service temporarily unavailable" told the payer
       // nothing they could act on and read like the app itself had failed.
-      const providerMessage = data.error || data.message || (data && JSON.stringify(data)) || 'Failed to initialize payment';
+      //
+      // NaJiki already classifies its own failures (src/lib/payment-errors.ts):
+      // a 422 means LivePay refused the collection, a 502 with
+      // PAYMENT_STATIC_PROXY_UNAVAILABLE means the egress proxy refused the
+      // tunnel and LivePay was NEVER contacted. Those two need opposite words —
+      // one is "your SACCO must fix its setup", the other is "nothing happened,
+      // try again shortly". Collapsing them was the bug: every 5xx became
+      // "we could not confirm… do not retry", which is a false double-charge
+      // warning for a payment that provably never left.
+      const rejection = classifyProviderRejection({ httpStatus: response.status, body: data });
+
+      // The operator-facing detail stays in the logs. `code` and `hint` are the
+      // actionable parts and used to be dropped entirely.
       console.error(
         `[payments/intent] NaJiki rejected the request at ${najikiHost} ` +
-        `(HTTP ${response.status}): ${String(providerMessage).slice(0, 300)}`
+          `(HTTP ${response.status}, class=${rejection.class}, code=${rejection.code ?? 'none'}): ` +
+          `${String(rejection.providerReason ?? JSON.stringify(data) ?? '').slice(0, 300)}` +
+          (rejection.operatorHint ? ` | FIX: ${rejection.operatorHint}` : '')
       );
 
       const transient = response.status >= 500 || [408, 409, 429].includes(response.status);
-      if (transient) {
+
+      // Still-uncertain is still uncertain: if we cannot prove the provider was
+      // never contacted, keep the cautious wording and the 502 the client
+      // already understands for "outcome unknown".
+      if (transient && !rejection.definiteNonCharge) {
         return NextResponse.json(
-          { error: UNCERTAIN_PAYMENT },
+          { error: UNCERTAIN_PAYMENT, code: rejection.code },
           { status: 502, headers: corsHeaders }
         );
       }
 
-      // A 4xx means this particular request was refused (bad tenant, unknown
-      // payment type, validation). The member cannot fix that from the app.
+      // Proven not charged. Tell the member the truth, and pass the machine code
+      // through so support can act without reading our logs.
       return NextResponse.json(
         {
-          error: 'We could not start this payment. No money was taken from your phone — ' +
-            'please check the details and try again, or contact your SACCO.',
+          error: rejection.memberMessage,
+          code: rejection.code,
+          retryable: rejection.retryable,
         },
-        { status: response.status, headers: corsHeaders }
+        { status: transient ? 502 : response.status, headers: corsHeaders }
       );
     }
 

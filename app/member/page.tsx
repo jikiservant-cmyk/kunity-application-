@@ -85,6 +85,14 @@ async function paymentFailureMessage(res: Response): Promise<string> {
   if (res.status === 429) {
     return 'Too many payment attempts. Please wait a minute and try again — no money was taken.';
   }
+  // A 502 is ambiguous by definition: it is what the gateway returns when the
+  // outcome is not proven. Telling the member "please try again shortly" here
+  // could invite a second charge, so this fallback stays cautious. When the
+  // server knows the request was never sent it returns a full JSON body with a
+  // definite message, and the branch above uses it instead.
+  if (res.status === 502) {
+    return 'We could not confirm whether your payment request started. Please check your mobile money before trying again, then contact your SACCO.';
+  }
   if (res.status === 503 || res.status >= 500) {
     return 'The payment service is temporarily unavailable. No money has been taken from your phone — please try again shortly.';
   }
