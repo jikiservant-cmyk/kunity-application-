@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { validateTemplatePlaceholders, SmsEventType, SMS_EVENTS } from '../../../../../lib/sms-templates';
+import { validateTemplatePlaceholders, SMS_EVENTS } from '../../../../../lib/sms-templates';
+import type { SmsEventType } from '../../../../../lib/sms-templates';
 import { logAudit } from '../../../../../lib/audit-logger';
 import { internalApiError } from '@/lib/api-error';
 

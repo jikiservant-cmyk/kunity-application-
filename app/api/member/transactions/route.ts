@@ -290,16 +290,16 @@ export async function POST(req: NextRequest) {
        * SMS goes out, and the member sees a network error while their money is
        * in limbo.
        *
-       * So every provider call made from a request thread is given a deadline
-       * that resolves BEFORE the platform's. Reconciliation's statusFetcher
-       * takes no timeout of its own, hence the race here.
+       * So the provider send made from a request thread is given a deadline
+       * that resolves BEFORE the platform's. Reconciliation is deliberately
+       * left to the scheduled worker, which has its own timeout and lease.
        *
        * Resolving to "unknown / ambiguous" is the safe direction: the dispatcher
        * parks the row for reconciliation and never reverses on ambiguity. A
        * request that is simply killed is not safe — nothing gets recorded at all.
        */
       try {
-        const { dispatchPendingPayouts, reconcileUnconfirmedPayouts } = await import(
+        const { dispatchPendingPayouts } = await import(
           '@/lib/payments/payout-dispatcher'
         );
         const payoutId = (result as any)?.payout_id ? String((result as any).payout_id) : undefined;
@@ -373,14 +373,9 @@ export async function POST(req: NextRequest) {
                   : 'sending';
             result = { ...(result as any), payout_status: observed, reversed: mine.reversed };
 
-            // One bounded reconciliation nudge for an ambiguous send, so a parked
-            // row is not invisible until someone wires a scheduler.
-            if (mine.outcome === 'retry') {
-              await deadline(
-                reconcileUnconfirmedPayouts({ db: supabaseAdminLocal }, ORG, 1),
-                () => []
-              ).catch(() => []);
-            }
+            // Do not poll NaJiki from this request thread after an ambiguous
+            // send. The scheduled reconciler owns that read-only backoff and
+            // lease; an immediate second poller only adds concurrent load.
           } else {
             // Deadline expired, or nothing was claimed. The row is still
             // 'pending' (the claim either did not happen or will be retried by

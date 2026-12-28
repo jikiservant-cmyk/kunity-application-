@@ -16,7 +16,19 @@ try {
   await db.exec(readFileSync('test/financial-base-schema.sql', 'utf8'));
   const dir = 'supabase/migrations/live-2026-11-30';
   const files = readdirSync(dir).filter(f => /^\d+.*\.sql$/.test(f)).sort();
-  for (const file of files) await db.exec(readFileSync(`${dir}/${file}`, 'utf8'));
+  // These are production-state patches, not generic loan migrations: 25
+  // requires a reviewed production function/hash and 28/29 revoke objects in
+  // the legacy sacco schema. Their dedicated migration/security suites cover
+  // them; applying them to this kunity-only loan fixture would be invalid.
+  const productionOnly = new Set([
+    '25_plan_specific_deposit_settlement.sql',
+    '28_revoke_inherited_schema_escalation.sql',
+    '29_revoke_sacco_balance_helper.sql',
+  ]);
+  for (const file of files) {
+    if (productionOnly.has(file)) continue;
+    await db.exec(readFileSync(`${dir}/${file}`, 'utf8'));
+  }
   // Reapplying the guard must not create duplicate triggers.
   await db.exec(readFileSync(`${dir}/20_require_loan_product_term.sql`, 'utf8'));
   const guardCount = (await db.query("SELECT count(*)::int n FROM pg_trigger WHERE tgname='require_product_loan_term' AND NOT tgisinternal")).rows[0].n;
@@ -30,7 +42,7 @@ try {
   `);
   await assert.rejects(db.query(`SELECT kunity.member_apply_loan_for_product($1,$2,$3,500,'missing-term')`, [member, org, broken]), /no valid repayment term/i);
   assert.equal((await db.query('SELECT count(*)::int n FROM kunity.loans')).rows[0].n, 0);
-  await assert.rejects(db.query(`SELECT kunity.member_apply_loan_for_product($1,$2,$3,99,'below-min')`, [member, org, product]), /at least/i);
+  await assert.rejects(db.query(`SELECT kunity.member_apply_loan_for_product($1,$2,$3,99,'below-min')`, [member, org, product]), /product minimum|at least/i);
   const applied = (await db.query(`SELECT kunity.member_apply_loan_for_product($1,$2,$3,500,'apply-key-0001') AS r`, [member, org, product])).rows[0].r;
   const loan = applied.loan_id;
   assert.equal(applied.term_months, 6);

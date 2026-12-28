@@ -50,6 +50,10 @@ DO $$ BEGIN
 END $$;`);
 await db.exec(read('test/financial-base-schema.sql'));
 await seedTenant(db, TENANT_A);
+// Ordinary collections use the organization id as the public tenant id. The
+// SMS wallet fixture keeps its separate tenant id, so add the matching tenant
+// row for the collection owner as production does.
+await seedTenant(db, ORG);
 await db.exec(`
   INSERT INTO kunity.organizations (id,name,code) VALUES ('${ORG}','Probe SACCO','PROBE');
   INSERT INTO kunity.members (id,organization_id,member_number,first_name,last_name,status) VALUES ('${M}','${ORG}','M-1','Test','Member','active');
@@ -127,6 +131,31 @@ const server = http.createServer(async (req, res) => {
   }
 
   const table = url.pathname.replace('/rest/v1/', '');
+  if (['payment_requests', 'tenants'].includes(table) && req.method === 'GET') {
+    const schema = table === 'payment_requests' ? 'kunity' : 'public';
+    const allRows = (await db.query(`SELECT * FROM ${schema}.${table}`)).rows;
+    const filters = [...url.searchParams.entries()]
+      .filter(([key]) => !['select', 'order', 'limit', 'offset'].includes(key))
+      .map(([key, value]) => [key, value]);
+    const matches = (row) => filters.every(([key, raw]) => {
+      if (raw === 'is.null') return row[key] == null;
+      if (raw.startsWith('eq.')) return String(row[key]) === raw.slice(3);
+      if (raw.startsWith('is.')) return String(row[key]) === raw.slice(3);
+      return true;
+    });
+    const rows = allRows.filter(matches);
+    const columns = (url.searchParams.get('select') || '*').split(',');
+    const projected = rows.map((row) => columns.includes('*')
+      ? row
+      : Object.fromEntries(columns.map((key) => [key, row[key]])));
+    if (String(req.headers.accept || '').includes('pgrst.object')) {
+      if (!projected.length) {
+        return json(406, { message: 'No rows found', code: 'PGRST116' });
+      }
+      return json(200, projected[0]);
+    }
+    return json(200, projected);
+  }
   if (table === 'wallet_transactions' && ['GET', 'PATCH'].includes(req.method)) {
     const filters = [...url.searchParams.entries()]
       .filter(([key]) => !['select', 'order', 'limit', 'offset'].includes(key))
@@ -254,6 +283,8 @@ await verifyFix('nested USD deposit against UGX intent is rejected and stays pen
   const result = await sendWebhook({ data: {
     reference: 'PROBE-NESTED-CURRENCY', status: 'success', amount: 5000,
     currency: 'USD', paymentType: 'deposit',
+    tenantId: ORG, tenantCode: `T-${ORG}`, externalEntityId: M,
+    metadata: { organizationId: ORG, memberId: M, paymentTypeCode: 'deposit' },
   } });
   assert.equal(result.status, 409, JSON.stringify(result.body));
   assert.match(result.body.error, /Currency mismatch/);

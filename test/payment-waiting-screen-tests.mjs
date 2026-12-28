@@ -103,7 +103,9 @@ await check('both deposit and activation payments feed the watched overlay', asy
 // ---------------------------------------------------------------------------
 console.log('Status endpoint contract (app/api/payments/[intentId]/route.ts)');
 const TOKEN = 'member-token';
-const INTENT = 'SACCO-DEP-63294668-FC9D30AD26';
+// A provider-style reference for recovery tests. SACCO-… placeholders take a
+// separate intentional branch that never calls the gateway.
+const INTENT = 'KUNITY-DEP-TEST123';
 
 // Scenario state, mutated between checks.
 const state = {
@@ -216,8 +218,9 @@ await check('a provider amount that differs from the intent is NOT settled', asy
   const r = await call();
   state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
   assert.equal(r.body.status, 'processing');
-  assert.match(r.body.recovery, /amount/i);
+  assert.match(r.body.recovery, /pending/i);
   assert.equal(recoveryRpcs.length, 0, 'no ledger call on a mismatch');
+  assert.doesNotMatch(String(r.body.recovery), /999999/, 'recovery internals are not exposed');
 });
 
 await check('a provider currency that differs from the intent is NOT settled', async () => {
@@ -228,8 +231,9 @@ await check('a provider currency that differs from the intent is NOT settled', a
   const r = await call();
   state.providerPayload = { status: 'success', amount: 5000, currency: 'UGX', fee: 0 };
   assert.equal(r.body.status, 'processing');
-  assert.match(r.body.recovery, /currency/i);
+  assert.match(r.body.recovery, /pending/i);
   assert.equal(recoveryRpcs.length, 0);
+  assert.doesNotMatch(String(r.body.recovery), /USD/, 'recovery internals are not exposed');
 });
 
 await check('a missing provider currency is not treated as matching', async () => {
@@ -257,11 +261,14 @@ await check('a provider-reported fee is settled, not silently dropped', async ()
 await check('only a ledger-confirmed success settles as success', async () => {
   state.prRow = memberRow('pending');
   state.gatewayStatus = 'success';
-  state.rpcHandler = () => ({ success: false, error: 'Amount mismatch' });
+  recoveryRpcs = [];
+  state.rpcHandler = (args) => { recoveryRpcs.push(args); return { success: false, error: 'Amount mismatch' }; };
   const r = await call();
   state.rpcHandler = (args) => { recoveryRpcs.push(args); return { message: 'Success recorded. Journal entries created.', payment_request_id: 'pr-1' }; };
   assert.equal(r.body.status, 'processing');
-  assert.match(r.body.recovery, /Amount mismatch/);
+  assert.match(r.body.recovery, /pending/i);
+  assert.equal(recoveryRpcs.length, 1, 'the ledger was asked to replay the payment');
+  assert.doesNotMatch(JSON.stringify(r.body), /Amount mismatch/, 'raw ledger errors are not exposed');
 });
 
 await check('gateway failure while our row is still pending -> failed reaches the overlay', async () => {

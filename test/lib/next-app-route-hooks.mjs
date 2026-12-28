@@ -5,7 +5,9 @@
 // bundler), so this hook provides the two resolution rules needed to execute
 // the real route modules against the hostile mock Supabase server.
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -39,4 +41,25 @@ export async function resolve(specifier, context, nextResolve) {
   }
 
   return nextResolve(specifier, context);
+}
+
+// Node can resolve TypeScript but does not execute it (and cannot load TSX at
+// all). Use the repository's own TypeScript compiler in this test-only loader;
+// Next's normal build remains responsible for production transpilation.
+export async function load(url, context, nextLoad) {
+  if (url.endsWith('.ts') || url.endsWith('.tsx')) {
+    const filename = fileURLToPath(url);
+    const source = await readFile(filename, 'utf8');
+    const transformed = ts.transpileModule(source, {
+      fileName: filename,
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    });
+    return { format: 'module', source: transformed.outputText, shortCircuit: true };
+  }
+  return nextLoad(url, context);
 }

@@ -80,12 +80,27 @@ async function build() {
   }
 
   const PACK = join(MIG, 'live-2026-11-30');
+  // These three files are deliberately production-state patches, not generic
+  // migrations. 25 requires the exact reviewed production function and hash;
+  // 28/29 revoke objects in the legacy sacco schema, which this kunity-only
+  // fixture does not contain. Their dedicated migration/security suites cover
+  // them; applying them here would manufacture a false failure.
+  const productionOnlyPackFiles = new Set([
+    '25_plan_specific_deposit_settlement.sql',
+    '28_revoke_inherited_schema_escalation.sql',
+    '29_revoke_sacco_balance_helper.sql',
+  ]);
+  const skipped = [];
   const packFiles = readdirSync(PACK).filter((f) => f.endsWith('.sql') && !f.startsWith('rollback'))
     .sort((a, b) => {
       const n = (f) => parseInt(String(f).match(/^(\d+)/)?.[1] ?? '0', 10);
       return n(a) - n(b) || a.localeCompare(b);
     });
   for (const f of packFiles) {
+    if (productionOnlyPackFiles.has(f)) {
+      skipped.push(f);
+      continue;
+    }
     try {
       await db.exec(read(join('supabase', 'migrations', 'live-2026-11-30', f)));
       files.push(`pack/${f}`);
@@ -99,6 +114,12 @@ async function build() {
     INSERT INTO auth.users (id, email) VALUES ('${PROF}', 'admin@test.ug');
     INSERT INTO kunity.profiles (id, email, full_name) VALUES ('${PROF}', 'admin@test.ug', 'Admin');
     INSERT INTO kunity.organizations (id, name, code) VALUES ('${ORG}', 'Lifecycle SACCO', 'LC1');
+    -- The current dispatcher resolves NaJiki's tenant through public.tenants,
+    -- not the legacy org_settings value. Provide the real foreign-key chain.
+    INSERT INTO public.applications (id, code, name, base_url, internal_secret_ref, updated_at)
+      VALUES ('lc-app', 'lc', 'Lifecycle', 'http://localhost', 'lc-secret-ref', now());
+    INSERT INTO public.tenants (id, application_id, code, name, is_active)
+      VALUES ('${ORG}', 'lc-app', 'lc-sac', 'Lifecycle tenant', true);
     INSERT INTO kunity.members (id, organization_id, profile_id, member_number, first_name, last_name, status, phone)
       VALUES ('${MEM}', '${ORG}', NULL, 'MN-LC-1', 'Alice', 'A', 'active', '0771000001');
     INSERT INTO kunity.accounts
@@ -115,7 +136,7 @@ async function build() {
     INSERT INTO kunity.member_savings (organization_id, member_id, savings_product_id, account_id, status)
       VALUES ('${ORG}', '${MEM}', '${PROD_SV}', '${ACC}', 'active');
   `);
-  return { db, failures, files };
+  return { db, failures, files, skipped };
 }
 
 // ------------------------------------------------------- supabase adapter --
@@ -181,7 +202,12 @@ function makeDb(pg) {
   }
 
   return {
-    schema() { return this; },
+    schema(name) {
+      return {
+        from(table) { return builder(`${name}.${table}`); },
+        rpc: this.rpc,
+      };
+    },
     from(table) { return builder(`kunity.${table}`); },
     async rpc(name, args = {}) {
       const keys = Object.keys(args);
@@ -200,11 +226,14 @@ function makeDb(pg) {
 
 // ------------------------------------------------------------- the run -----
 console.log('Building a database from the migration folder...\n');
-const { db, failures, files } = await build();
+const { db, failures, files, skipped } = await build();
 
 section('0. the folder still builds');
-record(`all ${files.length} migration files apply`, failures.length === 0,
+record(`all ${files.length + failures.length} applicable migration files apply`, failures.length === 0,
   failures.length ? failures.slice(0, 3).join(' | ') : '');
+if (skipped.length) {
+  console.log(`    SKIPPED production-only pack files: ${skipped.join(', ')}`);
+}
 if (failures.length) {
   console.log('\nA database that did not build proves nothing. Stopping.\n');
   for (const f of failures) console.log('   ' + f);

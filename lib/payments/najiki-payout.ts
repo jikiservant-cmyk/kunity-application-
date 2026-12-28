@@ -338,9 +338,11 @@ export async function sendPayout(
         amount: Number(body.amount ?? req.amount),
       }),
       ok: false,
-      ambiguous: false,
+      // A contradictory provider ambiguity flag still wins: do not reverse if
+      // the response itself says the outcome may have moved.
+      ambiguous: body.ambiguous === true,
       // Attempted: we did reach NaJiki. But it refused, so this is a definite
-      // failure rather than an unknown outcome.
+      // failure rather than an unknown outcome unless the body contradicts it.
       attempted: true,
       failureReason: reason,
       error: reason,
@@ -384,11 +386,10 @@ export async function sendPayout(
     result.duplicate = true;
     result.duplicateCode = code;
 
-    if (code === 'PAYOUT_IDEMPOTENCY_SPENT' || status === 'failed') {
-      // The earlier attempt definitively failed and was already reversed on
-      // NaJiki's side. Terminal: do NOT reverse again here (the reversal RPC is
-      // idempotent, so it is safe, but the row must end up 'failed' with its
-      // reason, not 'pending' forever).
+    if (code === 'PAYOUT_IDEMPOTENCY_SPENT' && body.ambiguous !== true) {
+      // Only the explicit SPENT discriminator proves that the earlier attempt
+      // definitively failed. A 409 body merely saying "failed" is not enough:
+      // the replay itself can be ambiguous and may describe a paid attempt.
       result.ok = false;
       result.ambiguous = false;
       result.status = 'failed';
@@ -408,6 +409,16 @@ export async function sendPayout(
       'NaJiki reports this withdrawal is already in flight with an unconfirmed outcome. ' +
       'It must be reconciled against NaJiki, never sent again.';
     return result;
+  }
+
+  if (!response.ok) {
+    // No response in this branch is a successful payout verdict. In particular,
+    // a proxy/5xx body can contain status:"failed"; that is not proof that the
+    // transfer was not made. Keep the HTTP failure visible but park the money
+    // state for reconciliation instead of reversing it blindly.
+    result.ok = false;
+    result.ambiguous = true;
+    result.status = 'unknown';
   }
 
   if (!result.ok) {
@@ -444,7 +455,41 @@ export function mapPayoutStatus(result: PayoutResult): {
   }
 
   if (result.ambiguous) return { status: 'pending', needsReconciliation: true };
-  if (result.ok) return { status: 'sent', needsReconciliation: false };
+
+  // Older injected/test results predate httpStatus. They retain the legacy
+  // status-based behavior; real HTTP results always carry a numeric status.
+  const httpStatus = Number.isFinite(result.httpStatus) ? result.httpStatus : 0;
+  const successfulHttp = httpStatus === 0 || (httpStatus >= 200 && httpStatus < 300);
+  const uncertainHttp =
+    httpStatus >= 500 ||
+    (httpStatus >= 300 && httpStatus < 400) ||
+    httpStatus === 408 ||
+    httpStatus === 429 ||
+    httpStatus === 409;
+
+  // A 409 is only a definite earlier-failure verdict when the provider gives
+  // the explicit SPENT discriminator. A bare 409, or a replay with any other
+  // code, may describe an attempt that is still in flight. Likewise, a 5xx or
+  // redirect can contain a JSON body saying "failed" without proving that the
+  // transfer never happened. Never let such a body authorize a reversal.
+  const explicitSpent409 =
+    httpStatus === 409 &&
+    result.duplicateCode === 'PAYOUT_IDEMPOTENCY_SPENT' &&
+    !result.ok &&
+    result.status === 'failed';
+  if (uncertainHttp && !explicitSpent409) {
+    return { status: 'pending', needsReconciliation: true };
+  }
+
+  // `ok` and `status` must agree. A contradictory pair is not proof of either
+  // payment or non-payment; park it for reconciliation rather than choosing the
+  // branch that moves the member's money.
+  if (result.ok || result.status === 'success') {
+    if (result.ok && result.status === 'success' && successfulHttp) {
+      return { status: 'sent', needsReconciliation: false };
+    }
+    return { status: 'pending', needsReconciliation: true };
+  }
   if (result.status === 'failed') return { status: 'failed', needsReconciliation: false };
   if (result.status === 'pending' || result.status === 'processing') {
     return { status: 'pending', needsReconciliation: true };
@@ -561,11 +606,15 @@ export async function fetchPayoutStatus(
     return { ...base, httpStatus: response.status, error: `NaJiki returned non-JSON payout status (HTTP ${response.status})` };
   }
 
-  const status = String(body.status ?? '').toLowerCase();
+  // A non-2xx response is not a payout verdict. In particular, do not let an
+  // error body saying `status: failed` authorize a reversal, or `status:
+  // success` authorize a sent write. The dispatcher also checks this boundary
+  // for injected fetchers; normalizing here keeps every caller safe.
+  const status = response.ok ? String(body.status ?? '').toLowerCase() : 'unknown';
   return {
     ok: response.ok && status === 'success',
-    ambiguous: body.ambiguous === true,
-    status: (['pending', 'processing', 'success', 'failed'].includes(status)
+    ambiguous: response.ok ? body.ambiguous === true : true,
+    status: (response.ok && ['pending', 'processing', 'success', 'failed'].includes(status)
       ? (status as PayoutStatus)
       : 'unknown'),
     payoutId: (body.payoutId as string) ?? null,
