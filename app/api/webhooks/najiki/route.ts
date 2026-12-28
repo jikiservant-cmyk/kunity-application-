@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import { verifyNajikiWebhook } from '@/lib/payments/webhook-tenant-verifier';
+import { verifyCollectionCallbackOwnership } from '@/lib/payments/collection-callback-ownership';
 
 // Initialize a Supabase client with the service role key to bypass RLS for webhook posting.
 function getSupabaseAdmin() {
@@ -490,7 +491,30 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, message: 'SMS Topup credited' });
     }
 
-    
+    // A signature authenticates Najiki, not the owner of the referenced Kunity
+    // row. Bind ordinary collections to that row before invoking the
+    // service-role RPC. In particular, one SACCO's tenant secret must not be
+    // able to settle another SACCO's payment, and a member id in the callback
+    // must not redirect settlement to a different member. The specialized
+    // BUY_SMS fast path above has its own wallet-tenant and ledger checks.
+    const ownership = await verifyCollectionCallbackOwnership({
+      db: supabaseAdmin,
+      reference: typeof reference === 'string' ? reference : '',
+      externalEntityId,
+      metadata: metadata && typeof metadata === 'object' ? metadata : null,
+      body,
+    });
+    if (!ownership.ok) {
+      console.error(
+        `[Najiki Webhook] Collection ownership rejected for reference=${reference}: ` +
+          `${ownership.code} (${ownership.error})`
+      );
+      return NextResponse.json(
+        { error: ownership.error, code: ownership.code },
+        { status: ownership.status }
+      );
+    }
+
     // 2. Call our ATOMIC PostgreSQL function to process everything in one transaction
     const { data: result, error: rpcError } = await supabaseAdmin.schema('kunity').rpc('process_najiki_webhook', {
       p_reference: reference,

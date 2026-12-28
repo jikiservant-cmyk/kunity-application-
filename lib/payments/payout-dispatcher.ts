@@ -85,6 +85,14 @@ export interface PayoutOutcome {
   message: string;
 }
 
+/** Unique ownership token for a send or reconciliation lease. */
+function newClaimToken(kind: 'payout' | 'reconcile'): string {
+  const random = typeof globalThis.crypto?.randomUUID === 'function'
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${kind}-${random}`;
+}
+
 /**
  * Claim one pending payout. Returns null when the queue is empty.
  *
@@ -135,7 +143,7 @@ export async function claimNextPayout(
       .update({
         status: 'sending',
         claimed_at: new Date().toISOString(),
-        claimed_by: 'kunity-payout-dispatcher',
+        claimed_by: newClaimToken('payout'),
         // Older rows have no attempts value; treat that as 0 so the first
         // claim reads 1 without needing a data migration.
         attempts: Number((candidate as any).attempts ?? 0) + 1,
@@ -175,37 +183,49 @@ export async function settlePayout(
   const mapped = mapPayoutStatus(result);
 
   if (mapped.status === 'sent') {
-    const { error } = await db
-      .schema('kunity')
-      .from('withdrawal_payouts')
-      .update({
-        status: 'sent',
-        provider: 'najiki',
-        provider_ref: result.providerPayoutId || result.reference,
-        sent_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', row.id);
-
-    if (error) {
-      // The first write may have committed despite a lost response, or a
-      // webhook may have settled the row concurrently. Never revert a terminal
-      // row to sending. A failed fallback must be alerted immediately because
-      // it will not appear in the review view.
-      const { data: parked, error: parkError } = await db
+    const providerRef = result.providerPayoutId || result.reference || (row as any).provider_ref || null;
+    const sentAt = new Date().toISOString();
+    // A late send response must not overwrite a webhook settlement or a newer
+    // worker's claim. The original claim is part of the atomic write predicate.
+    const { data: settled, error } = await withPreviousClaim(
+      db
         .schema('kunity')
         .from('withdrawal_payouts')
         .update({
-          failure_reason: 'unrecorded:provider_paid_write_failed',
-          ...(result.providerPayoutId || result.reference
-            ? { provider_ref: result.providerPayoutId || result.reference }
-            : {}),
-          updated_at: new Date().toISOString(),
+          status: 'sent',
+          provider: 'najiki',
+          provider_ref: providerRef,
+          sent_at: sentAt,
+          failure_reason: null,
+          claimed_at: null,
+          claimed_by: null,
+          updated_at: sentAt,
         })
         .eq('id', row.id)
-        .eq('status', 'sending')
-        .select('id')
-        .maybeSingle();
+        .eq('status', 'sending'),
+      row
+    ).select('id').maybeSingle();
+
+    if (error || !settled) {
+      // The first write may have committed despite a lost response, or a
+      // webhook may have settled the row concurrently. Never revert a terminal
+      // row to sending. The fallback has the same claim guard, so it cannot
+      // clear a newer lease either.
+      const { data: parked, error: parkError } = await withPreviousClaim(
+        db
+          .schema('kunity')
+          .from('withdrawal_payouts')
+          .update({
+            failure_reason: 'unrecorded:provider_paid_write_failed',
+            ...(providerRef ? { provider_ref: providerRef } : {}),
+            claimed_at: null,
+            claimed_by: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', row.id)
+          .eq('status', 'sending'),
+        row
+      ).select('id').maybeSingle();
 
       await raiseAlert({
         severity: 'critical',
@@ -218,7 +238,7 @@ export async function settlePayout(
         reference: result.reference,
         outcome: 'needs_review',
         reversed: false,
-        message: `Provider reported payment, but recording sent failed (${error.message}). ` +
+        message: `Provider reported payment, but recording sent failed (${error?.message ?? 'row changed concurrently'}). ` +
           (parkError ? `Review marker also failed (${parkError.message}). ` : parked ? 'Review marker saved. ' : 'Row changed concurrently; verify its current state. ') +
           'Do not re-send; verify the provider record and payout state.',
       };
@@ -258,6 +278,7 @@ export async function settlePayout(
     });
 
     const reversed = !error && reversal?.reversed === true;
+    if (reversed) await clearSendClaimOnFailedRow(db, row);
     return {
       payoutId: row.id,
       reference: result.reference,
@@ -265,7 +286,9 @@ export async function settlePayout(
       reversed,
       message: error
         ? `Provider rejected the payout and the reversal FAILED: ${error.message}. Manual correction required.`
-        : `Payout failed and the member's debit was reversed (${result.failureReason || result.error})`,
+        : reversed
+          ? `Payout failed and the member's debit was reversed (${result.failureReason || result.error})`
+          : 'Provider rejected the payout, but the reversal did not confirm success. Manual correction required.',
     };
   }
 
@@ -288,22 +311,41 @@ export async function settlePayout(
   // putting an ambiguous payout back there means the very next worker run picks
   // it up and sends it again. 'sending' is not claimable, so the row parks until
   // reconciliation resolves it against NaJiki.
-  await db
-    .schema('kunity')
-    .from('withdrawal_payouts')
-    .update({
-      status: 'sending',
-      provider: 'najiki',
-      // NEVER overwrite a reference we already hold with null. A retry that
-      // fails before reaching the provider would otherwise erase the only key
-      // that can reconcile the original attempt.
-      ...(result.providerPayoutId || result.reference
-        ? { provider_ref: result.providerPayoutId || result.reference }
-        : {}),
-      failure_reason: 'unconfirmed:awaiting_reconciliation',
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', row.id);
+  const { error: parkError } = await withPreviousClaim(
+    db
+      .schema('kunity')
+      .from('withdrawal_payouts')
+      .update({
+        status: 'sending',
+        provider: 'najiki',
+        // The send is no longer in flight. Clear the send claim so the
+        // reconciliation lease can be acquired without waiting for an orphaned
+        // dispatcher claim to expire. The claim predicate below prevents this
+        // late response from clearing a newer worker's lease.
+        claimed_at: null,
+        claimed_by: null,
+        // NEVER overwrite a reference we already hold with null. A retry that
+        // fails before reaching the provider would otherwise erase the only key
+        // that can reconcile the original attempt.
+        ...(result.providerPayoutId || result.reference
+          ? { provider_ref: result.providerPayoutId || result.reference }
+          : {}),
+        failure_reason: 'unconfirmed:awaiting_reconciliation',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', row.id)
+      .eq('status', 'sending'),
+    row
+  );
+  if (parkError) {
+    return {
+      payoutId: row.id,
+      reference: result.reference,
+      outcome: 'needs_review',
+      reversed: false,
+      message: `NaJiki outcome was ambiguous, but the reconciliation marker could not be saved (${parkError.message}). Do not re-send or reverse without verification.`,
+    };
+  }
 
   return {
     payoutId: row.id,
@@ -359,7 +401,7 @@ export async function recoverOrphanedPayouts(
   const { data: orphans, error } = await db
     .schema('kunity')
     .from('withdrawal_payouts')
-    .select('id, claimed_at, updated_at, created_at')
+    .select('id, claimed_at, claimed_by, updated_at, created_at')
     .eq('organization_id', organizationId)
     .eq('status', 'sending')
     .is('failure_reason', null)
@@ -375,16 +417,21 @@ export async function recoverOrphanedPayouts(
     // Still in flight, or an unparseable timestamp we refuse to guess at.
     if (!Number.isFinite(touchedMs) || touchedMs > Date.parse(cutoff)) continue;
 
-    const { data: updated, error: updateErr } = await db
+    let query = db
       .schema('kunity')
       .from('withdrawal_payouts')
       .update({
         failure_reason: 'unconfirmed:awaiting_reconciliation',
+        // The interrupted send is over; reconciliation now owns any lease.
+        claimed_at: null,
+        claimed_by: null,
         updated_at: new Date().toISOString(),
       })
       .eq('id', row.id)
       .eq('status', 'sending') // never stomp a row that settled meanwhile
-      .is('failure_reason', null)
+      .is('failure_reason', null);
+    query = withPreviousClaim(query, row);
+    const { data: updated, error: updateErr } = await query
       .select('id')
       .maybeSingle();
 
@@ -418,7 +465,7 @@ export async function dispatchPendingPayouts(
 
     if (!row.destination_phone) {
       // No destination means we cannot send. Reverse rather than strand it.
-      const { error } = await db.schema('kunity').rpc('reverse_failed_payout', {
+      const { data: reversal, error } = await db.schema('kunity').rpc('reverse_failed_payout', {
         p_payout_id: row.id,
         p_reason: 'no destination phone number recorded on the payout',
         p_provider: 'najiki',
@@ -426,14 +473,18 @@ export async function dispatchPendingPayouts(
         // Nothing was ever sent: the row had no destination to send to. Safe.
         p_confirm_not_sent: true,
       });
+      const reversed = !error && reversal?.reversed === true;
+      if (reversed) await clearSendClaimOnFailedRow(db, row);
       outcomes.push({
         payoutId: row.id,
         reference: null,
-        outcome: error ? 'retry' : 'failed',
-        reversed: !error,
+        outcome: reversed ? 'failed' : 'retry',
+        reversed,
         message: error
           ? `Payout has no destination phone and the reversal FAILED: ${error.message}`
-          : 'Payout had no destination phone; the debit was reversed.',
+          : reversed
+            ? 'Payout had no destination phone; the debit was reversed.'
+            : 'Payout has no destination phone, but the reversal did not confirm success. Manual correction required.',
       });
       continue;
     }
@@ -441,11 +492,20 @@ export async function dispatchPendingPayouts(
     const tenant = await resolveNajikiTenantCode(db, organizationId);
     if (!tenant.ok) {
       // Configuration problem, not a payout problem. Put it back untouched.
-      await db
-        .schema('kunity')
-        .from('withdrawal_payouts')
-        .update({ status: 'pending', updated_at: new Date().toISOString() })
-        .eq('id', row.id);
+      await withPreviousClaim(
+        db
+          .schema('kunity')
+          .from('withdrawal_payouts')
+          .update({
+            status: 'pending',
+            claimed_at: null,
+            claimed_by: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', row.id)
+          .eq('status', 'sending'),
+        row
+      );
       outcomes.push({
         payoutId: row.id,
         reference: null,
@@ -521,7 +581,150 @@ export async function dispatchPendingPayouts(
  * because the money really can still be in flight; polling immediately mostly
  * returns "processing" and burns NaJiki's status rate limit.
  */
-export const RECONCILE_AFTER_MS = 2 * 60 * 1000;
+export const RECONCILE_AFTER_MS = 5 * 60 * 1000;
+
+/**
+ * A reconciliation read is short-lived, but overlapping cron deliveries and
+ * the inline withdrawal path can still reach it together. Use the existing
+ * claimed_at/claimed_by columns as a short database-backed lease. This needs no
+ * schema change and works across serverless instances.
+ *
+ * The lease is only a concurrency guard, never a reason to resend. If a worker
+ * dies, the next worker can take over after this interval using the exact old
+ * claim as a compare-and-swap guard.
+ */
+export const RECONCILIATION_LEASE_MS = 2 * 60 * 1000;
+
+const RECONCILIATION_REASON = 'unconfirmed:awaiting_reconciliation';
+
+/** Internal state for a compare-and-swap reconciliation lease. */
+interface ReconciliationLease {
+  token: string;
+  claimedAt: string;
+}
+
+function newReconciliationLeaseToken(): string {
+  return newClaimToken('reconcile');
+}
+
+/** Add the exact lease ownership check to an update or read query. */
+function withReconciliationLease(query: any, row: PayoutRow, lease: ReconciliationLease): any {
+  return query
+    .eq('id', row.id)
+    .eq('claimed_at', lease.claimedAt)
+    .eq('claimed_by', lease.token);
+}
+
+/** Compare the claim that was present when the candidate row was read. */
+function withPreviousClaim(query: any, row: PayoutRow): any {
+  const oldClaimedAt = (row as any).claimed_at;
+  const oldClaimedBy = (row as any).claimed_by;
+  query = oldClaimedAt == null
+    ? query.is('claimed_at', null)
+    : query.eq('claimed_at', oldClaimedAt);
+  return oldClaimedBy == null
+    ? query.is('claimed_by', null)
+    : query.eq('claimed_by', oldClaimedBy);
+}
+
+/** Clear the exact send claim after a confirmed reversal. */
+async function clearSendClaimOnFailedRow(db: any, row: PayoutRow): Promise<void> {
+  try {
+    const { error } = await withPreviousClaim(
+      db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          claimed_at: null,
+          claimed_by: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', row.id),
+      row
+    );
+    if (error) console.warn(`[payout-dispatcher] could not clear failed claim for ${row.id}:`, error);
+  } catch (error) {
+    console.warn(`[payout-dispatcher] could not clear failed claim for ${row.id}:`, error);
+  }
+}
+
+/** Clear the exact reconciliation lease after a reversal attempt. */
+async function clearReconciliationLeaseOnFailedRow(
+  db: any,
+  row: PayoutRow,
+  lease: ReconciliationLease
+): Promise<void> {
+  try {
+    const { error } = await withReconciliationLease(
+      db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          claimed_at: null,
+          claimed_by: null,
+          updated_at: new Date().toISOString(),
+        }),
+      row,
+      lease
+    );
+    if (error) console.warn(`[payout-dispatcher] could not clear failed reconciliation lease for ${row.id}:`, error);
+  } catch (error) {
+    console.warn(`[payout-dispatcher] could not clear failed reconciliation lease for ${row.id}:`, error);
+  }
+}
+
+/**
+ * Atomically take a reconciliation lease. The old claim is part of the update
+ * predicate: if another worker acquired or released a lease after our SELECT,
+ * this update affects zero rows and we do not poll.
+ */
+async function acquireReconciliationLease(
+  db: any,
+  row: PayoutRow,
+  now: number
+): Promise<ReconciliationLease | null> {
+  const claimedAt = new Date(now).toISOString();
+  const lease = { token: newReconciliationLeaseToken(), claimedAt };
+  let query = db
+    .schema('kunity')
+    .from('withdrawal_payouts')
+    .update({ claimed_at: claimedAt, claimed_by: lease.token })
+    .eq('status', 'sending')
+    .eq('failure_reason', RECONCILIATION_REASON);
+
+  query = withPreviousClaim(query, row);
+
+  const { data, error } = await query.select('id').maybeSingle();
+  return !error && data ? lease : null;
+}
+
+/** Release only our own lease; never clear a newer worker's claim. */
+async function releaseReconciliationLease(
+  db: any,
+  row: PayoutRow,
+  lease: ReconciliationLease
+): Promise<void> {
+  try {
+    await withReconciliationLease(
+      db
+        .schema('kunity')
+        .from('withdrawal_payouts')
+        .update({
+          claimed_at: null,
+          claimed_by: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('status', 'sending')
+        .eq('failure_reason', RECONCILIATION_REASON),
+      row,
+      lease
+    );
+  } catch (error) {
+    // A lost lease is recoverable: its timestamp expires and a later worker can
+    // take it over. Do not turn a read-only status failure into a payout retry.
+    console.warn(`[payout-dispatcher] could not release reconciliation lease for ${row.id}:`, error);
+  }
+}
 
 /**
  * Resolve payouts whose send outcome was unknown.
@@ -535,8 +738,9 @@ export const RECONCILE_AFTER_MS = 2 * 60 * 1000;
  *   failed  -> 'failed'  (reverse the member's debit, exactly once)
  *   anything else        -> leave parked, try again next run
  *
- * The reversal is the safe direction: it runs only on an explicit NaJiki
- * `failed`, never on a timeout.
+ * A short lease prevents overlapping workers from polling the same row. The
+ * reversal is the safe direction: it runs only on an explicit NaJiki `failed`,
+ * never on a timeout or an ambiguous response.
  */
 export async function reconcileUnconfirmedPayouts(
   deps: DispatcherDeps,
@@ -554,20 +758,22 @@ export async function reconcileUnconfirmedPayouts(
     .select('*')
     .eq('organization_id', organizationId)
     .eq('status', 'sending')
-    .eq('failure_reason', 'unconfirmed:awaiting_reconciliation')
+    .eq('failure_reason', RECONCILIATION_REASON)
     .order('updated_at', { ascending: true })
     .limit(max);
 
   if (error || !rows?.length) return outcomes;
 
-  const cutoff = Date.now() - olderThanMs;
+  const now = Date.now();
+  const cutoff = now - olderThanMs;
 
   for (const row of rows as PayoutRow[]) {
+    const reference = (row as any).provider_ref as string | null;
     const updatedAt = (row as any).updated_at ? Date.parse((row as any).updated_at) : 0;
     if (Number.isFinite(updatedAt) && updatedAt > cutoff) {
       outcomes.push({
         payoutId: row.id,
-        reference: (row as any).provider_ref ?? null,
+        reference,
         outcome: 'retry',
         reversed: false,
         message: 'Too recent to poll; leaving it in flight.',
@@ -575,23 +781,41 @@ export async function reconcileUnconfirmedPayouts(
       continue;
     }
 
-    // Reconciliation needs NaJiki's reference, not our idempotency key.
-    const reference = (row as any).provider_ref;
+    // A recent lease means another worker is already doing the read-only
+    // provider lookup. Do not add a second concurrent poll.
+    const oldClaimedAt = (row as any).claimed_at;
+    const oldClaimedMs = oldClaimedAt ? Date.parse(oldClaimedAt) : Number.NaN;
+    if (Number.isFinite(oldClaimedMs) && now - oldClaimedMs < RECONCILIATION_LEASE_MS) {
+      outcomes.push({
+        payoutId: row.id,
+        reference,
+        outcome: 'retry',
+        reversed: false,
+        message: 'Another reconciliation worker holds the lease; no provider call made.',
+      });
+      continue;
+    }
 
+    // Reconciliation needs NaJiki's reference, not our idempotency key. A missing
+    // reference is a review condition, never a reason to send again. It does not
+    // need a polling lease: the compare-and-swap below makes escalation safe
+    // even when two workers read the same row.
     if (!reference) {
-      // Guard against a webhook or another reconciler changing the row since
-      // our SELECT. Never stamp an already settled row or hide a new reference.
-      const { data: escalated, error: escalationError } = await db
+      let query = db
         .schema('kunity')
         .from('withdrawal_payouts')
         .update({
           failure_reason: 'unreconcilable:no_provider_reference',
+          claimed_at: null,
+          claimed_by: null,
           updated_at: new Date().toISOString(),
         })
         .eq('id', row.id)
         .eq('status', 'sending')
-        .eq('failure_reason', 'unconfirmed:awaiting_reconciliation')
-        .is('provider_ref', null)
+        .eq('failure_reason', RECONCILIATION_REASON)
+        .is('provider_ref', null);
+      query = withPreviousClaim(query, row);
+      const { data: escalated, error: escalationError } = await query
         .select('id')
         .maybeSingle();
 
@@ -606,7 +830,7 @@ export async function reconcileUnconfirmedPayouts(
       outcomes.push({
         payoutId: row.id,
         reference: null,
-        outcome: escalationError ? 'retry' : 'needs_review',
+        outcome: escalationError ? 'retry' : escalated ? 'needs_review' : 'retry',
         reversed: false,
         message: escalationError
           ? `Could not save review marker (${escalationError.message}); reconciliation will retry. Do not re-send or reverse without verification.`
@@ -617,28 +841,114 @@ export async function reconcileUnconfirmedPayouts(
       continue;
     }
 
-    // Pass the SACCO so a provisioned tenant's payout is read with its own key.
-    // An injected fetcher keeps its old `(reference)` shape working.
-    const state = statusFetcher
-      ? await statusFetcher(reference, organizationId)
-      : await fetchPayoutStatus(reference, organizationId, db);
+    const lease = await acquireReconciliationLease(db, row, now);
+    if (!lease) {
+      outcomes.push({
+        payoutId: row.id,
+        reference,
+        outcome: 'retry',
+        reversed: false,
+        message: 'Could not acquire the reconciliation lease; no provider call made.',
+      });
+      continue;
+    }
 
-    if (state.status === 'success') {
-      await db
-        .schema('kunity')
-        .from('withdrawal_payouts')
-        .update({
-          status: 'sent',
-          provider_ref: state.providerPayoutId || reference,
-          sent_at: new Date().toISOString(),
-          failure_reason: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', row.id);
+    let state: PayoutResult;
+    try {
+      // Pass the SACCO so a provisioned tenant's payout is read with its own key.
+      // An injected fetcher keeps its old `(reference)` shape working.
+      state = statusFetcher
+        ? await statusFetcher(reference, organizationId)
+        : await fetchPayoutStatus(reference, organizationId, db);
+    } catch (error) {
+      await releaseReconciliationLease(db, row, lease);
+      outcomes.push({
+        payoutId: row.id,
+        reference,
+        outcome: 'retry',
+        reversed: false,
+        message: `Provider status read failed (${error instanceof Error ? error.message : String(error)}); no payout was sent or reversed.`,
+      });
+      continue;
+    }
+
+    // A status read is a verdict only when the HTTP response itself succeeded.
+    // Do not trust a status string in a 500/404 body: a proxy or provider error
+    // can contain one, and reversing on that would be a blind money movement.
+    // mapPayoutStatus also gives `ambiguous: true` precedence over `failed`.
+    const statusReadFailed = typeof state.httpStatus === 'number' &&
+      (state.httpStatus < 200 || state.httpStatus >= 300);
+    const normalizedState = statusReadFailed || (state.ok && state.status !== 'success')
+      ? { ...state, ok: false, ambiguous: true, status: 'unknown' as const }
+      : state;
+    const mappedStatus = mapPayoutStatus(normalizedState).status;
+
+    if (mappedStatus === 'sent') {
+      const { data: settled, error: settleError } = await withReconciliationLease(
+        db
+          .schema('kunity')
+          .from('withdrawal_payouts')
+          .update({
+            status: 'sent',
+            provider_ref: state.providerPayoutId || reference,
+            sent_at: new Date().toISOString(),
+            failure_reason: null,
+            claimed_at: null,
+            claimed_by: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('status', 'sending')
+          .eq('failure_reason', RECONCILIATION_REASON),
+        row,
+        lease
+      ).select('id').maybeSingle();
+
+      if (settleError || !settled) {
+        // The provider said paid. Never report a clean sent or send again. Try
+        // to leave an explicit review marker; if that also fails, release the
+        // lease and let a human inspect the row rather than risking a resend.
+        if (settleError) {
+          const { data: parked } = await withReconciliationLease(
+            db
+              .schema('kunity')
+              .from('withdrawal_payouts')
+              .update({
+                failure_reason: 'unrecorded:provider_paid_write_failed',
+                provider_ref: state.providerPayoutId || reference,
+                claimed_at: null,
+                claimed_by: null,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('status', 'sending')
+              .eq('failure_reason', RECONCILIATION_REASON),
+            row,
+            lease
+          ).select('id').maybeSingle();
+          if (parked) {
+            await raiseAlert({
+              severity: 'critical',
+              code: 'payout_paid_record_write_failed',
+              message: 'Provider reported a paid payout during reconciliation but its sent write failed. Do not re-send; verify its current state and provider record.',
+              details: { payout_id: row.id, reference: state.reference || reference },
+            });
+          }
+        }
+        await releaseReconciliationLease(db, row, lease);
+        outcomes.push({
+          payoutId: row.id,
+          reference: state.reference || reference,
+          outcome: settleError ? 'needs_review' : 'retry',
+          reversed: false,
+          message: settleError
+            ? 'NaJiki confirmed payment but the sent write failed; manual review is required. Do not re-send.'
+            : 'Payout changed concurrently while recording reconciliation; verify its current state.',
+        });
+        continue;
+      }
 
       outcomes.push({
         payoutId: row.id,
-        reference: state.reference,
+        reference: state.reference || reference,
         outcome: 'sent',
         reversed: false,
         message: 'Reconciled: NaJiki confirmed the payout succeeded.',
@@ -646,38 +956,58 @@ export async function reconcileUnconfirmedPayouts(
       continue;
     }
 
-    if (state.status === 'failed') {
-      const { error: revErr, data: reversal } = await db.schema('kunity').rpc('reverse_failed_payout', {
-        p_payout_id: row.id,
-        p_reason: (state.failureReason || 'NaJiki reports the payout failed').slice(0, 200),
-        p_provider: 'najiki',
-        p_provider_ref: state.providerPayoutId || reference,
-        // Reconciliation asked NaJiki directly and got a hard failure verdict
-        // (state.status === 'failed' is checked immediately above), so nothing
-        // was sent. Never hoist this call out of that branch.
-        p_confirm_not_sent: true,
-      });
-      const reversed = !revErr && reversal?.reversed === true;
+    if (mappedStatus === 'failed') {
+      try {
+        const { error: revErr, data: reversal } = await db.schema('kunity').rpc('reverse_failed_payout', {
+          p_payout_id: row.id,
+          p_reason: (state.failureReason || 'NaJiki reports the payout failed').slice(0, 200),
+          p_provider: 'najiki',
+          p_provider_ref: state.providerPayoutId || reference,
+          // This branch is reached only after an explicit provider failure.
+          // Ambiguous responses never reach this reversal.
+          p_confirm_not_sent: true,
+        });
+        const reversed = !revErr && reversal?.reversed === true;
+        // reverse_failed_payout locks the row and refuses a sent/already
+        // reversed payout. The exact lease token makes this cleanup safe even
+        // if the RPC committed and its response was lost.
+        await clearReconciliationLeaseOnFailedRow(db, row, lease);
+        if (!reversed) await releaseReconciliationLease(db, row, lease);
 
-      outcomes.push({
-        payoutId: row.id,
-        reference: state.reference,
-        outcome: reversed ? 'failed' : 'retry',
-        reversed,
-        message: reversed
-          ? `Reconciled: payout failed, member's debit reversed (${state.failureReason || 'no reason given'})`
-          : `Reconciled as failed but the reversal FAILED: ${revErr?.message ?? 'unknown'}. Manual correction required.`,
-      });
+        outcomes.push({
+          payoutId: row.id,
+          reference: state.reference || reference,
+          outcome: reversed ? 'failed' : 'retry',
+          reversed,
+          message: reversed
+            ? `Reconciled: payout failed, member's debit reversed (${state.failureReason || 'no reason given'})`
+            : `Reconciled as failed but the reversal FAILED: ${revErr?.message ?? 'unknown'}. Manual correction required.`,
+        });
+      } catch (error) {
+        // The RPC can commit and still lose its response. If it did commit,
+        // clean the terminal lease; otherwise release only our sending lease.
+        await clearReconciliationLeaseOnFailedRow(db, row, lease);
+        await releaseReconciliationLease(db, row, lease);
+        outcomes.push({
+          payoutId: row.id,
+          reference: state.reference || reference,
+          outcome: 'retry',
+          reversed: false,
+          message: `Provider confirmed failure but reversal could not be recorded (${error instanceof Error ? error.message : String(error)}); manual correction required. Do not re-send.`,
+        });
+      }
       continue;
     }
 
-    // Still pending/processing, or NaJiki could not be reached. Park it again.
+    // Still pending/processing, or NaJiki could not be reached. Release the
+    // lease and back off; this is a status read, never another payout send.
+    await releaseReconciliationLease(db, row, lease);
     outcomes.push({
       payoutId: row.id,
-      reference: state.reference,
+      reference: state.reference || reference,
       outcome: 'retry',
       reversed: false,
-      message: `Still unconfirmed (${state.status}${state.error ? `: ${state.error}` : ''}); will poll again.`,
+      message: `Still unconfirmed (${state.status}${state.error ? `: ${state.error}` : ''}); will poll again after the backoff window.`,
     });
   }
 

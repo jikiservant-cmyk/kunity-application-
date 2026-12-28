@@ -37,9 +37,14 @@ const server = http.createServer(async (req, res) => {
   let raw = ''; for await (const c of req) raw += c;
   rpcCalls.push({ url: req.url, body: raw });
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  // A SMS debit lookup returns the linked wallet debit; everything else returns an empty object.
+  // A SMS debit lookup returns the linked wallet debit. Collection ownership
+  // reads the same owner identities used by paymentBody below.
   if (req.url.includes('/wallet_transactions')) {
     res.end(JSON.stringify(debitLinkPresent ? { wallet_id: 'wallet-a', amount: 50, reference: 'debit-source-1' } : null));
+  } else if (req.url.includes('/payment_requests')) {
+    res.end(JSON.stringify({ organization_id: 'tenant-a', member_id: 'member-123' }));
+  } else if (req.url.includes('/tenants')) {
+    res.end(JSON.stringify({ id: 'tenant-a', code: 'sacco-a', is_active: true, webhook_secret_encrypted: null }));
   } else {
     res.end('{}');
   }

@@ -22,6 +22,7 @@
 //   node scripts/run-tests.mjs            # everything
 //   node scripts/run-tests.mjs --quiet    # only failures + summary
 //   SKIP_LIVE=1 node scripts/run-tests.mjs
+//   SKIP_LIVE_SERVER=1 node scripts/run-tests.mjs  # keep TS/TSX suites, skip only external servers
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -33,10 +34,11 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const testDir = path.join(root, 'test');
 const quiet = process.argv.includes('--quiet');
 const skipLive = process.env.SKIP_LIVE === '1';
+const skipLiveServer = process.env.SKIP_LIVE_SERVER === '1';
 
-// These import 'next/server' at module load. Node's ESM resolver cannot follow
-// Next 16's extensionless subpath without a bundler, so they fail at import in
-// any bare checkout - they are not broken, they just need the bundler.
+// These import Next routes or TSX components at module load. The serial runner
+// supplies test/lib/next-app-route-hooks.mjs for them so bare Node can resolve
+// aliases and transpile TypeScript/TSX without a separate bundler process.
 const NEEDS_BUNDLER = new Set([
   'admin-export-csv-tests.mjs',
   'broadcast-recipients-e2e-tests.mjs',
@@ -47,8 +49,10 @@ const NEEDS_BUNDLER = new Set([
   'loan-form-e2e-tests.mjs',
   'loan-products-route-tests.mjs',
   'money-engine-webhook-adversarial-tests.mjs',
+  'money-lifecycle-e2e-tests.mjs',
   'najiki-contract-tests.mjs',
   'najiki-endpoint-config-tests.mjs',
+  'najiki-webhook-e2e-tests.mjs',
   'payment-intent-currency-tests.mjs',
   'payment-waiting-screen-live-tests.mjs',
   'payment-waiting-screen-tests.mjs',
@@ -61,11 +65,10 @@ const NEEDS_BUNDLER = new Set([
   'sms-topup-e2e-tests.mjs',
 ]);
 
-// Known-good baseline gap: this replay expects kunity.process_najiki_webhook_
-// pre_currency_hardening, a function the live pack superseded. The failure is
-// in the fixture, not the product. Documented so it is not mistaken for a
-// regression.
-const KNOWN_BASELINE_FAILURES = new Set(['loan-rules-lifecycle-tests.mjs']);
+// Keep this empty unless a test is explicitly outside the product's supported
+// fixture scope. The former loan-rules baseline was repaired by excluding the
+// production-only patches and matching the current SQL error wording.
+const KNOWN_BASELINE_FAILURES = new Set();
 
 // Suites that are memory-bound rather than broken. They are only excused when
 // this machine actually cannot hold them; on a big runner a failure here is a
@@ -92,18 +95,25 @@ const countEngines = (file) => {
 
 // These fetch fixed localhost ports (:3000, :3001, :54321) for servers the
 // test does not start. They only pass with a running dev server plus mocks,
-// so they are environment-dependent, not broken.
+// so they are environment-dependent, not broken. money-lifecycle is not in
+// this set: it builds its own PGlite database and needs only the TS loader.
 const NEEDS_LIVE_SERVER = new Set([
   'attack-tests.mjs',
   'live-surface-pentest-tests.mjs',
-  'money-lifecycle-e2e-tests.mjs',
 ]);
 
 const TIMEOUT_MS = Number(process.env.TEST_TIMEOUT_MS || 300_000);
 
 function run(file) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(testDir, file)], {
+    const testPath = path.join(testDir, file);
+    // These suites import real Next routes/components. Use the repository's
+    // test-only resolver/transpiler instead of expecting bare Node to execute
+    // TypeScript or TSX. Other suites keep their original invocation.
+    const args = NEEDS_BUNDLER.has(file)
+      ? ['--experimental-loader', path.join(root, 'test/lib/next-app-route-hooks.mjs'), testPath]
+      : [testPath];
+    const child = spawn(process.execPath, args, {
       cwd: root,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, NODE_ENV: 'test', NODE_OPTIONS: process.env.NODE_OPTIONS || NODE_OPTIONS },
@@ -191,7 +201,8 @@ if (!quiet) {
 
 const results = [];
 for (const file of files) {
-  if (skipLive && (NEEDS_BUNDLER.has(file) || NEEDS_LIVE_SERVER.has(file))) {
+  if ((skipLive && (NEEDS_BUNDLER.has(file) || NEEDS_LIVE_SERVER.has(file))) ||
+      (skipLiveServer && NEEDS_LIVE_SERVER.has(file))) {
     results.push({ file, ok: true, skipped: true });
     if (!quiet) console.log(`SKIP  ${file} (needs bundler/live server)`);
     continue;

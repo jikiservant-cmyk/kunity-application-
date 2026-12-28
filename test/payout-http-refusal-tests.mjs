@@ -34,7 +34,7 @@ register(new URL('./lib/ts-resolve-hooks.mjs', import.meta.url));
 process.env.NAJIKI_API_URL = 'https://najiki.example';
 process.env.NAJIKI_API_KEY = 'test-key';
 
-const { sendPayout, mapPayoutStatus } = await import('../lib/payments/najiki-payout.ts');
+const { sendPayout, mapPayoutStatus, fetchPayoutStatus } = await import('../lib/payments/najiki-payout.ts');
 
 let passed = 0;
 let failed = 0;
@@ -173,6 +173,52 @@ await check('a local refusal (no config) is definitely unpaid', async () => {
 await check('a real success is still sent', async () => {
   const r = await withProviderAnswer(200, { status: 'success', reference: 'NJK-1', amount: 1000 });
   assert.deepEqual(mapPayoutStatus(r), { status: 'sent', needsReconciliation: false });
+});
+
+await check('a 500 body cannot turn an error into a reversible failure', async () => {
+  const r = await withProviderAnswer(500, { status: 'failed', failureReason: 'proxy error body' });
+  assert.equal(r.status, 'unknown');
+  assert.equal(r.ambiguous, true);
+  assert.deepEqual(mapPayoutStatus(r), { status: 'pending', needsReconciliation: true });
+});
+
+await check('a bare ambiguous 409 cannot authorize reversal from its body', async () => {
+  const r = await withProviderAnswer(409, { duplicate: true, status: 'failed', failureReason: 'maybe paid' });
+  assert.equal(r.ambiguous, true);
+  assert.deepEqual(mapPayoutStatus(r), { status: 'pending', needsReconciliation: true });
+});
+
+await check('an explicit ambiguity flag overrides SPENT', async () => {
+  const r = await withProviderAnswer(409, {
+    code: 'PAYOUT_IDEMPOTENCY_SPENT', status: 'failed', ambiguous: true,
+  });
+  assert.equal(r.ambiguous, true);
+  assert.deepEqual(mapPayoutStatus(r), { status: 'pending', needsReconciliation: true });
+});
+
+await check('contradictory provider flags never choose a money-moving branch', async () => {
+  assert.deepEqual(mapPayoutStatus({
+    attempted: true, ambiguous: false, ok: true, status: 'failed', httpStatus: 200,
+  }), { status: 'pending', needsReconciliation: true });
+  assert.deepEqual(mapPayoutStatus({
+    attempted: true, ambiguous: false, ok: true, status: 'success', httpStatus: 500,
+  }), { status: 'pending', needsReconciliation: true });
+});
+
+await check('a status-read error body is not a payout verdict', async () => {
+  globalThis.fetch = async () => jsonResponse(500, { status: 'failed', failureReason: 'error body' });
+  const r = await fetchPayoutStatus('NJK-ERROR');
+  assert.equal(r.status, 'unknown');
+  assert.equal(r.ambiguous, true);
+  assert.deepEqual(mapPayoutStatus(r), { status: 'pending', needsReconciliation: true });
+});
+
+await check('an ambiguous status read cannot become a failed verdict', async () => {
+  globalThis.fetch = async () => jsonResponse(200, { status: 'failed', ambiguous: true });
+  const r = await fetchPayoutStatus('NJK-AMBIGUOUS');
+  assert.equal(r.status, 'failed');
+  assert.equal(r.ambiguous, true);
+  assert.deepEqual(mapPayoutStatus(r), { status: 'pending', needsReconciliation: true });
 });
 
 console.log(`\n${passed} checks passed${failed ? `, ${failed} FAILED` : ''}`);

@@ -23,7 +23,7 @@
  *
  * Run: node --import ./test/lib/ts-resolve.mjs test/najiki-webhook-e2e-tests.mjs
  */
-import { createHmac } from 'crypto';
+import { createHmac, randomBytes } from 'crypto';
 import { pathToFileURL } from 'url';
 import { existsSync } from 'fs';
 
@@ -154,6 +154,7 @@ export async function load(url, context, nextLoad) {
 globalThis.__FAKE_SUPABASE_CLIENT__ = fakeClient;
 
 const { POST } = await import('../app/api/webhooks/najiki/route.ts');
+const { encryptSecret } = await import('../lib/payments/tenant-credentials.ts');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -192,7 +193,26 @@ function najikiNotification(over = {}) {
 function reset() {
   db.rpcCalls = [];
   db.selects = [];
-  db.rpcHandlers = {};
+  db.rpcHandlers = {
+    // Ordinary collection callbacks must be checked against the same owner
+    // identities used by najikiNotification below. Keeping these defaults in
+    // the fixture makes the new ownership guard exercise its happy path too.
+    'select:payment_requests': () => ({
+      data: {
+        amount: '5000.00',
+        payment_type: 'deposit',
+        internal_reference: 'PAY-DEP-1',
+        organization_id: 'tenant-uuid',
+        member_id: 'member-1',
+        members: { first_name: 'Aminah', phone: '256772000111' },
+      },
+      error: null,
+    }),
+    'select:tenants': () => ({
+      data: { id: 'tenant-uuid', code: 'kun-sac', is_active: true, webhook_secret_encrypted: null },
+      error: null,
+    }),
+  };
 }
 
 // ===========================================================================
@@ -206,7 +226,7 @@ console.log('--- 1. Signature verification ---');
     error: null,
   });
   db.rpcHandlers['select:payment_requests'] = () => ({
-    data: { amount: '5000.00', payment_type: 'deposit', internal_reference: 'PAY-DEP-1', organization_id: 'org-1', member_id: 'm-1', members: { first_name: 'Aminah', phone: '256772000111' } },
+    data: { amount: '5000.00', payment_type: 'deposit', internal_reference: 'PAY-DEP-1', organization_id: 'tenant-uuid', member_id: 'member-1', members: { first_name: 'Aminah', phone: '256772000111' } },
     error: null,
   });
   const { req } = signedRequest(najikiNotification());
@@ -368,7 +388,7 @@ console.log('\n--- 6. Loan repayment end to end ---');
     };
   };
   db.rpcHandlers['select:payment_requests'] = () => ({
-    data: { amount: '400.00', payment_type: 'loan_repayment', internal_reference: 'PAY-LR-1', organization_id: 'org-1', member_id: 'm-1', members: { first_name: 'Aminah', phone: '256772000111' } },
+    data: { amount: '400.00', payment_type: 'loan_repayment', internal_reference: 'PAY-LR-1', organization_id: 'tenant-uuid', member_id: 'member-1', members: { first_name: 'Aminah', phone: '256772000111' } },
     error: null,
   });
   const { req } = signedRequest(najikiNotification({ paymentType: 'loan_repayment', paymentTypeCode: 'loan_repayment', amount: 400 }));
@@ -386,6 +406,107 @@ console.log('\n--- 7. Unaddressable notification ---');
   const { req } = signedRequest(najikiNotification({ reference: undefined, externalEntityId: undefined }));
   const res = await POST(req);
   record('a notification with neither reference nor externalEntityId is 400', res.status === 400, `status ${res.status}`);
+}
+
+// ===========================================================================
+// 7b. COLLECTION OWNERSHIP — a valid signature is not a settlement grant
+// ===========================================================================
+console.log('\n--- 7b. Collection ownership ---');
+{
+  reset();
+  let rpcCalled = false;
+  db.rpcHandlers['process_najiki_webhook'] = () => {
+    rpcCalled = true;
+    return { data: { success: true }, error: null };
+  };
+  const { req } = signedRequest(najikiNotification({
+    tenantId: 'another-tenant',
+    tenantCode: 'another-tenant',
+    metadata: { organizationId: 'another-tenant', memberId: 'member-1' },
+  }));
+  const res = await POST(req);
+  record('a callback naming another tenant is refused with 403', res.status === 403, `status ${res.status}`);
+  record('a cross-tenant collection never reaches the settlement RPC', !rpcCalled);
+}
+{
+  // Stronger than a shared-secret test: the other SACCO's own tenant secret
+  // verifies successfully, but the referenced payment belongs to kun-sac.
+  reset();
+  const otherSecret = 'another-sacco-webhook-secret';
+  const secretsKey = randomBytes(32).toString('base64url');
+  const previousSecretsKey = process.env.KUNITY_SECRETS_KEY;
+  process.env.KUNITY_SECRETS_KEY = secretsKey;
+  const otherSecretEncrypted = encryptSecret(otherSecret, secretsKey);
+  db.rpcHandlers['select:tenants'] = (filters) => {
+    if (filters.code === 'other-sac' || filters.id === 'other-org') {
+      return {
+        data: { id: 'other-org', code: 'other-sac', is_active: true, webhook_secret_encrypted: otherSecretEncrypted },
+        error: null,
+      };
+    }
+    return {
+      data: { id: 'tenant-uuid', code: 'kun-sac', is_active: true, webhook_secret_encrypted: null },
+      error: null,
+    };
+  };
+  let rpcCalled = false;
+  db.rpcHandlers['process_najiki_webhook'] = () => {
+    rpcCalled = true;
+    return { data: { success: true }, error: null };
+  };
+  try {
+    const { req } = signedRequest(najikiNotification({
+      tenantId: 'other-org',
+      tenantCode: 'other-sac',
+      metadata: { organizationId: 'tenant-uuid', memberId: 'member-1' },
+    }), { secret: otherSecret });
+    const res = await POST(req);
+    record('another SACCO\'s own tenant secret cannot settle this payment', res.status === 403, `status ${res.status}`);
+    record('a tenant-signed cross-tenant collection never reaches the RPC', !rpcCalled);
+  } finally {
+    if (previousSecretsKey === undefined) delete process.env.KUNITY_SECRETS_KEY;
+    else process.env.KUNITY_SECRETS_KEY = previousSecretsKey;
+  }
+}
+{
+  reset();
+  let rpcCalled = false;
+  db.rpcHandlers['process_najiki_webhook'] = () => {
+    rpcCalled = true;
+    return { data: { success: true }, error: null };
+  };
+  const { req } = signedRequest(najikiNotification({
+    externalEntityId: 'another-member',
+    metadata: { organizationId: 'tenant-uuid', memberId: 'another-member' },
+  }));
+  const res = await POST(req);
+  record('a callback naming another member is refused with 403', res.status === 403, `status ${res.status}`);
+  record('a cross-member collection never reaches the settlement RPC', !rpcCalled);
+}
+{
+  reset();
+  let rpcCalled = false;
+  db.rpcHandlers['process_najiki_webhook'] = () => {
+    rpcCalled = true;
+    return { data: { success: true }, error: null };
+  };
+  const { req } = signedRequest(najikiNotification({
+    externalEntityId: 'member-1',
+    metadata: { organizationId: 'tenant-uuid', memberId: 'another-member' },
+  }));
+  const res = await POST(req);
+  record('conflicting member metadata is not ignored', res.status === 403, `status ${res.status}`);
+  record('conflicting metadata never reaches the settlement RPC', !rpcCalled);
+}
+{
+  reset();
+  const { req } = signedRequest(najikiNotification({
+    tenantId: null,
+    tenantCode: null,
+    metadata: { organizationId: 'tenant-uuid', memberId: 'member-1' },
+  }));
+  const res = await POST(req);
+  record('a collection without a tenant identity fails closed', res.status === 403, `status ${res.status}`);
 }
 
 // ===========================================================================

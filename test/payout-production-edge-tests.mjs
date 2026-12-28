@@ -439,6 +439,59 @@ console.log('\n== 4f. Concurrent settlement and failed marker writes ==');
   record('fresh claim increments the newer count', fresh?.attempts === 2);
 }
 
+console.log('\n== 4g. Late responses cannot overwrite a newer settlement or claim ==');
+{
+  const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  let raced = false;
+  const db = makeDb({
+    payouts: [row({
+      status: 'sending', claimed_at: old, claimed_by: 'worker-old',
+      provider_ref: 'NJK-OLD', failure_reason: null,
+    })],
+    beforeUpdate: (patch, state) => {
+      if (!raced && patch.failure_reason === 'unconfirmed:awaiting_reconciliation') {
+        raced = true;
+        // A webhook wins while the provider request is still unwinding.
+        Object.assign(state.payouts[0], {
+          status: 'sent', provider_ref: 'WEBHOOK-WIN', failure_reason: null,
+          claimed_at: null, claimed_by: null,
+        });
+      }
+    },
+  });
+  const { settlePayout } = await import('../lib/payments/payout-dispatcher.ts');
+  const lateRow = { ...db.state.payouts[0] };
+  await settlePayout(db, lateRow, {
+    ok: false, ambiguous: true, status: 'unknown', reference: 'NJK-OLD',
+    providerPayoutId: null, failureReason: null,
+  });
+  record('a late ambiguous response cannot resurrect a webhook-sent row',
+    db.state.payouts[0].status === 'sent' && db.state.payouts[0].provider_ref === 'WEBHOOK-WIN' && db.state.payouts[0].failure_reason === null,
+    JSON.stringify(db.state.payouts[0]));
+}
+{
+  const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  let raced = false;
+  const db = makeDb({
+    payouts: [row({
+      status: 'sending', failure_reason: null, claimed_at: old, claimed_by: 'worker-old',
+      updated_at: old, created_at: old,
+    })],
+    beforeUpdate: (patch, state) => {
+      if (!raced && patch.failure_reason === 'unconfirmed:awaiting_reconciliation') {
+        raced = true;
+        // Another worker acquired a newer claim after the recovery SELECT.
+        Object.assign(state.payouts[0], { claimed_at: new Date().toISOString(), claimed_by: 'worker-new' });
+      }
+    },
+  });
+  const { recoverOrphanedPayouts } = await import('../lib/payments/payout-dispatcher.ts');
+  const recovered = await recoverOrphanedPayouts({ db }, 'org-1', 10, 0);
+  record('orphan recovery does not clear a newer worker claim',
+    recovered === 0 && db.state.payouts[0].claimed_by === 'worker-new' && db.state.payouts[0].failure_reason === null,
+    `recovered=${recovered}, claim=${db.state.payouts[0].claimed_by}`);
+}
+
 console.log('\n== 5. Mapping cannot be talked into reversing an in-flight payout ==');
 
 {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
+import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 
 /**
  * Loan due and overdue reminders. Round 10, Task 2.
@@ -36,9 +36,11 @@ import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
  *
  * AUTHORIZATION
  *
- *   Requires `CRON_SECRET` in the Authorization header, compared in constant
- *   time. This route moves no money, but it does spend the SACCO's SMS credit
- *   and can message every borrower, so it must not be publicly triggerable.
+ *   Uses the same QStash-or-bearer verifier as the other cron routes. In
+ *   transition mode a valid CRON_SECRET keeps an old scheduler working; strict
+ *   mode requires a valid QStash signature. This route moves no money, but it
+ *   does spend the SACCO's SMS credit and can message every borrower, so an
+ *   unverified request must never run it.
  *
  *   GET  -> sweeps and reports
  *   POST -> same (some schedulers only issue POST)
@@ -57,7 +59,18 @@ import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 export const dynamic = 'force-dynamic';
 
 async function run(req: NextRequest) {
-  if (!cronAuthorized(req)) {
+  // QStash signs the raw body, including its hash. Read it before any other
+  // body consumer and use the exact URL (including a query string) for verify.
+  const rawBody = await req.text().catch(() => '');
+  const auth = await verifyCronRequest(req, rawBody);
+  if (auth.ok && auth.reason?.startsWith('qstash_unverified:')) {
+    console.warn(
+      `[cron/loan-reminders] accepted via bearer, but QStash did not verify (${auth.reason.slice('qstash_unverified:'.length)}); ` +
+        `verify mode=${cronAuthMode()}`
+    );
+  }
+  if (!auth.ok) {
+    console.error(`[cron/loan-reminders] rejected (${auth.reason}); verify mode=${cronAuthMode()}`);
     return NextResponse.json(CRON_UNAUTHORIZED, { status: 401 });
   }
 
@@ -94,7 +107,7 @@ async function run(req: NextRequest) {
 
   const rows = Array.isArray(claimed) ? claimed : [];
   if (rows.length === 0) {
-    return NextResponse.json({ success: true, swept: 0, sent: 0, failed: 0 });
+    return NextResponse.json({ success: true, authenticated_via: auth.via, swept: 0, sent: 0, failed: 0 });
   }
 
   const { notifyOverdueInstallments } = await import('@/lib/money-notifications');
@@ -102,6 +115,7 @@ async function run(req: NextRequest) {
 
   return NextResponse.json({
     success: true,
+    authenticated_via: auth.via,
     swept: rows.length,
     sent: outcome.sent,
     failed: outcome.failed,

@@ -4,6 +4,13 @@ import { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Loader2, ShieldCheck } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
+import {
+  readAuthCallback,
+  redeemAuthCallback,
+  withoutAuthCallback,
+  type AuthCallback,
+} from '@/lib/auth-callback';
+import { establishFreshInvitationSession } from '@/lib/invitation-session';
 
 type InviteState = 'checking' | 'ready' | 'used' | 'no-session';
 
@@ -20,12 +27,47 @@ function AcceptInviteContent() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const handledEmailChange = useRef(false);
+  const callbackRef = useRef<AuthCallback | null>(null);
+  const callbackPromiseRef = useRef<Promise<any> | null>(null);
+  const flowRef = useRef(flow);
 
   useEffect(() => {
+    if (flowRef.current !== flow) {
+      flowRef.current = flow;
+      callbackRef.current = null;
+      callbackPromiseRef.current = null;
+      handledEmailChange.current = false;
+    }
+
     let cancelled = false;
+    let subscription: { unsubscribe: () => void } | null = null;
+    let handledToken: string | null = null;
+
+    // Read and remove the callback before the first supabase.auth access.
+    // createBrowserClient otherwise sees an implicit fragment while it is
+    // configured for PKCE and fails before the invitation page can use it.
+    // Token-hash links are also removed before the explicit verifyOtp call.
+    if (!callbackRef.current) {
+      const callback = readAuthCallback(window.location.href);
+      callbackRef.current = callback;
+      if (callback.kind !== 'none') {
+        window.history.replaceState(
+          window.history.state,
+          '',
+          withoutAuthCallback(window.location.href)
+        );
+      }
+    }
+    const callback = callbackRef.current;
+    // Do not let a stale pre-invitation session replace a failed callback.
+    let allowAuthEvents = !callback || callback.kind === 'none';
 
     const handleSession = async (session: any) => {
       if (cancelled || !session?.user) return;
+      const sessionToken = typeof session.access_token === 'string' ? session.access_token : '';
+      if (sessionToken && handledToken === sessionToken) return;
+      if (sessionToken) handledToken = sessionToken;
+      setError('');
       setEmail(session.user.email || '');
 
       if (flow === 'email-change') {
@@ -56,6 +98,8 @@ function AcceptInviteContent() {
             setState('ready');
           }
         } catch (err: any) {
+          handledToken = null;
+          handledEmailChange.current = false;
           if (!cancelled) {
             setError(err.message || 'Could not confirm the email change.');
             setState('ready');
@@ -65,44 +109,32 @@ function AcceptInviteContent() {
       }
 
       try {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (!session) {
-        setError('Your invitation session has expired. Open your invitation link again or ask your administrator for a new one.');
-        setState('no-session');
-        return;
-      }
-      setEmail(session.user.email || '');
-      const res = await fetch('/api/admin/account/complete-invite', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: session.access_token, action: 'status' }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not verify this staff invitation.');
-      }
+        // Use the session just returned by the callback redemption or getSession.
+        // A second getSession could otherwise read a stale cookie session.
+        const res = await fetch('/api/admin/account/complete-invite', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: session.access_token, action: 'status' }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not verify this staff invitation.');
+        }
 
-      if (cancelled) return;
-      if (data.pending) {
-        setState('ready');
-      } else {
-        setState('used');
+        if (cancelled) return;
+        if (data.pending) {
+          setState('ready');
+        } else {
+          setState('used');
+        }
+      } catch (err: any) {
+        handledToken = null;
+        if (!cancelled) {
+          setError(err.message || 'Could not verify this staff invitation. Ask your administrator to resend it.');
+          setState('used');
+        }
       }
-    } catch (err: any) {
-      if (!cancelled) {
-        setError(err.message || 'Could not verify this staff invitation. Ask your administrator to resend it.');
-        setState('used');
-      }
-    }
     };
-
-    void supabase.auth.getSession().then((result: { data: { session: any } }) => {
-      if (result.data.session) void handleSession(result.data.session);
-    });
-
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event: string, session: any) => {
-      if (session) void handleSession(session);
-    });
 
     const timeout = setTimeout(() => {
       if (!cancelled) {
@@ -116,10 +148,49 @@ function AcceptInviteContent() {
       }
     }, 5000);
 
+    const start = async () => {
+      try {
+        let session: any = null;
+        if (callback && callback.kind !== 'none') {
+          // StrictMode can run this effect twice. Share the one-time redemption
+          // promise so a PKCE code or invitation token is never exchanged twice.
+          if (!callbackPromiseRef.current) {
+            callbackPromiseRef.current = redeemAuthCallback(supabase.auth, callback);
+          }
+          session = await callbackPromiseRef.current;
+          allowAuthEvents = true;
+        } else {
+          const result = await supabase.auth.getSession();
+          session = result.data.session;
+        }
+        if (cancelled) return;
+        if (session) await handleSession(session);
+      } catch (err: any) {
+        if (!cancelled) {
+          handledToken = null;
+          setError(err.message || 'Could not verify this secure link. Ask your administrator for a new one.');
+          setState(callback && callback.kind !== 'none' ? 'no-session' : 'used');
+        }
+      } finally {
+        if (!cancelled && !subscription) {
+          const { data } = supabase.auth.onAuthStateChange((_event: string, session: any) => {
+            if (!allowAuthEvents) return;
+            if (session) void handleSession(session);
+            else handledToken = null;
+          });
+          subscription = data.subscription;
+        }
+      }
+    };
+    void start();
+
     return () => {
       cancelled = true;
       clearTimeout(timeout);
-      subscription.subscription.unsubscribe();
+      subscription?.unsubscribe();
+      // A StrictMode effect replay must be able to finish the email-change
+      // request if the first effect was cancelled before its response arrived.
+      if (flow === 'email-change') handledEmailChange.current = false;
     };
   }, [flow]);
 
@@ -146,15 +217,32 @@ function AcceptInviteContent() {
         body: JSON.stringify({ token: session.access_token, newPassword: password }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not finish setting up your account.');
+      // A password update can succeed even when the marker or logout fails.
+      // In that case we must still establish a fresh session rather than leaving
+      // the browser holding a revoked invitation session.
+      if (!data.passwordSet) {
+        throw new Error(data.error || 'Could not finish setting up your account.');
+      }
+      if (data.passwordSet) {
+        setPassword('');
+        setConfirmPassword('');
+      }
 
-      // Refresh into a normal password-backed session after the one-time setup.
-      const { error: signInError } = await supabase.auth.signInWithPassword({
+      const sessionResult = await establishFreshInvitationSession(
+        supabase.auth,
         email,
         password,
-      });
-      if (signInError) {
-        setNotice('Password set. Sign in with your new password to continue.');
+        { previousSessionsRevoked: data.sessionRevocationConfirmed === true }
+      );
+      const previousSessionsRevoked =
+        data.sessionRevocationConfirmed === true || sessionResult.previousSessionsRevoked;
+
+      if (!res.ok || !sessionResult.signedIn || !previousSessionsRevoked) {
+        const messages = [
+          !res.ok ? data.error : '',
+          sessionResult.error || '',
+        ].filter(Boolean);
+        setError(messages.join(' ') || 'Could not finish setting up your account.');
         setState('used');
         return;
       }

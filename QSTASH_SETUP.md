@@ -1,6 +1,10 @@
 # Wiring the payout scheduler to QStash
 
-No `vercel.json`. One QStash schedule calls one URL.
+No `vercel.json`. One QStash schedule calls one URL. The setup script targets
+`/api/cron/payouts` by default, sets `retries: 0`, and serializes deliveries
+through a FIFO queue with parallelism 1. `PAYOUT_QSTASH_PATH=/api/cron/tick`
+selects the combined worker for payouts, deposits, health, and reminders. Never
+run both payout-capable schedules together.
 
 **READ THIS FIRST — the free tier does not fit every minute.**
 
@@ -14,11 +18,12 @@ retries count too. Pick one:
 | Every minute | `* * * * *` | 1,440 | ❌ needs Pay as You Go (~$0.02/day) |
 
 **Start at every 5 minutes on the free tier.** The trade-off is decided and
-safe: a withdrawal can wait up to 5 minutes before the dispatcher picks it up.
-Money is never lost in that window — it is debited and queued in the same
-transaction, so the member's balance is already correct. They are just paid
-within 5 minutes instead of 1. If that latency is unacceptable, upgrade to Pay
-as You Go and move to `* * * * *` — nothing in the code changes.
+safe: once the schedule is live, a withdrawal can wait up to 5 minutes between
+scheduled runs, plus any delivery or reconciliation delay. Money is not lost in
+that window — it is debited and queued in the same transaction, so the member's
+balance is already correct. They are paid when the worker successfully runs,
+not guaranteed within exactly 5 minutes. If that latency is unacceptable,
+upgrade to Pay as You Go and move to `* * * * *` — nothing in the code changes.
 
 ---
 
@@ -26,12 +31,15 @@ as You Go and move to `* * * * *` — nothing in the code changes.
 
 ```bash
 # QStash console -> Settings -> API keys / Signing keys
-QSTASH_TOKEN=<from Upstash console>                    # only needed to CREATE the schedule
+QSTASH_TOKEN=<from Upstash console>                    # only needed by the setup command
+QSTASH_URL=https://qstash-eu-central-1.upstash.io     # optional regional API endpoint
 QSTASH_CURRENT_SIGNING_KEY=<from Upstash console>      # needed by the app at runtime
 QSTASH_NEXT_SIGNING_KEY=<from Upstash console>         # needed by the app at runtime
 
 # The exact public URL QStash will call, no trailing slash
 APP_BASE_URL=https://your-domain.com
+# Optional setup-only path: /api/cron/payouts (default) or /api/cron/tick
+PAYOUT_QSTASH_PATH=/api/cron/payouts
 
 # 'transition' (default) = QStash OR bearer secret
 # 'require'              = QStash only
@@ -75,20 +83,60 @@ Do not reuse the service-role key, the QStash token, or a signing key as
 
 ## 2. Create the schedule
 
-**In the console** (QStash → Request Builder): set **Type = Schedule** (not
-Publish — Publish fires once and stops), URL = your production
-`https://<domain>/api/cron/tick`, body empty, Method POST, cron `*/5 * * * *`.
-
-> Region note: this project's QStash is on **EU**. The REST host is
-> `https://qstash-eu-central-1.upstash.io`; the default `https://qstash.upstash.io`
-> also routes to EU. A US-region account needs `qstash-us-east-1`.
-
-Or one-off, from your machine:
+The repository includes an idempotent setup command. It creates or updates a
+FIFO queue with **parallelism 1** and a schedule with **zero automatic retries**:
 
 ```bash
-curl -X POST https://qstash.upstash.io/v2/schedules/https://your-domain.com/api/cron/tick \
+# Inspect the request without credentials or a network call.
+APP_BASE_URL=https://your-domain.com \
+  node scripts/configure-payout-qstash.mjs --dry-run
+
+# Create/update the queue and schedule. The token is used only by this command.
+APP_BASE_URL=https://your-domain.com QSTASH_TOKEN=<from Upstash console> \
+  node scripts/configure-payout-qstash.mjs
+```
+
+The default destination is `/api/cron/payouts`, so deposits, health checks, and
+loan reminders keep their existing cadence. **Run exactly one payout-capable
+schedule.** Do not also schedule `/api/cron/tick`, or the payout stage will run
+twice. If the combined tick is already your scheduler for those other stages,
+select it explicitly instead and disable the payouts-only schedule:
+
+```bash
+PAYOUT_QSTASH_PATH=/api/cron/tick \
+APP_BASE_URL=https://your-domain.com QSTASH_TOKEN=<from Upstash console> \
+  node scripts/configure-payout-qstash.mjs
+```
+
+For a regional account, set `QSTASH_URL` (for example
+`https://qstash-eu-central-1.upstash.io`); otherwise the SDK uses its default
+endpoint. The schedule ID is stable within a mode, so rerunning the command
+updates it rather than creating another schedule. Switching modes creates a
+different schedule ID; pause or delete the previous mode's schedule first so
+both are not left active.
+
+If configuring manually in the console, use **Type = Schedule**, URL =
+`https://<domain>/api/cron/payouts`, empty body, Method `POST`, cron
+`*/5 * * * *`, **Retries = 0**, timeout `50s`, and queue `kunity-payouts` with
+parallelism `1`. For the combined tick use `/api/cron/tick`, queue `kunity-cron`,
+and schedule ID `kunity-cron-every-5m` instead.
+
+The equivalent REST calls for the default payouts-only schedule are:
+
+```bash
+curl -X POST https://qstash.upstash.io/v2/queues \
   -H "Authorization: Bearer $QSTASH_TOKEN" \
-  -H "Upstash-Cron: */5 * * * *"
+  -H "Content-Type: application/json" \
+  -d '{"queueName":"kunity-payouts","parallelism":1}'
+
+curl -X POST https://qstash.upstash.io/v2/schedules/https://your-domain.com/api/cron/payouts \
+  -H "Authorization: Bearer $QSTASH_TOKEN" \
+  -H "Upstash-Cron: */5 * * * *" \
+  -H "Upstash-Schedule-Id: kunity-payouts-every-5m" \
+  -H "Upstash-Method: POST" \
+  -H "Upstash-Retries: 0" \
+  -H "Upstash-Queue-Name: kunity-payouts" \
+  -H "Upstash-Timeout: 50s"
 # EU account: swap the host for https://qstash-eu-central-1.upstash.io
 ```
 
@@ -98,54 +146,60 @@ Verify it exists:
 curl https://qstash.upstash.io/v2/schedules -H "Authorization: Bearer $QSTASH_TOKEN"
 ```
 
-Or in the Upstash console: **QStash → Schedules → Create**.
+The schedule is not live merely because this file or the script exists. Confirm
+it in the QStash console and inspect a delivery before disabling the old
+scheduler.
 
-## 3. Migrate without a payout gap
+## 3. Migrate without duplicate payout workers
 
-Deploy in this order. **This order is the whole point** — get it wrong and
-payouts stop silently.
+Deploy in this order. **This order is the whole point** — get it wrong and the
+same payout can be polled or sent by two schedulers.
 
 1. Deploy the app with `QSTASH_VERIFY=transition` (or unset) and both signing
-   keys set. **The old scheduler keeps working**, because the bearer path still
-   accepts `CRON_SECRET`.
-2. Create the QStash schedule. Let it run at least one cycle.
-3. Call the tick endpoint and check the response says
+   keys set. The old bearer scheduler can still call the route during the
+   cutover.
+2. Choose exactly one mode and cut over deliberately:
+   - **Payouts-only (default):** disable the old tick/payout scheduler first,
+     then run the setup command. The backlog waits for the first QStash run;
+     new withdrawals can still use the inline dispatcher.
+   - **Combined tick:** replace the old tick schedule with the QStash tick and
+     disable any separate payouts schedule before enabling the replacement.
+   Let the single schedule run at least one cycle. Do not leave a second
+   payout-capable schedule active.
+3. Call the scheduled endpoint and check the response says
    `"authenticated_via": "qstash"`. If it says `"bearer"`, the schedule is not
-   reaching the route yet — stop and fix before step 4.
-4. Only now turn off the old scheduler (host cron / GitHub Action).
+   reaching the route yet — stop and fix before step 4. For the combined tick,
+   also confirm the response contains the `payouts` stage.
+4. Confirm the old host cron / GitHub Action scheduler is disabled, including
+   any old `/api/cron/payouts` schedule when you used the combined tick.
 5. Optionally set `QSTASH_VERIFY=require` to lock the route to QStash alone.
 
 ## 4. Prove it
 
+For the default payouts-only schedule:
+
 ```bash
-curl -i https://your-domain.com/api/cron/tick -X POST \
+curl -i https://your-domain.com/api/cron/payouts -X POST \
   -H "Authorization: Bearer $CRON_SECRET"
 ```
 
-Expected body:
-
-```json
-{
-  "success": true,
-  "authenticated_via": "bearer",
-  "stages": {
-    "payouts":      { "ok": true, "processed": 0, "sent": 0, "failed": 0 },
-    "health":       { "ok": true, "needs_review": 0 },
-    "loan_reminders": { "ok": true }
-  }
-}
-```
+The response includes `success`, `authenticated_via`, `organizations`,
+`outcomes`, and `queue_health`. For the combined-tick mode, call
+`/api/cron/tick` instead; its response contains `stages.payouts`,
+`stages.deposits`, `stages.health`, and `stages.loan_reminders`.
 
 - **401** — wrong secret, or (in `require` mode) no QStash signature.
-- **200** — everything worked.
-- **207** — partial; read `stages.<name>.error`. Note 207 is still `2xx`, so
-  QStash counts it as delivered and does **not** retry it. Partial failure is
-  reported to you, not retried forever.
+- **200** — the request was accepted and the route finished its run; inspect
+  `outcomes` and `queue_health` for individual payout failures.
+- **207** — combined tick only: partial; read `stages.<name>.error`. Note 207 is
+  still `2xx`, so QStash counts it as delivered and does **not** retry it.
 
 **Watch your daily message budget.** At `*/5` a healthy run is 288/day against
-the 1,000 free tier. A *failing* endpoint burns 4 deliveries per tick (1 + 3
-retries) = 1,152/day, so a long outage on the free plan will exhaust it. Fix a
-401 promptly rather than leaving it overnight.
+the 1,000 free tier. The payout schedule sets **Retries = 0**, so a failing
+endpoint does not silently multiply into four deliveries per scheduled run. A failed
+delivery goes to the DLQ; inspect it and the next scheduled run rather than
+blindly replaying a payout action. Fix a 401 promptly rather than leaving it
+overnight.
 
 Then confirm QStash itself is delivering: **QStash console → Logs** should show
 `200` every interval, not `401`. A `401` there means `APP_BASE_URL` does not
@@ -171,7 +225,11 @@ Verified by `test/qstash-auth-tests.mjs` — **19/19**, driving the real
 
 ---
 
-## 6. Current live state — verified 2026-12-13, and what it cost
+## 6. Historical incident snapshot — not current live verification
+
+The dated notes below describe the incident at the time they were recorded. They
+are not evidence of the current Supabase or QStash state; verify both before a
+live cutover.
 
 This section exists because the rest of this document describes how to wire the
 scheduler, and for a while **nobody had**. Reading the plan is not the same as
@@ -225,9 +283,11 @@ is not an alert. That is the whole failure: correct detection, no delivery.
 
 ### What is still required, and cannot be done from the repository
 
-1. **Create the QStash schedule against `/api/cron/tick`** (§2). Until this
-   exists, a payout whose request dies mid-send is only rescued by the next
-   withdrawal or by a human.
+1. **Run the QStash setup command for `/api/cron/payouts`** (or explicitly choose
+   the combined `/api/cron/tick` mode) as described in §2. The repository change
+   adds the command but does not create a live schedule. Until one exists, a
+   payout whose request dies mid-send is only rescued by the next withdrawal or
+   by a human.
 2. **Set `OPS_ALERT_WEBHOOK` to an HTTPS destination a person watches**, and
    confirm a test alert actually arrives. Without it, every alert in
    `lib/ops-alerts.ts` is a log line.

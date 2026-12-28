@@ -125,6 +125,7 @@ function freshDb() {
       // UUID-shaped loans for the member repay endpoint (route validates UUID format)
       { id: 'bbbbbb1b-0000-4000-8000-000000000001', organization_id: ORG_B, member_id: U_MEMBER_B, principal: '100000', status: 'pending' },     // Benny, NOT yet disbursed
       { id: 'aaaaaa1a-0000-4000-8000-000000000002', organization_id: ORG_A, member_id: U_ADMIN_ACT, principal: '50000', status: 'approved' },   // FOREIGN org's loan
+      { id: 'cccccc1c-0000-4000-8000-000000000003', organization_id: ORG_B, member_id: U_MEMBER_B, principal: '25000', status: 'disbursed' }, // OWN repayable loan
     ],
     'kunity.member_savings': [],
     'kunity.accounts': [],
@@ -281,13 +282,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (path.startsWith('/api/payments/') && method === 'GET') {
       const id = path.split('/').pop();
-      if (id === 'najiki_ref_success') return json(res, 200, { status: 'success', amount: 50000, reference: id });
-      if (id === 'najiki_ref_a') return json(res, 200, { status: 'success', amount: 20000, reference: id });
+      if (id === 'najiki_ref_success') return json(res, 200, { status: 'success', amount: 50000, currency: 'UGX', reference: id });
+      if (id === 'najiki_ref_a') return json(res, 200, { status: 'success', amount: 20000, currency: 'UGX', reference: id });
       // FIN-25: gateway returns a missing/garbage amount field
-      if (id === 'najiki_ref_nan') return json(res, 200, { status: 'success', amount: null, reference: id });
+      if (id === 'najiki_ref_nan') return json(res, 200, { status: 'success', amount: null, currency: 'UGX', reference: id });
       // FIN-12: gateway returns the amount as a formatted string
-      if (id === 'najiki_ref_str') return json(res, 200, { status: 'success', amount: '50000.00', reference: id });
-      return json(res, 200, { status: 'pending', amount: 0, reference: id });
+      if (id === 'najiki_ref_str') return json(res, 200, { status: 'success', amount: '50000.00', currency: 'UGX', reference: id });
+      return json(res, 200, { status: 'pending', amount: 0, currency: 'UGX', reference: id });
     }
 
     // ------------------------- PostgREST RPCs ------------------------------
@@ -319,11 +320,11 @@ const server = http.createServer(async (req, res) => {
       // identity is server-supplied and ownership/eligibility is enforced.
       if (fn === 'member_withdraw_atomic') {
         const m = db['kunity.members'].find(x => x.id === body.p_member_id && x.organization_id === body.p_organization_id);
-        if (!m) return json(res, 400, { code: 'P0001', message: 'Member not found in this organization' });
-        if (m.status !== 'active') return json(res, 400, { code: 'P0001', message: 'Membership is not active (status: ' + m.status + ')' });
+        if (!m) return json(res, 400, { code: '42501', message: 'Member not found in this organization' });
+        if (m.status !== 'active') return json(res, 400, { code: '42501', message: 'Membership is not active (status: ' + m.status + ')' });
         const acc = (m.accounts || []).find(a => a.id === body.p_account_id);
-        if (!acc) return json(res, 400, { code: 'P0001', message: 'Account not found' });
-        if (acc.is_active === false) return json(res, 400, { code: 'P0001', message: 'Account is not active' });
+        if (!acc) return json(res, 400, { code: '42501', message: 'Account not found' });
+        if (acc.is_active === false) return json(res, 400, { code: '42501', message: 'Account is not active' });
         if (Number(body.p_amount) <= 0) return json(res, 400, { code: 'P0001', message: 'Withdrawal amount must be greater than zero' });
         if (parseFloat(acc.cached_balance || 0) < Number(body.p_amount)) return json(res, 400, { code: 'P0001', message: 'Insufficient funds' });
         acc.cached_balance = String(parseFloat(acc.cached_balance || 0) - Number(body.p_amount));
@@ -331,13 +332,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (fn === 'member_repay_loan_atomic') {
         const m = db['kunity.members'].find(x => x.id === body.p_member_id && x.organization_id === body.p_organization_id);
-        if (!m) return json(res, 400, { code: 'P0001', message: 'Member not found in this organization' });
-        if (m.status !== 'active') return json(res, 400, { code: 'P0001', message: 'Membership is not active (status: ' + m.status + ')' });
+        if (!m) return json(res, 400, { code: '42501', message: 'Member not found in this organization' });
+        if (m.status !== 'active') return json(res, 400, { code: '42501', message: 'Membership is not active (status: ' + m.status + ')' });
         const loan = db['kunity.loans'].find(l => l.id === body.p_loan_id);
         if (!loan || loan.member_id !== body.p_member_id || loan.organization_id !== body.p_organization_id) {
-          return json(res, 400, { code: 'P0001', message: 'Loan not found' });
+          return json(res, 400, { code: '42501', message: 'Loan not found' });
         }
-        if (loan.status !== 'approved') return json(res, 400, { code: 'P0001', message: 'Loan is not in a repayable state (status: ' + loan.status + ')' });
+        if (!['disbursed', 'active'].includes(loan.status)) return json(res, 400, { code: '22023', message: 'Loan is not in a repayable state (status: ' + loan.status + ')' });
         return json(res, 200, { success: true });
       }
       if (fn === 'member_apply_loan') {

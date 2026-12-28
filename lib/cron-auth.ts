@@ -75,8 +75,12 @@ export function cronAuthMode(): CronAuthMode {
  * common integration failure — it looks like a bad signature.
  */
 export function publicUrlFor(req: NextRequest): string | null {
+  // QStash signs the complete destination, including a query string. A targeted
+  // payout delivery (for example ?organizationId=...&payoutId=...) must verify
+  // against that exact URL, not just its pathname.
+  const path = `${req.nextUrl.pathname}${req.nextUrl.search || ''}`;
   const configured = (process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (configured) return `${configured}${req.nextUrl.pathname}`;
+  if (configured) return `${configured}${path}`;
 
   // Fall back to the request's own origin behind a proxy (Vercel, Cloudflare).
   // Both headers are attacker-controllable when there is no proxy, which is
@@ -87,7 +91,7 @@ export function publicUrlFor(req: NextRequest): string | null {
   const proto =
     req.headers.get('x-forwarded-proto') ||
     (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
-  return `${proto}://${host}${req.nextUrl.pathname}`;
+  return `${proto}://${host}${path}`;
 }
 
 export interface CronAuthResult {

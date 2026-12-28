@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { dispatchPendingPayouts, reconcileUnconfirmedPayouts, recoverOrphanedPayouts } from '@/lib/payments/payout-dispatcher';
-import { cronAuthorized, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
+import { verifyCronRequest, cronAuthMode, CRON_UNAUTHORIZED } from '@/lib/cron-auth';
 import { checkMoneyHealth } from '@/lib/ops-alerts';
 
 /**
@@ -31,29 +31,43 @@ import { checkMoneyHealth } from '@/lib/ops-alerts';
  *
  * AUTHORIZATION
  *
- *   Requires CRON_SECRET, constant-time compared, for the same reason as
- *   /api/cron/loan-reminders: it moves money, so it must not be publicly
- *   triggerable.
+ *   Accepts a verified QStash signature or CRON_SECRET in transition mode.
+ *   Strict QStash mode refuses bearer-only callers. It moves money, so an
+ *   unverified request must never be able to trigger it.
  *
  *   GET  -> drains and reports
- *   POST -> same (some schedulers only issue POST)
+ *   POST -> same (QStash uses POST)
  *
  * DEPLOYMENT NOTE, STATED PLAINLY
  *
- *   A scheduler must call this, e.g. every minute:
- *
- *     curl -H "Authorization: Bearer $CRON_SECRET" \
- *       https://<host>/api/cron/payouts
- *
- *   Until one does, pending withdrawals stay pending. That is the safe failure
- *   (the member is debited but not paid, and the row is visible), not a silent
- *   double payment.
+ *   Use scripts/configure-payout-qstash.mjs for the default payouts-only
+ *   schedule. Set PAYOUT_QSTASH_PATH=/api/cron/tick only when the combined tick
+ *   is intentionally the sole scheduler for payouts and the other money stages.
+ *   Both modes use zero automatic retries and a single-consumer FIFO queue;
+ *   never run both payout-capable schedules together. Until a scheduler calls
+ *   this route, pending withdrawals stay pending. That is the safe failure (the
+ *   member is debited but not paid, and the row is visible), not a silent double
+ *   payment.
  */
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 async function run(req: NextRequest) {
-  if (!cronAuthorized(req)) {
+  // QStash signs the raw body. Read it before any other body consumer and use
+  // the same transition/bearer verifier as /api/cron/tick. This lets one
+  // schedule call the payout worker directly while old curl schedulers keep
+  // working during migration.
+  const rawBody = await req.text().catch(() => '');
+  const auth = await verifyCronRequest(req, rawBody);
+  if (auth.ok && auth.reason?.startsWith('qstash_unverified:')) {
+    console.warn(
+      `[cron/payouts] accepted via bearer, but QStash did not verify (${auth.reason.slice('qstash_unverified:'.length)}); ` +
+        `verify mode=${cronAuthMode()}. Check APP_BASE_URL and the signing keys.`
+    );
+  }
+  if (!auth.ok) {
+    console.error(`[cron/payouts] rejected (${auth.reason}); verify mode=${cronAuthMode()}`);
     return NextResponse.json(CRON_UNAUTHORIZED, { status: 401 });
   }
 
@@ -151,6 +165,7 @@ async function run(req: NextRequest) {
 
   return NextResponse.json({
     success: true,
+    authenticated_via: auth.via,
     organizations: orgIds.length,
     processed: all.length,
     sent,

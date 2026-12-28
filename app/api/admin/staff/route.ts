@@ -66,6 +66,47 @@ function secureActionLink(value: unknown): string | null {
   return null;
 }
 
+/**
+ * Prefer an app-owned acceptance URL for new staff links. The token hash is
+ * placed in the fragment so it is not sent to our server as a query parameter;
+ * the acceptance page verifies it with Supabase directly. Keep the original
+ * action link as a fallback for older Auth responses and existing links.
+ */
+function secureGeneratedStaffLink(
+  properties: {
+    action_link?: unknown;
+    hashed_token?: unknown;
+    verification_type?: unknown;
+  } | null | undefined,
+  redirectTo: string
+): string | null {
+  // Validate the Auth response even when we do not return its action link.
+  // This preserves the existing fail-closed behavior for malformed links.
+  const actionLink = secureActionLink(properties?.action_link);
+  if (!actionLink) return null;
+
+  const tokenHash = properties?.hashed_token;
+  const type = properties?.verification_type;
+  if (
+    typeof tokenHash === 'string' &&
+    tokenHash &&
+    (type === 'invite' || type === 'magiclink')
+  ) {
+    try {
+      const appLink = new URL('/auth/accept-invite', redirectTo);
+      appLink.hash = new URLSearchParams({
+        token_hash: tokenHash,
+        type,
+      }).toString();
+      return secureActionLink(appLink.toString());
+    } catch {
+      return null;
+    }
+  }
+
+  return actionLink;
+}
+
 function duplicateAccountResponse() {
   return json(
     {
@@ -236,7 +277,7 @@ export async function POST(req: NextRequest) {
           return json({ error: 'Could not create the staff invitation link. Please try again.' }, 400);
         }
 
-        inviteLink = secureActionLink(generated.properties?.action_link);
+        inviteLink = secureGeneratedStaffLink(generated.properties, redirectTo);
         if (!inviteLink) {
           try {
             await supabaseAdmin.auth.admin.deleteUser(userId);
@@ -396,7 +437,7 @@ export async function POST(req: NextRequest) {
         return json({ error: 'The staff Auth account is missing or out of sync.' }, 409);
       }
 
-      const inviteLink = secureActionLink(generated.properties?.action_link);
+      const inviteLink = secureGeneratedStaffLink(generated.properties, redirectTo);
       if (!inviteLink) {
         return json({ error: 'Could not create a secure setup link. Please try again.' }, 500);
       }

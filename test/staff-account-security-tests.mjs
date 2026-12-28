@@ -199,6 +199,8 @@ console.log('\n-- invitation/password wiring --');
   record('middleware redirects pending setup sessions to the password page', /passwordSetupPending[\s\S]*?\/auth\/accept-invite/.test(middleware));
   record('workspace routing sends pending setup sessions to the password page', /passwordSetupPending[\s\S]*?\/auth\/accept-invite/.test(workspaceRoute));
   record('first-password route updates Auth as the invited user, not service role', /auth\.updateUser\(\{ password \}\)/.test(complete) && !/auth\.admin\.updateUserById/.test(complete));
+  record('invitation completion requires confirmed global session revocation', /auth\.admin\.signOut\([\s\S]*?'global'/.test(complete) && /sessionRevocationConfirmed/.test(complete));
+  record('invite page establishes a fresh session and handles unconfirmed revocation', /establishFreshInvitationSession/.test(invitePage) && /previousSessionsRevoked/.test(invitePage));
   record('invite page uses authenticated status route, not browser table access', /action: 'status'/.test(invitePage) && !/from\('admin_profiles'\)/.test(invitePage));
   record('login resolves role through the server, not browser table access', /\/api\/auth\/workspace/.test(authPage) && !/from\('admin_profiles'\)/.test(authPage));
   record('normal password change re-authenticates current password', /reauthenticate\(email, body\.currentPassword\)/.test(account));

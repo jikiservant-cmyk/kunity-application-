@@ -138,6 +138,10 @@ console.log('== 1. claim is conditional, so two workers cannot take one row ==')
   record('claimed_at is recorded', !!(claimed && claimed.claimed_at));
   const again = await claimNextPayout(db, 'org-1');
   record('the same row cannot be claimed twice', again === null);
+  const ownershipDb = makeDb({ payouts: [baseRow({ id: 'claim-a' }), baseRow({ id: 'claim-b' })] });
+  const claimA = await claimNextPayout(ownershipDb, 'org-1');
+  const claimB = await claimNextPayout(ownershipDb, 'org-1');
+  record('successive send claims have distinct ownership tokens', !!claimA?.claimed_by && !!claimB?.claimed_by && claimA.claimed_by !== claimB.claimed_by);
 }
 
 console.log('\n== 2. a confirmed send marks the row sent ==');
@@ -164,7 +168,7 @@ console.log('\n== 3. a hard rejection reverses the member debit ==');
     ok: false, ambiguous: false, status: 'failed',
     payoutId: null, reference: null, providerPayoutId: null,
     amount: 5000, currency: 'UGX', failureReason: 'insufficient float',
-    fundingStatus: 'unbacked', httpStatus: 409, raw: {},
+    fundingStatus: 'unbacked', httpStatus: 400, raw: {},
   });
   record('outcome is failed', out.outcome === 'failed');
   record('the reversal happened', out.reversed === true);
@@ -198,6 +202,18 @@ console.log('\n== 4. an ambiguous send is NEVER reversed and NEVER marked failed
   record('it is flagged unconfirmed',
     String(db.state.payouts[0].failure_reason).includes('unconfirmed'),
     String(db.state.payouts[0].failure_reason));
+}
+
+console.log('\n== 4h. an HTTP error body cannot authorize a reversal ==');
+{
+  const row = baseRow({ status: 'sending', claimed_at: '2026-01-01T00:00:00.000Z', claimed_by: 'worker-old' });
+  const db = makeDb({ payouts: [row] });
+  const out = await settlePayout(db, row, {
+    ok: false, ambiguous: false, status: 'failed', httpStatus: 500,
+    reference: 'NJK-ERROR', failureReason: 'proxy error body',
+  });
+  record('a 500 body with status=failed is parked, not reversed', out.outcome === 'retry' && db.log.rpc.length === 0);
+  record('the ambiguous row remains out of the claimable state', db.state.payouts[0].status === 'sending' && db.state.payouts[0].failure_reason === 'unconfirmed:awaiting_reconciliation');
 }
 
 console.log('\n== 5. a reversal failure is surfaced, not swallowed ==');
@@ -340,6 +356,9 @@ console.log('\n== 10. reconciliation drives a parked payout to a terminal state 
     record('the member debit is reversed exactly once',
       db.log.rpc.filter((c) => c.fn === 'reverse_failed_payout').length === 1,
       `${db.log.rpc.length} rpc calls`);
+    record('the reconciliation lease is cleared after reversal',
+      db.state.payouts[0].claimed_at === null && db.state.payouts[0].claimed_by === null,
+      `claim=${db.state.payouts[0].claimed_by}`);
   }
 
   {
@@ -390,6 +409,42 @@ console.log('\n== 10. reconciliation drives a parked payout to a terminal state 
     );
     record('without a NaJiki reference it is not polled', polled === false);
     record('without a reference the debit is NOT reversed', db.log.rpc.length === 0, `${db.log.rpc.length} rpc calls`);
+  }
+}
+
+console.log('\n== reconciliation never trusts an error body or an ambiguous verdict ==');
+{
+  const parked = baseRow({
+    status: 'sending',
+    failure_reason: 'unconfirmed:awaiting_reconciliation',
+    provider_ref: 'NJK-REF-SAFE',
+    updated_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+  });
+
+  {
+    const db = makeDb({ payouts: [{ ...parked }] });
+    const [out] = await reconcileUnconfirmedPayouts({
+      db,
+      statusFetcher: async () => ({
+        ok: false, ambiguous: false, status: 'success', httpStatus: 500,
+        reference: 'NJK-REF-SAFE', providerPayoutId: null,
+      }),
+    }, 'org-1', 5, 0);
+    record('a 500 body cannot mark an unpaid row sent', out?.outcome === 'retry' && db.state.payouts[0].status === 'sending', out?.outcome);
+    record('a 500 body causes no reversal', db.log.rpc.length === 0, `${db.log.rpc.length} rpc calls`);
+  }
+
+  {
+    const db = makeDb({ payouts: [{ ...parked }] });
+    const [out] = await reconcileUnconfirmedPayouts({
+      db,
+      statusFetcher: async () => ({
+        ok: false, ambiguous: true, status: 'failed', httpStatus: 200,
+        reference: 'NJK-REF-SAFE', providerPayoutId: null,
+      }),
+    }, 'org-1', 5, 0);
+    record('an ambiguous failed verdict stays parked', out?.outcome === 'retry' && db.state.payouts[0].status === 'sending', out?.outcome);
+    record('an ambiguous failed verdict is never reversed', db.log.rpc.length === 0, `${db.log.rpc.length} rpc calls`);
   }
 }
 
@@ -644,6 +699,61 @@ console.log('\n== a claim whose worker died can be recovered, and never re-sent 
   const recovered = await recoverOrphanedPayouts({ db }, 'org-1', 10, 0);
   record('a settled payout is never touched by recovery', recovered === 0, String(recovered));
   record('and it stays sent', db.state.payouts[0].status === 'sent', String(db.state.payouts[0].status));
+}
+
+console.log('\n== a reconciliation lease prevents concurrent provider polls ==');
+{
+  const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const db = makeDb({
+    payouts: [baseRow({
+      status: 'sending',
+      failure_reason: 'unconfirmed:awaiting_reconciliation',
+      provider_ref: 'NJK-REF-LEASE',
+      claimed_at: null,
+      claimed_by: null,
+      updated_at: old,
+    })],
+  });
+
+  let polls = 0;
+  let announcePolling;
+  let releasePolling;
+  const polling = new Promise((resolve) => { announcePolling = resolve; });
+  const gate = new Promise((resolve) => { releasePolling = resolve; });
+  const first = reconcileUnconfirmedPayouts({
+    db,
+    statusFetcher: async () => {
+      polls += 1;
+      announcePolling();
+      await gate;
+      return {
+        ok: false,
+        ambiguous: false,
+        status: 'processing',
+        reference: 'NJK-REF-LEASE',
+        providerPayoutId: null,
+      };
+    },
+  }, 'org-1', 5, 0);
+
+  await polling;
+  try {
+    const second = await reconcileUnconfirmedPayouts({
+      db,
+      statusFetcher: async () => {
+        polls += 1;
+        throw new Error('a concurrent poll must not happen');
+      },
+    }, 'org-1', 5, 0);
+    record('a second worker does not call the provider while the lease is held', polls === 1, `polls=${polls}`);
+    record('the second worker reports the lease instead of polling', /lease/.test(second[0]?.message || ''), second[0]?.message);
+    record('the first worker still owns the claim', typeof db.state.payouts[0].claimed_by === 'string', String(db.state.payouts[0].claimed_by));
+  } finally {
+    releasePolling();
+  }
+  const firstOutcome = await first;
+  record('the original provider read can finish normally', firstOutcome[0]?.outcome === 'retry', firstOutcome[0]?.outcome);
+  record('finishing releases the lease without sending or reversing', db.state.payouts[0].claimed_at === null && polls === 1 && db.log.rpc.length === 0, `polls=${polls}, rpc=${db.log.rpc.length}`);
 }
 
 console.log(`\n${results.filter((r) => r.pass).length}/${results.length} passed`);

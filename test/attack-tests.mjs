@@ -6,7 +6,10 @@
  *   - Mock Supabase/NaJiki               : http://127.0.0.1:54321 (test/mock-supabase.js)
  *
  * Run: node test/attack-tests.mjs
+ * Set ATTACK_SKIP_POSITIVE_CONTROLS=1 when no original server is available;
+ * this runs only the fixed-code replay and says so in the final result.
  */
+const SKIP_POSITIVE_CONTROLS = process.env.ATTACK_SKIP_POSITIVE_CONTROLS === '1';
 const MOCK = 'http://127.0.0.1:54321';
 const NEW = 'http://localhost:3000';
 const OLD = 'http://localhost:3001';
@@ -36,6 +39,19 @@ async function call(base, { method = 'POST', path, token, body, headers = {}, ra
   if (token) {
     h['Authorization'] = `Bearer ${token}`;
     h['Cookie'] = sessionCookie(token);
+    // Member money mutations are cookie-authenticated and require the same
+    // same-origin CSRF token as the real browser client. The older probe sent
+    // only a bearer token, so it was stopped by CSRF before reaching validation.
+    if (base === NEW && token.startsWith('token-member') && path === '/api/member/transactions') {
+      const csrfResponse = await fetch(base + '/api/security/csrf', {
+        headers: { Cookie: sessionCookie(token), 'Sec-Fetch-Site': 'same-origin' },
+      });
+      const csrfBody = await csrfResponse.json();
+      if (!csrfResponse.ok || !csrfBody.csrfToken) throw new Error('Could not obtain local CSRF token');
+      h['X-CSRF-Token'] = csrfBody.csrfToken;
+      h['Origin'] = base;
+      h['Sec-Fetch-Site'] = 'same-origin';
+    }
   }
   const res = await fetch(base + path, {
     method, headers: h,
@@ -256,7 +272,7 @@ async function runFixedVerification() {
 
   r = await call(NEW, {
     path: '/api/payments/intent', token: 'token-member-b',
-    body: { amount: 5000, currency: 'UGX', memberId: U_MEMBER_B, organizationId: ORG_B, phoneNumber: '0772123456', paymentTypeCode: 'deposit' },
+    body: { amount: 5000, currency: 'UGX', memberId: U_MEMBER_B, organizationId: ORG_B, phoneNumber: '0772123456', paymentTypeCode: 'loan_repayment', loanId: 'cccccc1c-0000-4000-8000-000000000003' },
   });
   let st = await mockState();
   const goodInsert = st.requestLog.find(e => e.method === 'INSERT' && e.table === 'kunity.payment_requests' && e.rows[0] && e.rows[0].organization_id === ORG_B);
@@ -348,8 +364,13 @@ async function runFinancialAttacks() {
   await mockReset();
   r = await call(NEW, { path: '/api/member/transactions', token: 'token-member-b', body: { action: 'withdraw', amount: 1000, accountId: "../../etc/passwd" } });
   st = await mockState();
-  const dbCalls = st.requestLog.filter(e => e.method === 'RPC' || (e.method === 'GET' && e.path.includes('/rest/v1/members'))).length;
-  record('T28 validation: injection-style accountId rejected, no RPC fired',
+  // Auth, middleware and the deliberate rate-limit bucket may query the mock;
+  // no member lookup or money-movement RPC may follow invalid identifier input.
+  const dbCalls = st.requestLog.filter(e =>
+    (e.method === 'RPC' && !e.path.includes('/rpc/consume_rate_limit')) ||
+    (e.method === 'GET' && e.path.includes('/rest/v1/members'))
+  ).length;
+  record('T28 validation: injection-style accountId rejected before member/money DB work',
     r.status === 400 && dbCalls === 0, `status=${r.status} dbCalls=${dbCalls}`);
 
   // T29: repay a FOREIGN org's loan -> ownership enforced (emulated RPC contract)
@@ -357,8 +378,8 @@ async function runFinancialAttacks() {
     path: '/api/member/transactions', token: 'token-member-b',
     body: { action: 'repay', amount: 5000, accountId: ACC_BENNY, loanId: 'aaaaaa1a-0000-4000-8000-000000000002' },
   });
-  record('T29 ownership: repaying a FOREIGN member\'s loan rejected (400, not 500)',
-    r.status === 400 && /Loan not found/i.test(r.json?.error || ''),
+  record('T29 ownership: repaying a FOREIGN member\'s loan rejected without an ownership oracle',
+    r.status === 403 && /account or loan was not found, or does not belong to you/i.test(r.json?.error || ''),
     `status=${r.status} err=${r.json && r.json.error}`);
 
   // T29b: repay own loan that is still PENDING (not disbursed) -> rejected
@@ -406,9 +427,9 @@ async function runFinancialAttacks() {
 (async () => {
   await waitReady(MOCK, 'mock');
   await waitReady(NEW, 'fixed-server');
-  await waitReady(OLD, 'original-server');
+  if (!SKIP_POSITIVE_CONTROLS) await waitReady(OLD, 'original-server');
 
-  await runPositiveControls();
+  if (!SKIP_POSITIVE_CONTROLS) await runPositiveControls();
   await runFixedVerification();
   await runFinancialAttacks();
 
@@ -420,5 +441,7 @@ async function runFinancialAttacks() {
     failed.forEach(f => console.log(`  ❌ ${f.name} — ${f.detail}`));
     process.exit(1);
   }
-  console.log('ALL CHECKS PASSED — attacks reproduce on original code and are blocked on fixed code.');
+  console.log(SKIP_POSITIVE_CONTROLS
+    ? 'FIXED-CODE CHECKS PASSED — original-server positive controls were not run.'
+    : 'ALL CHECKS PASSED — attacks reproduce on original code and are blocked on fixed code.');
 })();

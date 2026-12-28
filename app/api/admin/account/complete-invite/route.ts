@@ -5,6 +5,7 @@ import { profileUpdateLimiter } from '@/lib/rate-limit';
 import { logAudit } from '@/lib/audit-logger';
 import { internalApiError } from '@/lib/api-error';
 import { validateNewPassword } from '@/lib/app-origin';
+import { INVITATION_SESSION_WARNING } from '@/lib/invitation-session';
 
 // First-password setup for an invited staff member.
 //
@@ -32,6 +33,11 @@ function json(body: unknown, status = 200) {
  * loads that session in memory and calls the normal Auth `updateUser()` API.
  * The dummy refresh token is never used: the access token was just verified,
  * and auto-refresh is disabled. Nothing is persisted or logged.
+ *
+ * Current GoTrue password updates preserve the session used for the update.
+ * A global logout afterwards is therefore required: a copied implicit link can
+ * give two browsers the SAME invitation session, which an `others` logout would
+ * preserve. The browser must create a fresh password-backed session afterwards.
  */
 async function updateUserPassword(url: string, anonKey: string, accessToken: string, password: string) {
   const userClient = createClient(url, anonKey, {
@@ -45,9 +51,22 @@ async function updateUserPassword(url: string, anonKey: string, accessToken: str
     access_token: accessToken,
     refresh_token: 'server-side-session-no-refresh',
   });
-  if (sessionError) return { error: sessionError };
-  const { error } = await userClient.auth.updateUser({ password });
-  return { error };
+  if (sessionError) return { passwordUpdated: false, error: sessionError, revocationError: null };
+
+  const { error: updateError } = await userClient.auth.updateUser({ password });
+  if (updateError) {
+    return { passwordUpdated: false, error: updateError, revocationError: null };
+  }
+
+  // Use the lower-level Auth method here: GoTrueClient.signOut in this SDK
+  // version suppresses some 401/403 responses as "already signed out". The
+  // lower-level method returns those errors so we do not claim confirmation
+  // when the server did not actually accept the global logout.
+  const { error: revocationError } = await userClient.auth.admin.signOut(
+    accessToken,
+    'global'
+  );
+  return { passwordUpdated: true, error: null, revocationError };
 }
 
 export async function POST(req: NextRequest) {
@@ -143,15 +162,24 @@ export async function POST(req: NextRequest) {
     if (!anonKey) {
       return json({ error: 'Server authentication configuration missing' }, 500);
     }
-    const { error: updateError } = await updateUserPassword(
-      url,
-      anonKey,
-      token,
-      newPassword
-    );
-    if (updateError) {
-      console.warn('[complete-invite] Auth password update failed:', updateError.message);
+    const {
+      passwordUpdated,
+      error: updateError,
+      revocationError,
+    } = await updateUserPassword(url, anonKey, token, newPassword);
+    if (!passwordUpdated) {
+      console.warn('[complete-invite] Auth password update failed:', updateError?.message);
       return json({ error: 'Could not set the password. Please try again.' }, 400);
+    }
+
+    // The password is already changed at this point. Report revocation
+    // separately instead of hiding a failed logout behind a generic 400.
+    const sessionRevocationConfirmed = !revocationError;
+    const sessionRevocationWarning = sessionRevocationConfirmed
+      ? undefined
+      : INVITATION_SESSION_WARNING;
+    if (revocationError) {
+      console.error('[complete-invite] global session revocation failed:', revocationError);
     }
 
     const { error: markError } = await supabaseAdmin
@@ -172,6 +200,9 @@ export async function POST(req: NextRequest) {
         {
           error:
             'Your password was set, but setup could not be finalized. Sign in and contact your administrator if this repeats.',
+          passwordSet: true,
+          sessionRevocationConfirmed,
+          warning: sessionRevocationWarning,
         },
         500
       );
@@ -187,7 +218,12 @@ export async function POST(req: NextRequest) {
       userAgent: req.headers.get('user-agent') || undefined,
     });
 
-    return json({ success: true });
+    return json({
+      success: true,
+      passwordSet: true,
+      sessionRevocationConfirmed,
+      warning: sessionRevocationWarning,
+    });
   } catch (err) {
     return internalApiError('admin/account complete-invite', err);
   }
